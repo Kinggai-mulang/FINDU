@@ -8,6 +8,7 @@ import {
   Empty,
   Input,
   InputNumber,
+  Modal,
   Popconfirm,
   Progress,
   Segmented,
@@ -1510,17 +1511,33 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
     }
   }, [confirmStoppedStreams, hub?.groups, message]);
 
-  const handleStopAllGroups = useCallback(async () => {
-    setStoppingAll(true);
-    try {
-      await engine.stopAllHub();
-      message.success('已全部关闭测站解算（流池连接保持不断连）');
-    } catch (err) {
-      message.error(String(err));
-    } finally {
-      setStoppingAll(false);
-    }
-  }, [message]);
+  const [stopAllModalOpen, setStopAllModalOpen] = useState(false);
+
+  const activeHubStreamIds = useMemo(
+    () => (hub?.streams ?? []).filter((s) => s.state !== 'idle').map((s) => s.id),
+    [hub?.streams],
+  );
+
+  const handleStopAllGroups = useCallback(
+    async (alsoStopStreams: boolean) => {
+      setStoppingAll(true);
+      try {
+        await engine.stopAllHub();
+        if (alsoStopStreams && activeHubStreamIds.length > 0) {
+          const stoppedCount = await engine.batchToggleHubStreams(activeHubStreamIds, false);
+          message.success(`已关闭全部测站解算，并同步停用 ${stoppedCount} 路数据流`);
+        } else {
+          message.success('已全部关闭测站解算（流池连接保持不断连）');
+        }
+        setStopAllModalOpen(false);
+      } catch (err) {
+        message.error(String(err));
+      } finally {
+        setStoppingAll(false);
+      }
+    },
+    [activeHubStreamIds, message],
+  );
 
   const handleOpenStreamFolder = useCallback(
     async (stm: HubStreamView) => {
@@ -1695,19 +1712,15 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
             </Button>
           </Tooltip>
           {tab !== 'overview' && (totals?.runningInstances ?? 0) > 0 && (
-            <Popconfirm
-              title="确认停止全部运行中的测站组？"
-              description="将停止所有正在运行的测站组解算，流池中已开启的数据流保持不断连。"
-              okText="全部停止"
-              okButtonProps={{ danger: true }}
-              cancelText="取消"
+            <Button
+              danger
+              icon={<PauseCircleOutlined />}
+              loading={stoppingAll}
               disabled={stoppingAll}
-              onConfirm={() => void handleStopAllGroups()}
+              onClick={() => setStopAllModalOpen(true)}
             >
-              <Button danger icon={<PauseCircleOutlined />} loading={stoppingAll}>
-                {stoppingAll ? '停止中…' : '全部停止'}
-              </Button>
-            </Popconfirm>
+              {stoppingAll ? '停止中…' : '全部停止'}
+            </Button>
           )}
         </Space>
       </div>
@@ -1995,26 +2008,17 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                         {startingAll ? '拉起中…' : '全部开启'}
                       </Button>
                     </Popconfirm>
-                    <Popconfirm
-                      title="确认关闭全部运行中的测站组？"
-                      description="将停止所有正在运行的测站组解算，流池中已开启的数据流保持不断连。"
-                      okText="全部关闭"
-                      okButtonProps={{ danger: true }}
-                      cancelText="取消"
+                    <Button
+                      size="small"
+                      type="text"
+                      danger
+                      icon={<PauseCircleOutlined />}
+                      loading={stoppingAll}
                       disabled={(totals?.runningInstances ?? 0) === 0 || stoppingAll}
-                      onConfirm={() => void handleStopAllGroups()}
+                      onClick={() => setStopAllModalOpen(true)}
                     >
-                      <Button
-                        size="small"
-                        type="text"
-                        danger
-                        icon={<PauseCircleOutlined />}
-                        loading={stoppingAll}
-                        disabled={(totals?.runningInstances ?? 0) === 0}
-                      >
-                        {stoppingAll ? '关闭中…' : '全部关闭'}
-                      </Button>
-                    </Popconfirm>
+                      {stoppingAll ? '关闭中…' : '全部关闭'}
+                    </Button>
                   </>
                 )}
                 <Button size="small" type="text" onClick={() => setRightCollapsed((c) => !c)}>
@@ -4058,25 +4062,17 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                           {startingAll ? '拉起中…' : '全部开启'}
                         </Button>
                       </Popconfirm>
-                      <Popconfirm
-                        title="确认关闭全部运行中的测站组？"
-                        description="将停止所有正在运行的测站组解算，流池中已开启的数据流保持不断连。"
-                        okText="全部关闭"
-                        okButtonProps={{ danger: true }}
-                        cancelText="取消"
-                        disabled={(totals?.runningInstances ?? 0) === 0}
-                        onConfirm={() => void engine.stopAllHub().then(() => message.success('已全部关闭测站组解算'))}
+                      <Button
+                        size="small"
+                        danger
+                        style={{ flex: 1 }}
+                        icon={<PauseCircleOutlined />}
+                        loading={stoppingAll}
+                        disabled={(totals?.runningInstances ?? 0) === 0 || stoppingAll}
+                        onClick={() => setStopAllModalOpen(true)}
                       >
-                        <Button
-                          size="small"
-                          danger
-                          style={{ flex: 1 }}
-                          icon={<PauseCircleOutlined />}
-                          disabled={(totals?.runningInstances ?? 0) === 0}
-                        >
-                          全部关闭
-                        </Button>
-                      </Popconfirm>
+                        {stoppingAll ? '关闭中…' : '全部关闭'}
+                      </Button>
                     </div>
                   </aside>
 
@@ -5115,6 +5111,40 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
         onClose={() => setArchiveOpen(false)}
         onResults={onResults}
       />
+      <Modal
+        open={stopAllModalOpen}
+        title="关闭全部测站解算"
+        onCancel={() => {
+          if (!stoppingAll) setStopAllModalOpen(false);
+        }}
+        maskClosable={!stoppingAll}
+        closable={!stoppingAll}
+        footer={
+          <Space wrap style={{ justifyContent: 'flex-end', width: '100%' }}>
+            <Button disabled={stoppingAll} onClick={() => setStopAllModalOpen(false)}>
+              取消
+            </Button>
+            <Button loading={stoppingAll} onClick={() => void handleStopAllGroups(false)}>
+              仅关闭测站（保留流）
+            </Button>
+            {activeHubStreamIds.length > 0 && (
+              <Button type="primary" danger loading={stoppingAll} onClick={() => void handleStopAllGroups(true)}>
+                关闭测站并停用全部流 ({activeHubStreamIds.length})
+              </Button>
+            )}
+          </Space>
+        }
+      >
+        <p style={{ marginTop: 4, marginBottom: 8 }}>
+          当前有 <strong>{totals?.runningInstances ?? 0}</strong> 路测站正在解算，流池中有{' '}
+          <strong>{activeHubStreamIds.length}</strong> 路活跃数据流。
+        </p>
+        <p style={{ margin: 0, color: 'var(--muted)', fontSize: 13 }}>
+          「仅关闭测站」会保持底层数据流连接不断开，方便稍后秒级重启；若需同时释放全部 NTRIP
+          连接与原始录制，请选择同步停用全部数据流。
+        </p>
+      </Modal>
+
       {stoppedStreamsModal}
     </div>
   );

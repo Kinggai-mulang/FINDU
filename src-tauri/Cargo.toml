@@ -1,6 +1,6 @@
 [package]
 name = "findyou"
-version = "0.11.8"
+version = "0.11.9"
 default-run = "findyou"
 description = "FINDU GNSS 工作台"
 authors = ["FINDU"]

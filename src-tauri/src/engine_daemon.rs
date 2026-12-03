@@ -76,6 +76,16 @@ pub struct EngineStreamMetrics {
     #[serde(default)]
     pub atmo_epochs: u64,
     #[serde(default)]
+    pub atmo_iono_sats: i32,
+    #[serde(default)]
+    pub atmo_trop_nets: i32,
+    #[serde(default)]
+    pub atmo_trop_grids: i32,
+    #[serde(default)]
+    pub atmo_week: i32,
+    #[serde(default)]
+    pub atmo_tow: f64,
+    #[serde(default)]
     pub week: i32,
     #[serde(default)]
     pub tow: f64,
@@ -1082,30 +1092,42 @@ pub fn build_app_heartbeat(snap: &EngineSnapshot, app: &EngineAppMetrics) -> Val
         .or_else(|| prod_sm.filter(|p| p.atmo_epochs > 0));
     if let Some(asrc) = atmo_src {
         product_unix = Some(product_unix.map_or(asrc.last_arrival_unix, |u| u.max(asrc.last_arrival_unix)));
-        let atmo_age = if app.atmo_age >= 0.0 {
+        // Prefer stream-level 4073 epoch age against the solver's observation time so iono & trop
+        // share the exact same freshness clock regardless of single-station binding gaps.
+        let atmo_age = if asrc.atmo_week > 10 && ref_week > 10 {
+            ((ref_week - asrc.atmo_week) as f64) * 604_800.0 + (ref_tow - asrc.atmo_tow)
+        } else if app.atmo_age >= 0.0 {
             app.atmo_age
         } else {
             (now_unix - asrc.last_arrival_unix).max(0) as f64
         };
-        let p_week = ref_week.max(1);
+        let atmo_fresh = atmo_age >= -1.0 && atmo_age <= 300.0;
+        let has_stream_atmo_counts =
+            asrc.atmo_iono_sats > 0 || asrc.atmo_trop_nets > 0 || asrc.atmo_trop_grids > 0;
+        let iono_decoded =
+            if has_stream_atmo_counts { asrc.atmo_iono_sats.max(0) } else { app.iono_sats.max(0) };
+        let trop_nets = if has_stream_atmo_counts { asrc.atmo_trop_nets.max(0) } else { 1 };
+        let trop_grids = if has_stream_atmo_counts { asrc.atmo_trop_grids.max(0) } else { 1 };
+        let p_week = if asrc.atmo_week > 10 { asrc.atmo_week } else { ref_week.max(1) };
+        let p_tow = if asrc.atmo_week > 10 { asrc.atmo_tow } else { ref_tow.max(0.0) };
         products.push(json!({
             "component": "iono",
             "system": "ALL",
-            "decoded": app.iono_sats.max(0),
-            "fresh": app.iono_sats.max(0),
-            "signals": app.iono_sats.max(0),
+            "decoded": iono_decoded,
+            "fresh": if atmo_fresh { iono_decoded } else { 0 },
+            "signals": iono_decoded,
             "week": p_week,
-            "tow": ref_tow.max(0.0),
+            "tow": p_tow,
             "age": atmo_age
         }));
         products.push(json!({
             "component": "trop",
             "system": "ALL",
-            "decoded": 1,
-            "fresh": 1,
-            "signals": 1,
+            "decoded": trop_nets,
+            "fresh": if atmo_fresh { trop_nets } else { 0 },
+            "signals": trop_grids,
             "week": p_week,
-            "tow": ref_tow.max(0.0),
+            "tow": p_tow,
             "age": atmo_age
         }));
     }
@@ -1282,5 +1304,51 @@ mod tests {
             classify_stream_health("ERROR", 200, 0, "ephemeris batch synced (180s refresh)", now),
             ("streaming", None)
         );
+    }
+
+    #[test]
+    fn synthesizes_stream_level_atmo_iono_and_trop_products() {
+        let mut atmo = EngineStreamMetrics::default();
+        atmo.id = "stm-atmo".into();
+        atmo.endpoint = "47.115.214.77:7000/PPP-RTK".into();
+        atmo.state = "STREAMING".into();
+        atmo.atmo_epochs = 73;
+        atmo.atmo_iono_sats = 24;
+        atmo.atmo_trop_nets = 9;
+        atmo.atmo_trop_grids = 486;
+        atmo.atmo_week = 2447;
+        atmo.atmo_tow = 360_000.0;
+        atmo.last_arrival_unix = 1_796_273_800;
+
+        let mut app = EngineAppMetrics::default();
+        app.id = "inst-brux".into();
+        app.atmo_stream = atmo.endpoint.clone();
+        app.week = 2447;
+        app.tow = 360_120.0;
+        // Even if the solver reports 0 iono_sats (e.g. station unbound or outside grid),
+        // the product stream monitor must still reflect the stream's real 4073 STEC & trop counts.
+        app.iono_sats = 0;
+        app.atmo_age = -1.0;
+
+        let snap = EngineSnapshot { streams: vec![atmo], apps: vec![app.clone()], ..Default::default() };
+        let hb = build_app_heartbeat(&snap, &app);
+        let products = hb["products"].as_array().expect("products array");
+        let iono = products.iter().find(|p| p["component"] == "iono").expect("iono entry");
+        let trop = products.iter().find(|p| p["component"] == "trop").expect("trop entry");
+        assert_eq!(iono["decoded"], 24);
+        assert_eq!(iono["fresh"], 24);
+        assert_eq!(iono["age"], 120.0);
+        assert_eq!(trop["decoded"], 9);
+        assert_eq!(trop["fresh"], 9);
+        assert_eq!(trop["signals"], 486);
+        assert_eq!(trop["age"], 120.0);
+
+        // When the 4073 epoch is older than 300 s, both iono and trop drop to fresh = 0 together.
+        let mut stale_app = app;
+        stale_app.tow = 360_360.0;
+        let hb_stale = build_app_heartbeat(&snap, &stale_app);
+        let stale_products = hb_stale["products"].as_array().unwrap();
+        assert_eq!(stale_products.iter().find(|p| p["component"] == "iono").unwrap()["fresh"], 0);
+        assert_eq!(stale_products.iter().find(|p| p["component"] == "trop").unwrap()["fresh"], 0);
     }
 }
