@@ -4,155 +4,161 @@
 
 # FINDU
 
-**面向 PPP、PPP-AR 与 RTK 的 Windows / Linux GNSS 实时工作台**
+**让每次定位，有据可循**
 
-产品准备 · 后处理解算 · 实时监控 · 结果对比，在同一个桌面程序里完成
+**面向 PPP · PPP-AR · PPP-RTK · RTK 的新一代 Windows / Linux 跨平台 GNSS 精密定位工作台**
+
+[![Release](https://img.shields.io/github/v/release/Kinggai-mulang/FINDU?color=4ea1ff&label=Latest%20Release)](https://github.com/Kinggai-mulang/FINDU/releases/latest)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20Linux%20x64-38d9a9)
+![Engine](https://img.shields.io/badge/Engine-IPSPOS%20BetaV0.628-f6a64d)
+![Stack](https://img.shields.io/badge/Stack-Tauri%202%20%C2%B7%20React%2019%20%C2%B7%20Rust-8496b2)
+
+[立即下载 (Windows / Linux)](https://github.com/Kinggai-mulang/FINDU/releases/latest) · [界面预览](#界面预览) · [六大工作区](#六大工作区详解) · [双平台构建](#从源码构建双平台版本)
 
 </div>
 
-FINDU 是一个把 GNSS 精密定位日常工作串起来的桌面程序。你可以拖入一份观测数据，让它自动检查并准备精密产品，生成配置后直接解算；也可以接入 NTRIP 数据流，同时运行多路实时 PPP / RTK 方案，并在同一张图上比较它们的表现。解算由独立的 IPSPOS 引擎完成，FINDU 负责配置、调度、监控和分析。
+<p align="center">
+  <img src="docs/assets/01-globe-overview.png" alt="FINDU 3D 昼夜地球与全球集群实时态势总览" width="100%" />
+</p>
 
-支持的解算类型包括：
+**FINDU** 是由武汉大学 PLANET 团队打造的桌面级全功能 GNSS 精密定位与评估工作台，将 **多源实时流接入、3D 全球态势监控、多站集群解算、自动精密产品配齐、批量后处理、产品核查与百万历元可视化深度诊断** 融为一体。
 
-PPP、PPP-AR、PPP-RTK、RTK
+- **全频多系统解算**：全面支持 **GPS · BDS (BD2/BD3) · Galileo · GLONASS · QZSS**，覆盖 **SPP、PPP、PPP-AR、PPP-RTK、RTK** 全模式。
+- **多源高精度增强服务**：原生适配 **IGS / WHU / 商业 RTCM3 SSR**、**Galileo HAS**、**北斗三号 PPP-B2b**、**QZSS CLAS** 与 **区域大气格网（RTCM 4073）**。
+- **开箱即用、零环境依赖**：内嵌独立高性能 **IPSPOS / IPSClient** 引擎与精简 Python 产品工具运行时，**无需另装 Python、MATLAB 或 Docker**。
 
-同步支持：北斗 B2b、Galileo HAS、日本 CLAS（PPP-RTK）等改正来源，以及 RTCM3 SSR 实时产品。
+> 当前版本 **v0.11.9**（Windows x64 / Linux x64 同步发布），内置同源引擎 **IPSPOS BetaV0.628**（含内置卫星/接收机天线表与多站因果大气历史缓存）。本仓库不包含 IPSPOS 解算算法源码，仅包含 FINDU 应用本体与引擎二进制及哈希清单（见 [引擎说明](docs/ENGINE-UPDATE.md)）。
 
-> 当前版本 **v0.9.0**，Windows / Linux 同步发布，内置 IPSPOS BetaV0.615（提交 `64690b4`）。本仓库不包含 IPSPOS 解算算法源码，只包含 FINDU 本身与引擎的二进制、版本清单（见[仓库范围](#仓库范围与数据)）。
+---
+
+## 界面预览
+
+### 1. 3D 昼夜地球与区域态势聚焦
+
+首页内置 WebGL **3D 实时晨昏线地球**，实时映射太阳直射点、昼夜分界与全球测站解算状态（固定解 / 浮点解 / 建连中 / 异常一目了然）。左侧实时展示账号并发配额、下行带宽、全网固定率以及 **程序自身内存 / CPU / 磁盘占用**；底部提供一键区域快切（全球 / 东亚 / 欧洲 / 大洋洲 / 美洲 / 极区）；悬停单站或共址聚合点可直接 **启停、改配置、进入实时监控**。
+
+<p align="center">
+  <img src="docs/assets/02-globe-europe.png" alt="FINDU 3D 地球欧洲 PPP-RTK 区域视图" width="100%" />
+</p>
+
+### 2. 1 Hz 实时监控与极简 ENU 交互
+
+实时监控采用 1 Hz 增量流传输，支持 **竖排「三」字形 `E / N / U` 独立分图开关**（全亮为三分图，熄灭任意方向即可组合为双分图或单分图，全暗自动切入三色点线叠加图，支持 `Alt+1/2/3/0` 快捷键）、居中 **测站抬头条 HUD**（一眼同屏掌握测站、分组、解态、STD、卫星数、Ratio 与上一站/下一站快切 `Alt+←/→`），以及基于 RTCM 1005/1006 自动捕获与手动锁定的持久化 ENU 原点。
+
+<p align="center">
+  <img src="docs/assets/05-realtime-enu-monitor.png" alt="FINDU 实时监控与 ENU 位置变化曲线" width="100%" />
+</p>
+
+### 3. 主从分组编排与同站多方案实时对比
+
+BNC 风格 **收算分离架构**：同一观测流、SSR 轨钟流、星历流或大气流外部仅建立 **1 条 TCP 连接**，本地高速扇出给任意数量的解算实例。右侧支持按站名/区域检索、单站就地配置热重载、一键 **复制对比方案**（同站不同算法或不同产品流并行解算对比），以及「全部开启 / 全部关闭」同步启停数据流弹窗。
+
+<p align="center">
+  <img src="docs/assets/04-group-orchestrator.png" alt="FINDU 测站分组编排与多方案对比" width="100%" />
+</p>
+
+### 4. 深空导览页
+
+首次启动即可清晰掌握全频多系统能力、增强服务矩阵与六大功能工作区入口，支持一键直达任意模块或设为下次跳过。
+
+<p align="center">
+  <img src="docs/assets/00-intro-guide.png" alt="FINDU 深空工作台导览页" width="100%" />
+</p>
+
+---
+
+## 核心特性一览
+
+| 维度 | 能力亮点 |
+|---|---|
+| **实时流集群中枢** | 收算分离单次收流扇出；支持多账号池同源负载均衡与故障切换；Windows DPAPI 本机加密存储凭据，绝不明文落盘或写入日志 |
+| **3D 昼夜地球** | WebGL 实时晨昏线与星空氛围；支持数百测站流畅渲染、区域一键飞跃、共址聚合展开与单站快捷启停/调参/监控 |
+| **多天长跑与录制** | 支持流级不停流热录制（`YYYY-MM-DD/<OBS\|SSR\|ATMO\|EPH>/` 分日分类归档）、三级存储策略、gzip 压缩清理与多天 `SOL_*.log` 一键合并直达后处理分析 |
+| **1 Hz 实时与对比** | 增量 Delta 同步（运行再久每秒开销恒定）；3600 历元全细节不抽稀；同页最多 6 路实时方案并排对比 |
+| **百万历元级分析** | 二进制列式传输 + 时间片解码，两份 47 小时 1 Hz 日志（约 34 万历元）数秒载入不卡顿；绘图智能保极值抽稀，统计与导出永远全历元 |
+| **轨道 / 钟差 / 偏差核查** | 一站式对比 SP3 轨道、RINEX 钟差与 Bias-SINEX 码相偏差；支持实时 SSR / HAS / B2b 流直接转 SP3 / CLK / BIA 评估 |
+
+---
+
+## 六大工作区详解
+
+### 1. 流与站点（Stream Hub）
+- **账号与容量池**：按 Caster 维护多账号并发上限与自动均衡；密码经本机 DPAPI 加密，导出方案与发布打包自动剥离所有凭据。
+- **数据流接入池**：支持 NTRIP v1/v2 源表拉取、按星座/地区/格式筛选及 8 秒实测报文探针，也支持无源表多端口自建站批量接入。
+- **测站分组编排**：主从布局集中管理多组数百测站；运行中支持单站无损热改配置与滤波重置，不影响同组其余测站连续解算。
+- **归档与系统遥测**：首页实时展示 `FINDU + IPSClient` 本进程内存（MB/GB）、CPU 负载与原始流/解算日志磁盘占用，一键打开多天数据归档抽屉。
+
+### 2. 实时监控（Monitor）
+- **集群测站 + 独立 OPT 双模式**：既可无缝监控 Stream Hub 中的任意集群测站（支持同组 `Alt+←/→` 秒切并同步翻页），也支持拖入独立 `.opt` 开展实时解算、文件回放或仅录制原始流。
+- **专业可视化诊断**：实时 ENU 定位与轨迹、流级产品健康度（轨/钟/码相 OSB/4073 区域电离层与对流层）、Ratio 与模糊度固定、大气耦合、卫星天空图与分频点载噪比。
+- **多路实时对比**：勾选或一键拉起同站多方案，最多 6 路实时 ENU、解状态条与统计指标同屏对比。
+
+### 3. 后处理（Processing）
+- **最多 32 路并行**：独立进程队列调度，实时日志与进度可追踪，历史结果随时重载。
+- **内置天线与批量真值**：引擎内置卫星与接收机天线表，支持多 OPT 核心参数一键同步及 SINEX / IGS 坐标真值自动匹配汇总。
+
+### 4. 数据与下载（Data & Products）
+- **内容驱动识别**：拖入 RINEX、RTCM3、Unicore 二进制或混合流即可自动解析观测时段、星座与信号，不靠文件名猜测。
+- **自动产品配齐**：按实际观测时段检索本地缓存并补齐精密轨道、钟差、广播星历、OSB 与天线文件，独立队列处理 DCB，一键生成可直接解算的 OPT。
+
+### 5. 分析对比（Analysis）
+- 直接拖入 `Log=4` / `Log=5` 结果日志或会话目录，支持单结果深挖与最多 6 份方案叠加对比。
+- 涵盖 **结果总览、ENU 位置、连续性、独立测速、后验残差、产品覆盖**，以及 PPP / RTK 专属诊断页（观测与质控、模糊度与固定、大气与状态耦合、RTK 共视与基站同步）。
+
+### 6. 产品对比（Products）
+- **轨道与钟差**：支持 1–8 份产品相对参考产品的径向/切向/法向/3D 误差、钟差 STD、SISRE 与覆盖率统计，自动识别异常星、钟差阶跃与参考点径向常量差异，支持按系统与 GEO / IGSO / MEO 筛选。
+- **码 / 相位偏差（OSB）**：支持 Bias-SINEX 对比与实时 SSR / HAS / B2b 转 BIA 评估；自动识别码相偏差符号约定，提供宽巷/窄巷直方图、分信号 RMS、单星时序热力图与带钟差联合比较。
+
+---
 
 ## 下载与运行
 
-1. 打开 [最新发布页](https://github.com/Kinggai-mulang/FINDU/releases/latest)，按系统选择 Windows x64 ZIP 或 Linux x64 tar.gz 便携包。
-2. 完整解压，Windows 双击 `FINDU.exe`；Linux 执行 `./FINDU`。请整体保留 `engine`、`product-tools`、`product-runtime` 等目录，不要单独挪走可执行程序。
-
-运行环境：Windows x64、Microsoft Edge WebView2 Runtime、Microsoft Visual C++ 2015–2022 x64 运行库。程序未做代码签名。产品下载和实时数据流需要网络；**不需要另装 Python、MATLAB 或 Docker**。
-
-Linux 版面向 **x86_64、glibc 2.35+（Ubuntu 22.04 及兼容环境）**，使用系统的 GTK 3 / WebKitGTK 4.1。在 Ubuntu 上先安装：
+1. 打开 **[最新发布页 (v0.11.9)](https://github.com/Kinggai-mulang/FINDU/releases/latest)**，下载对应系统的便携压缩包：
+   - Windows x64：`FINDU-0.11.9-windows-x64.zip`
+   - Linux x64：`FINDU-0.11.9-linux-x64.tar.gz`
+2. 完整解压到可写目录（请保留 `engine`、`product-tools`、`product-runtime` 等同级目录，不要单独拷走可执行文件）：
+   - **Windows**：双击 `FINDU.exe`（需要系统已装 Microsoft Edge WebView2 Runtime 与 VC++ 2015–2022 x64 运行库）。
+   - **Linux**（x86_64，glibc 2.35+，Ubuntu 22.04 及兼容环境）：
 
 ```bash
 sudo apt-get update
-sudo apt-get install libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 xdg-utils curl gzip
-# 在 Linux 中直接解压，保留执行权限与符号链接
-# tar -xzf FINDU-0.9.0-linux-x64.tar.gz
-# cd FINDU-0.9.0-linux-x64 && ./FINDU
+sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 xdg-utils curl gzip
+tar -xzf FINDU-0.11.9-linux-x64.tar.gz
+cd FINDU-0.11.9-linux-x64 && ./FINDU
 ```
 
-需要图形桌面与可写的程序目录；无桌面服务器可直接使用随包的 `engine/IPSPOS`、`engine/IPSClient`。本版不提供 ARM64、Alpine/musl 或 AppImage。Linux 包应在 Linux 文件系统中解压，避免 Windows 大小写和符号链接转换。
+> 建议在 Linux 原生文件系统中解压 Linux 包以保留执行权限与符号链接；无图形界面的 Linux 服务器也可直接调用包内 `engine/IPSPOS` 与 `engine/IPSClient`。
 
-## 从源码生成两个版本
+---
 
-版本统一在 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；先准备该版本的发布、验证说明。Windows 维护机安装 VS C++、Rust、Node 24 / pnpm 11.25，并准备 WSL2 Ubuntu 22.04+（本机为 `FINDU-Build`）。WSL 内安装 Rust、Node/pnpm，以及：
+## 从源码构建双平台版本
+
+Windows 维护机需安装 VS C++、Rust、Node 24 / pnpm 11.25；如需同步生成 Linux 包，额外准备 WSL2 Ubuntu 22.04+（默认发行版名 `FINDU-Build`，可通过 `$env:FINDU_LINUX_DISTRO` 指定）：
 
 ```bash
-sudo apt-get install build-essential pkg-config curl wget ca-certificates libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils rsync python3
+# 在 WSL2 Ubuntu 内安装原生依赖
+sudo apt-get install -y build-essential pkg-config curl wget ca-certificates libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils rsync python3
 ```
 
 ```powershell
 pnpm install --frozen-lockfile
 pnpm verify
 cargo test --manifest-path src-tauri/Cargo.toml --bin findyou
-# 默认先 Windows，后 WSL 原生 Linux；任意一步失败返回非零
-# 使用其他发行版时：$env:FINDU_LINUX_DISTRO='Ubuntu-22.04'
+
+# 同时生成 Windows x64 .zip 与 Linux x64 .tar.gz（输出至 deliverables/）
 pnpm desktop:package
+
+# 仅构建当前系统便携包
+pnpm desktop:package:native
 ```
 
-结果为 `deliverables/FINDU-<版本>-windows-x64.zip` 与 `FINDU-<版本>-linux-x64.tar.gz`。Linux 原生依赖及编译缓存在 WSL 的 `~/.cache/findu-build/source`，不会混用 Windows 的 node_modules；首次下载固定哈希的独立 Python，以后复用缓存。无需 Docker。仅生成本机版本可运行 `pnpm desktop:package:native`；Linux 本机先运行 `python3 scripts/prepare-linux-runtime.py`。
+- 引擎更换与双平台清单校验规则见 [docs/ENGINE-UPDATE.md](docs/ENGINE-UPDATE.md)。
+- 最新回归验证记录见 [docs/VALIDATION-0.11.9.md](docs/VALIDATION-0.11.9.md)。
 
-`.github/workflows/desktop.yml` 在推送 `v*` 标签或手动触发时，分别在 Windows / Ubuntu 22.04 上检查、原生编译并上传两个压缩包，不自动发布 Release。引擎是两份平台二进制，更新时按 [引擎说明](docs/ENGINE-UPDATE.md) 分别更新并核验清单，FINDU 的构建不依赖私有引擎源码。
+---
 
-## 功能一览
+## 仓库范围与安全说明
 
-FINDU 分为五个页面，覆盖产品准备、解算、监控与分析。
-
-### 数据与下载：从观测数据到可运行的配置
-
-- **自动识别观测数据**：支持 RINEX、RTCM3、Unicore 二进制，以及引擎能读取的混合观测流；判断依据是文件里真实可用的观测历元，而不是扩展名或文件名。
-- **只在需要时才问你**：数据里没有完整日期时，才要求补充观测的 GPST 日期；不会用电脑当天的日期去猜。
-- **精密产品自动准备**：按观测的实际时段查找本地文件和缓存，必要时下载轨道、钟差、广播星历、OSB、天线文件等，检查覆盖范围与配套关系，然后生成后处理配置（OPT）。
-- **DCB 单独处理**：DCB 在独立队列里尽力获取，成功与否都不影响主产品；失败、离线或超时只会提示，可以单独重试。
-- **本地天线与 DCB**：分别拖入或选择 ANTEX 天线、Bias-SINEX DSB 文件，界面明确显示本地固定、自动更新或离线状态。清空本地路径可恢复自动选择；更新会检查观测时段及参考框架适用性，不盲目换成不匹配的新文件。
-- **队列可控**：每个任务可取消、重试、移除；取消后保留断点，不删除已下载的部分数据。
-
-### 后处理：批量、并行、可追溯
-
-- **最多 32 路并行**，每路是独立的解算进程，互不影响。
-- 可以导入已有的 OPT 并在界面里编辑，也可以直接使用「数据与下载」生成的配置。
-- 提供排队、进度、实时日志和运行记录；完成后一键查看结果，历史结果可重新载入。
-- 覆盖最终产品 PPP-AR、实时 SSR 产品回放、Galileo HAS、北斗 B2b、CLAS L6 与 PPP-RTK、RTK 等场景。
-- 每个结果记录所用引擎的版本标识，方便日后复核。
-
-### 实时监控：多路方案同时看
-
-- **最多同时运行 16 路**实时会话，一次可对比最多 6 路同站方案。
-- 批量“启动所选方案”逐项报告启动结果，单路失败不阻塞其他方案；连接状态与解算状态分别显示。
-- 支持 PPP 动态 / 静态、RTK 动态 / 静态；模糊度固定可选关闭、单历元、连续、固定保持；NTRIP v1 / v2 均可使用。
-- 三种运行方式：**实时解算**、**回放**、**仅录制原始流**（把观测流和各类产品流保存到会话目录）。
-- 每秒刷新。看得到：定位结果与解状态、Ratio 与固定卫星数、各数据流的接收状态与产品时效、延迟与断连。
-- 查看窗口可选 5 / 15 / 30 分钟或全部缓存；手动缩放后固定在所选时间窗，后台继续接收，随时「恢复实时跟随」。
-- 切换页面不会中断会话，回来后统计和曲线继续。
-- **NTRIP 源表**：在数据流配置里点「源表」，即可获取服务器的挂载点列表，按格式、国家、内容（观测 / 星历 / SSR 改正）筛选，按与大致位置的距离排序，并可连接 8 秒实测该挂载点真正发送的 RTCM 消息。选中后自动填入挂载点。
-- **卫星详情**：天空图（北向上、顺时针方位）、各星座的频点统计、按卫星分组的载噪比图；可按星座、频点或单颗卫星筛选。状态不确定时显示「未知」，不会沿用上一历元的旧值。
-
-### 产品对比：核查轨道、钟差和偏差产品
-
-参考产品与对比产品可分别一键清空，不删除磁盘文件；只有一组对比产品时也能修改名称。
-
-- 一个页面：参考产品和每个对比产品各放自己有的文件，BIA 偏差、SP3 轨道、CLK 钟差可以一起拖进同一个框（或拖整个文件夹）。有 SP3 的产品比较轨道和钟差，有 BIA 的产品比较偏差，有什么比什么；缺哪一类、哪个产品没比上，页面在产品框上方写明原因。某个产品出错（例如与参考不在同一天）只影响它自己，其余产品照常出结果。
-
-- 以一份最终产品为参考，对比 1–8 份其他产品（SP3 轨道 + 可选 RINEX 钟差），支持多天文件拼接。
-- 指标：轨道径向 / 切向 / 法向 / 三维误差、钟差标准差（逐历元扣除公共偏移）、信号空间测距误差（SISRE）、覆盖率；按系统、卫星、小时统计。
-- 自动提示异常卫星、钟差阶跃、参考点可能不一致（径向有固定偏差）、时间系统不同。
-- 实时录制的 SSR 改正流、Galileo HAS 和北斗 PPP-B2b 日志可由引擎生成 SP3 / CLK 再比较。B2b 北斗轨道需要匹配的 B-CNAV1 星历；转换结果显示实际系统覆盖，缺北斗时明确提示。
-- 轨道参考点默认自动判别，结合来源和径向偏移的稳定性决定是否逐星去径向常量；证据不足则保持原值，可手动选择。该操作不是完整 ANTEX 相位中心改正，也可能消除真实常量误差，应结合原值复核。
-- 卫星筛选：轨道钟差和偏差共用一个筛选，可以按系统、GEO / IGSO / MEO（由 SP3 半长轴和倾角估算，不按 PRN 或北斗代际）、被标红的异常卫星或输入的范围剔除后重新统计，钟差公共基准也只在剩余卫星上重新取。未知轨道类型保持未判定。
-
-#### 偏差部分：码 / 相位偏差（OSB）
-
-- 读取 Bias-SINEX（.BIA / .BSX），以一份产品为参考对比其他产品。绝对偏差带有基准约束，比较前逐系统、逐信号扣除公共偏移。
-- 实时录制的 SSR / OSB 流（以及 HAS、B2b 的码偏差）可以由引擎直接转成 Bias-SINEX 再对比，用来检验实时偏差相对最终产品的表现。
-- 卫星筛选与轨道部分共用；有 SP3 时按实际轨道类型筛选，缺 SP3 时仍可按系统或逐星选择。支持输入 `C01-C10 G13` 范围、Shift 连选及一键剔除标红异常卫星。
-- 符号自适应：不同来源的偏差符号约定可能相反（例如 CHC 的 IGS-SSR 流与 WHU 的 RTCM SSR 流）。对比时用参考产品自动判断：先看码偏差与参考的相关方向，再用宽巷是否一致确认相位偏差的符号，并在页面上提示；也可以手动选“不取反 / 取反”。
-- 窄巷看日内波动：窄巷的每星常数取决于整周和各产品的钟差基准，不可比，所以去掉常数，只比较它在一天里的稳定性。
-- 带钟差的比较：给参考和对比产品都添加钟差文件（.clk）后，多出“窄巷+钟差”（实验）和“码偏差+钟差”。后者对北斗很有用：两份产品钟差参考信号不同时，码偏差随钟差基准偏移，加上钟差后才一致。
-- 以图为主：每个信号一张差的分布直方图（宽巷、窄巷的小数周分布，虚线标出 ±0.1 周），各信号 RMS 条形图，各卫星随时间的热力图，以及每个历元的 RMS 和扣除的公共基准随时间的变化；数值表折叠在下面。
-- 指标：宽巷（WL，同信号对的码相位组合差）、窄巷（NL，日内波动）、码偏差、码间差（DCB）与单相位小数周差。±0.1 周是差异统计门限，不是固定成功率；需核对原始产品的整数、宽巷分组与 MW 一致性标志。覆盖页显示共同相位信号和实际参与北斗宽巷的卫星，信号不一致时不强行合并。
-- 自动标出异常卫星，并给出每个信号的日内稳定性。
-
-### 分析对比：把结果看明白
-
-- 直接把 Log=4 结果日志或会话目录拖入分析页即可载入，支持一次拖入多个；拖入状态日志、运行日志等非结果文件时会明确提示。
-- 单个结果或多个结果叠加对比（最多 6 份），页面包括：**结果总览、位置、连续性、独立测速、后验残差、产品覆盖**，以及 PPP / RTK 各自的诊断页：
-  - 观测与质控；
-  - 模糊度与固定（Ratio、固定卫星、候选与发布状态等）；
-  - 大气与状态耦合（对流层、电离层更新、跨状态相关）；
-  - RTK 专属的共视与差分、基站与同步。
-- 位置以 ENU 显示。没有独立参考坐标时，ENU 表示相对位置的变化，界面上会明确标注；可自选显示原点。
-- 跨天曲线标注 UTC 日期，并显示完整的时间范围和覆盖日数。
-- 图例只显示区分各方案的部分（如 `KIN` / `STA`），不会出现被截断的长文件名。
-- 滚轮缩放纵轴，Shift + 滚轮或底部滑块调整时间，点击图例筛选曲线。
-- **长结果也流畅**：两份 47 小时、1 Hz 的结果（共约 34 万历元）同时载入约 5 秒，载入过程中界面不会冻结。超过 6000 点的曲线仅在绘制时抽稀，并保留首尾点与最高最低点，尖峰和状态跳变不会丢失；统计、事件和导出始终使用全部历元，也可一键切换为显示全部历元。
-
-## 规模与可靠性
-
-| 项目 | 容量 |
-|---|---|
-| 同时运行的实时会话 | 16 路 |
-| 一次对比的结果 / 方案 | 6 份 |
-| 并行的后处理任务 | 32 路 |
-| 实时曲线缓存 | 每路最多 3600 历元，且不抽稀 |
-
-- 实时数据以增量方式传输：运行得再久，每秒的开销也和刚启动时相同。
-- 凭据（NTRIP 账号密码）只用于连接，不写入日志、报告和历史记录。
-- 原始观测数据只读，任何环节都不会改写它。
-
-各版本的测量方法、硬件环境和回归范围见 [docs](docs/) 下的验证记录，例如 [v0.9.0 验证记录](docs/VALIDATION-0.9.0.md)。
-
-## 仓库范围与数据
-
-本仓库保存 FINDU 的前端、Rust 接入层、数据协议、测试、产品下载辅助脚本和独立运行资源。**不包含 IPSPOS 解算算法源码**，`engine` 目录只有二进制与版本、哈希清单。
-
-用户的观测数据、产品缓存、连接凭据、运行结果、编译产物和测试中间文件都不纳入 Git。默认的运行数据保存在程序旁的 `runtime` 目录，请把便携包放在可写目录。实时运行副本可能含连接凭据，请妥善保管。
-
-## 许可证
-
-仓库未指定 FINDU 自有代码的开源许可证；公开可读不代表授予额外许可。第三方组件沿用各自的许可证，见 [第三方说明](THIRD_PARTY_NOTICES.md)。
+- **仓库范围**：包含 FINDU 前端、Rust/Tauri 桌面层、协议适配、测试套件与产品工具脚本；**不包含 IPSPOS 算法源码**，`resources/engine/` 仅存放双平台二进制与可核验清单。
+- **数据与隐私隔离**：运行期目录 `runtime/` 与发布目录 `deliverables/` 均不纳入 Git；发布压缩包采用严格白名单打包，绝不包含本地账号池、凭据文件、历史配置或观测数据。
+- **许可证**：仓库未指定 FINDU 自有代码的开源许可证，公开可读不代表授予额外许可；第三方组件沿用各自许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
