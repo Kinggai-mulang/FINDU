@@ -546,11 +546,15 @@ impl NativeRuntime {
             return Err("运行期间输入文件发生改变，结果未发布".into());
         }
         if !status.success() {
-            return Err(format!(
-                "IPSPOS 退出码 {:?}：{}",
-                status.code(),
-                tail(&dir.join("console.log"), 2500)
-            ));
+            let log_tail = tail(&dir.join("console.log"), 2500);
+            if log_tail.contains("Post navigation input open failed") {
+                return Err(format!(
+                    "缺少广播星历（GNSS_NaviFile 未配置或无法打开，请先补齐当日 BRDC 广播星历）\nIPSPOS 退出码 {:?}：{}",
+                    status.code(),
+                    log_tail
+                ));
+            }
+            return Err(format!("IPSPOS 退出码 {:?}：{}", status.code(), log_tail));
         }
         let Some(path) = results::find_solution_log(&dir) else {
             if options.get("GNSS_bOutputLOG").is_some_and(|v| v.eq_ignore_ascii_case("OFF") || v == "0") {

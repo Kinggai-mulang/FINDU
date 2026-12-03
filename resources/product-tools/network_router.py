@@ -209,6 +209,22 @@ class _ClusterGate:
         self.backoff_step = 0
         self.timeouts = 0
         self.degraded = False
+        self.degraded_until = 0.0
+
+    def is_degraded(self) -> bool:
+        with self.lock:
+            if self.degraded and time.monotonic() >= self.degraded_until:
+                self.degraded = False
+                self.timeouts = 0
+            return self.degraded
+
+    def reset_degraded(self):
+        with self.lock:
+            self.backoff_step = 0
+            self.timeouts = 0
+            self.degraded = False
+            self.degraded_until = 0.0
+            self.cooldown_until = 0.0
 
     def acquire(self):
         self.semaphore.acquire()
@@ -239,6 +255,7 @@ class _ClusterGate:
                 self.timeouts += 1
                 if self.timeouts >= 3:
                     self.degraded = True
+                    self.degraded_until = time.monotonic() + 30.0
 
 
 class HostRateLimiter:
@@ -265,6 +282,12 @@ class HostRateLimiter:
 
     def guard(self, hostname: str) -> _ClusterGate:
         return self._cluster_for(hostname)
+
+    def reset_degraded(self):
+        with self.lock:
+            gates = list(self.clusters.values())
+        for gate in gates:
+            gate.reset_degraded()
 
 
 class NetworkRouter:
@@ -401,7 +424,7 @@ class NetworkRouter:
 
     def host_Connect_timeout(self, host: str, base_timeout: float) -> float:
         gate = self.limiter.guard(host)
-        if gate.degraded:
+        if gate.is_degraded():
             return min(3.0, base_timeout)
         with self.lock:
             info = self.routes.get((host or '').lower())
@@ -416,7 +439,7 @@ class NetworkRouter:
             gate = self.limiter.guard(host)
             with self.lock:
                 info = self.routes.get(host)
-            degraded = 1 if gate.degraded else 0
+            degraded = 1 if gate.is_degraded() else 0
             if info:
                 reachable = 0 if info['ok'] else 2
                 ms = info['latencyMs'] if info['latencyMs'] is not None else 50000

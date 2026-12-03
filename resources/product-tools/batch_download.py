@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -513,7 +514,27 @@ def prepare_shared_post_opts(
                     },
                 )
 
+    # Clear any host degradation/cooldown accumulated during 100+ OBS downloads so critical
+    # shared products (BRDC nav, SP3, CLK, OSB, ATX) get full-timeout attempts.
+    if hasattr(transfer, 'router') and hasattr(transfer.router, 'limiter'):
+        transfer.router.limiter.reset_degraded()
+
     fetch_product_ids(initial_task_ids)
+
+    # Broadcast navigation (GCRE_brdc) is mandatory for RINEX post-processing in IPSPOS;
+    # if any nav day hit a transient network error, reset gates and retry once.
+    failed_nav_ids = [
+        tid for tid in initial_task_ids
+        if product_tasks.get(tid, {}).get('kind') == 'nav'
+        and prod_transfers.get(tid, {}).get('status') == 'network'
+    ]
+    if failed_nav_ids and not transfer.offline:
+        time.sleep(2.0)
+        if hasattr(transfer, 'router') and hasattr(transfer.router, 'limiter'):
+            transfer.router.limiter.reset_degraded()
+        for tid in failed_nav_ids:
+            prod_transfers.pop(tid, None)
+        fetch_product_ids(failed_nav_ids)
 
     # Assemble & parse shared products ONCE per day/bundle into <archive_root>/products/
     shared_atx_cache: dict[str, tuple[Path, dict, list[str]]] = {}

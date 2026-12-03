@@ -13,6 +13,7 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Progress,
   Segmented,
 } from 'antd';
@@ -928,7 +929,25 @@ export default function NativePostProcess({
               render: (_, t) => (
                 <>
                   <Tag color={statusColors[t.status]}>{statusText[t.status]}</Tag>
-                  <small className="subtle">{phaseNames[t.phase || '']}</small>
+                  {t.status === 'failed' && t.error ? (
+                    <Tooltip title={t.error}>
+                      <small
+                        className="subtle"
+                        style={{
+                          maxWidth: 220,
+                          display: 'inline-block',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          verticalAlign: 'middle',
+                        }}
+                      >
+                        {t.error.split('\n')[0]}
+                      </small>
+                    </Tooltip>
+                  ) : t.phase && t.phase !== t.status ? (
+                    <small className="subtle">{phaseNames[t.phase]}</small>
+                  ) : null}
                 </>
               ),
             },
