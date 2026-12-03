@@ -216,7 +216,11 @@ void main() {
 `;
 
 const FRAG_SRC = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#else
+precision mediump float;
+#endif
 varying vec2 vUv;
 
 uniform vec2 uViewport;
@@ -599,6 +603,9 @@ function initWebGLGlobe(canvas: HTMLCanvasElement): WebGLGlobeState | null {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskCanvas);
+  if (gl.getError() !== gl.NO_ERROR) {
+    return null;
+  }
   gl.uniform1i(gl.getUniformLocation(program, 'uMaskTex'), 0);
 
   return {
@@ -613,6 +620,260 @@ function initWebGLGlobe(canvas: HTMLCanvasElement): WebGLGlobeState | null {
     uSunView: gl.getUniformLocation(program, 'uSunView'),
     uDecNorm: gl.getUniformLocation(program, 'uDecNorm'),
   };
+}
+
+/** Pre-projected 3D unit-sphere coastline rings for fast 2D Canvas orthographic fallback when WebGL is unavailable. */
+let cached3DCoastlines: Float32Array[] | null = null;
+
+function get3DCoastlines(): Float32Array[] {
+  if (cached3DCoastlines) return cached3DCoastlines;
+  const rings: Float32Array[] = [];
+  for (const ring of coastlinesRaw as number[][][]) {
+    if (ring.length < 3) continue;
+    const arr = new Float32Array(ring.length * 3);
+    for (let i = 0; i < ring.length; i++) {
+      const lon = ring[i][0] * DEG2RAD;
+      const lat = ring[i][1] * DEG2RAD;
+      const clat = Math.cos(lat);
+      arr[i * 3] = clat * Math.cos(lon);
+      arr[i * 3 + 1] = clat * Math.sin(lon);
+      arr[i * 3 + 2] = Math.sin(lat);
+    }
+    rings.push(arr);
+  }
+  cached3DCoastlines = rings;
+  return rings;
+}
+
+/** Full 2D Canvas orthographic Day/Night 3D globe fallback for Linux WebKitGTK / VM / headless environments without WebGL. */
+function drawFallback2DGlobe(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  R: number,
+  basis: ReturnType<typeof buildCameraBasis>,
+  sunVec: [number, number, number],
+  sunVx: number,
+  sunVy: number,
+  sunVz: number,
+) {
+  // 1. Deep-space background
+  const bg = ctx.createRadialGradient(cx, cy, R * 0.65, cx, cy, Math.max(width, height) * 0.8);
+  bg.addColorStop(0, '#0c182b');
+  bg.addColorStop(0.6, '#070f1c');
+  bg.addColorStop(1, '#040811');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+
+  // Deterministic subtle starfield outside the sphere
+  ctx.fillStyle = 'rgba(205, 226, 255, 0.52)';
+  for (let i = 0; i < 90; i++) {
+    const sx = ((i * 2654435761) % 10007) / 10007;
+    const sy = ((i * 2246822519 + 31337) % 10007) / 10007;
+    const px = sx * width;
+    const py = sy * height;
+    const dx = px - cx;
+    const dy = py - cy;
+    if (dx * dx + dy * dy <= (R + 6) * (R + 6)) continue;
+    const r = i % 5 === 0 ? 1.25 : 0.75;
+    ctx.globalAlpha = 0.22 + ((i * 73) % 100) / 170;
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // 2. Outer atmospheric glow
+  const halo = ctx.createRadialGradient(cx, cy, R * 0.94, cx, cy, R * 1.14);
+  halo.addColorStop(0, 'rgba(78, 161, 255, 0.24)');
+  halo.addColorStop(0.55, 'rgba(56, 134, 224, 0.08)');
+  halo.addColorStop(1, 'rgba(56, 134, 224, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R * 1.14, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.clip();
+
+  // 3. 3D Ocean sphere shading shifted toward the sunlit hemisphere
+  const lightX = cx + sunVx * R * 0.58;
+  const lightY = cy - sunVy * R * 0.58;
+  const ocean = ctx.createRadialGradient(lightX, lightY, R * 0.08, cx, cy, R * 1.15);
+  ocean.addColorStop(0, sunVz > -0.25 ? '#1a426c' : '#122c4a');
+  ocean.addColorStop(0.55, '#0e243d');
+  ocean.addColorStop(1, '#071221');
+  ctx.fillStyle = ocean;
+  ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+  // 4. Spherical graticule (30 deg parallels & meridians)
+  ctx.strokeStyle = 'rgba(130, 176, 228, 0.12)';
+  ctx.lineWidth = 0.8;
+  for (let latDeg = -60; latDeg <= 60; latDeg += 30) {
+    const lat = latDeg * DEG2RAD;
+    const clat = Math.cos(lat);
+    const slat = Math.sin(lat);
+    let penDown = false;
+    ctx.beginPath();
+    for (let lonDeg = -180; lonDeg <= 180; lonDeg += 4) {
+      const lon = lonDeg * DEG2RAD;
+      const x = clat * Math.cos(lon);
+      const y = clat * Math.sin(lon);
+      const vz = x * basis.ux + y * basis.uy + slat * basis.uz;
+      if (vz >= 0) {
+        const px = cx + (x * basis.ex + y * basis.ey) * R;
+        const py = cy - (x * basis.nx + y * basis.ny + slat * basis.nz) * R;
+        if (!penDown) {
+          ctx.moveTo(px, py);
+          penDown = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      } else {
+        penDown = false;
+      }
+    }
+    ctx.stroke();
+  }
+  for (let lonDeg = -180; lonDeg < 180; lonDeg += 30) {
+    const lon = lonDeg * DEG2RAD;
+    const clon = Math.cos(lon);
+    const slon = Math.sin(lon);
+    let penDown = false;
+    ctx.beginPath();
+    for (let latDeg = -88; latDeg <= 88; latDeg += 4) {
+      const lat = latDeg * DEG2RAD;
+      const clat = Math.cos(lat);
+      const x = clat * clon;
+      const y = clat * slon;
+      const z = Math.sin(lat);
+      const vz = x * basis.ux + y * basis.uy + z * basis.uz;
+      if (vz >= 0) {
+        const px = cx + (x * basis.ex + y * basis.ey) * R;
+        const py = cy - (x * basis.nx + y * basis.ny + z * basis.nz) * R;
+        if (!penDown) {
+          ctx.moveTo(px, py);
+          penDown = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      } else {
+        penDown = false;
+      }
+    }
+    ctx.stroke();
+  }
+
+  // 5. Real 3D orthographic continents & coastlines
+  const rings = get3DCoastlines();
+  ctx.fillStyle = 'rgba(38, 82, 102, 0.86)';
+  ctx.strokeStyle = 'rgba(126, 188, 235, 0.72)';
+  ctx.lineWidth = 1.05;
+  ctx.lineJoin = 'round';
+  for (let r = 0; r < rings.length; r++) {
+    const arr = rings[r];
+    const n = arr.length / 3;
+    let visibleCount = 0;
+    for (let i = 0; i < n; i++) {
+      const vz = arr[i * 3] * basis.ux + arr[i * 3 + 1] * basis.uy + arr[i * 3 + 2] * basis.uz;
+      if (vz > -0.02) {
+        visibleCount++;
+        break;
+      }
+    }
+    if (visibleCount === 0) continue;
+
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = arr[i * 3];
+      const y = arr[i * 3 + 1];
+      const z = arr[i * 3 + 2];
+      const vx = x * basis.ex + y * basis.ey;
+      const vy = x * basis.nx + y * basis.ny + z * basis.nz;
+      const vz = x * basis.ux + y * basis.uy + z * basis.uz;
+      let px: number;
+      let py: number;
+      if (vz >= 0) {
+        px = cx + vx * R;
+        py = cy - vy * R;
+      } else {
+        const mag = Math.hypot(vx, vy) || 1;
+        px = cx + (vx / mag) * R;
+        py = cy - (vy / mag) * R;
+      }
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // 6. Night-side shading + golden day/night terminator arc
+  const [sx, sy, sz] = sunVec;
+  const nightX = cx - sunVx * R * 0.68;
+  const nightY = cy + sunVy * R * 0.68;
+  const nightGrad = ctx.createRadialGradient(nightX, nightY, R * 0.15, nightX, nightY, R * 1.45);
+  nightGrad.addColorStop(0, 'rgba(3, 8, 18, 0.62)');
+  nightGrad.addColorStop(0.55, 'rgba(5, 11, 24, 0.34)');
+  nightGrad.addColorStop(1, 'rgba(5, 11, 24, 0)');
+  ctx.fillStyle = nightGrad;
+  ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+  // Build an orthonormal pair (t1, t2) spanning the terminator plane perpendicular to sunVec
+  let t1x = -sy;
+  let t1y = sx;
+  let t1z = 0;
+  let t1Len = Math.hypot(t1x, t1y, t1z);
+  if (t1Len < 1e-4) {
+    t1x = 1;
+    t1y = 0;
+    t1z = 0;
+    t1Len = 1;
+  }
+  t1x /= t1Len;
+  t1y /= t1Len;
+  t1z /= t1Len;
+  const t2x = sy * t1z - sz * t1y;
+  const t2y = sz * t1x - sx * t1z;
+  const t2z = sx * t1y - sy * t1x;
+
+  const drawTerminator = (stroke: string, widthPx: number) => {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = widthPx;
+    let pen = false;
+    ctx.beginPath();
+    for (let deg = 0; deg <= 360; deg += 2) {
+      const a = deg * DEG2RAD;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const px3 = t1x * ca + t2x * sa;
+      const py3 = t1y * ca + t2y * sa;
+      const pz3 = t1z * ca + t2z * sa;
+      const vz = px3 * basis.ux + py3 * basis.uy + pz3 * basis.uz;
+      if (vz >= -0.01) {
+        const px = cx + (px3 * basis.ex + py3 * basis.ey) * R;
+        const py = cy - (px3 * basis.nx + py3 * basis.ny + pz3 * basis.nz) * R;
+        if (!pen) {
+          ctx.moveTo(px, py);
+          pen = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      } else {
+        pen = false;
+      }
+    }
+    ctx.stroke();
+  };
+  drawTerminator('rgba(246, 166, 77, 0.24)', 7.5);
+  drawTerminator('rgba(255, 198, 128, 0.72)', 1.6);
+
+  ctx.restore();
 }
 
 export default function DayNightGlobe({
@@ -728,9 +989,22 @@ export default function DayNightGlobe({
     const sunVz = sx * basis.ux + sy * basis.uy + sz * basis.uz;
     const decNorm = Math.max(-1, Math.min(1, solar.declinationDeg / 23.44));
 
-    // Layer 1: GPU WebGL Fragment Shader (< 0.08ms per frame)
-    const glState = glStateRef.current;
+    // Layer 1: GPU WebGL Fragment Shader (< 0.08ms per frame) with full 2D Canvas 3D fallback
+    let glState = glStateRef.current;
+    if (glState && glState.gl.isContextLost()) {
+      glStateRef.current = null;
+      glState = null;
+    }
+
+    // Layer 2 (and full 2D globe fallback when WebGL is unavailable): 2D Overlay Canvas
+    const ctx = overlayCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
     if (glState) {
+      glCanvas.style.opacity = '1';
       const { gl } = glState;
       gl.viewport(0, 0, targetW, targetH);
       gl.useProgram(glState.program);
@@ -744,25 +1018,10 @@ export default function DayNightGlobe({
       gl.uniform1f(glState.uDecNorm, decNorm);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else {
-      // Minimal 2D fallback for headless environments without WebGL
-      const fctx = glCanvas.getContext('2d');
-      if (fctx) {
-        fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        fctx.fillStyle = globePalette.spaceOuter;
-        fctx.fillRect(0, 0, width, height);
-        fctx.fillStyle = globePalette.oceanBase;
-        fctx.beginPath();
-        fctx.arc(cx, cy, R, 0, Math.PI * 2);
-        fctx.fill();
-      }
+      // Make glCanvas transparent so a broken/black WebGL surface on Linux WebKitGTK never obscures the 2D globe.
+      glCanvas.style.opacity = '0';
+      drawFallback2DGlobe(ctx, width, height, cx, cy, R, basis, solar.sunVec, sunVx, sunVy, sunVz);
     }
-
-    // Layer 2: Lightweight 2D Overlay (Geo Labels + Dynamic `+N` Clustered GNSS Stations)
-    const ctx = overlayCanvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, targetW, targetH);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     ctx.save();
     ctx.beginPath();
@@ -1002,10 +1261,18 @@ export default function DayNightGlobe({
     }
     drawGlobe();
     const el = containerRef.current;
+    const glEl = glCanvasRef.current;
     if (!el) return;
+    const onContextLost = (ev: Event) => {
+      ev.preventDefault();
+      glStateRef.current = null;
+      drawGlobeRef.current();
+    };
+    glEl?.addEventListener('webglcontextlost', onContextLost);
     const ro = new ResizeObserver(() => drawGlobeRef.current());
     ro.observe(el);
     return () => {
+      glEl?.removeEventListener('webglcontextlost', onContextLost);
       ro.disconnect();
       cancelAnimationFrame(rafRef.current);
       cancelAnimationFrame(dragRafRef.current);
