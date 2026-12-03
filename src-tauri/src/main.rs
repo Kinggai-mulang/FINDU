@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bias_compare;
 mod dropped_files;
+mod engine_daemon;
 mod gnss_log;
 mod input_path;
 mod library;
@@ -8,6 +9,7 @@ mod live_hub;
 mod live_log;
 mod native;
 mod ntrip;
+mod ntrip_transport;
 mod options;
 mod paths;
 mod product_compare;
@@ -15,7 +17,9 @@ mod product_convert;
 mod products;
 mod realtime;
 mod results;
+mod sinex;
 mod status_log;
+mod stream_hub;
 mod table;
 mod wire;
 use tauri::Manager;
@@ -65,6 +69,19 @@ fn forget_analysis(
     library: tauri::State<'_, std::sync::Arc<library::Library>>,
 ) -> Result<(), String> {
     library.forget(&id)
+}
+
+#[tauri::command]
+async fn import_sinex(
+    path: String,
+    products: tauri::State<'_, products::Products>,
+) -> Result<sinex::SinexCatalog, String> {
+    let py = products.python_path();
+    tauri::async_runtime::spawn_blocking(move || {
+        sinex::load_sinex_file(std::path::Path::new(&path), Some(&py))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -122,16 +139,45 @@ fn stop_realtime(
     runtime.stop(session_id.as_deref())
 }
 #[tauri::command]
+fn pause_realtime(
+    session_id: Option<String>,
+    runtime: tauri::State<'_, live_hub::LiveHub>,
+) -> Result<(), String> {
+    runtime.pause(session_id.as_deref())
+}
+#[tauri::command]
+fn resume_realtime(
+    session_id: Option<String>,
+    runtime: tauri::State<'_, live_hub::LiveHub>,
+) -> Result<(), String> {
+    runtime.resume(session_id.as_deref())
+}
+#[tauri::command]
+fn reset_realtime(
+    session_id: Option<String>,
+    runtime: tauri::State<'_, live_hub::LiveHub>,
+) -> Result<(), String> {
+    runtime.reset(session_id.as_deref())
+}
+#[tauri::command]
 fn realtime_overview(runtime: tauri::State<'_, live_hub::LiveHub>) -> Vec<realtime::LiveSnapshot> {
     runtime.overview()
 }
 #[tauri::command]
 fn stop_all_realtime(runtime: tauri::State<'_, live_hub::LiveHub>) {
-    runtime.stop_all();
+    runtime.stop_all_independent();
 }
 #[tauri::command]
 fn remove_realtime(session_id: String, runtime: tauri::State<'_, live_hub::LiveHub>) -> Result<(), String> {
     runtime.remove(&session_id)
+}
+#[tauri::command]
+fn rename_realtime(
+    session_id: String,
+    label: String,
+    runtime: tauri::State<'_, live_hub::LiveHub>,
+) -> Result<(), String> {
+    runtime.runtime(Some(&session_id))?.rename(&label)
 }
 /// One batched, incremental read per second for the detail session and live comparisons.
 #[tauri::command]
@@ -220,9 +266,17 @@ fn main() {
                 dev
             };
             let library = std::sync::Arc::new(library::Library::new(&root));
+            let realtime_root = std::path::PathBuf::from(&paths.realtime);
+            let daemon =
+                std::sync::Arc::new(engine_daemon::EngineDaemon::new(engine.clone(), realtime_root.clone()));
             app.manage(
-                live_hub::LiveHub::new(engine.clone(), std::path::PathBuf::from(&paths.realtime))
+                live_hub::LiveHub::new(engine.clone(), realtime_root)
+                    .with_daemon(daemon.clone())
                     .with_library(library.clone()),
+            );
+            app.manage(
+                stream_hub::StreamHub::new_with_user_sync(root.clone(), engine.clone(), true)
+                    .with_daemon(daemon),
             );
             app.manage(
                 native::NativeRuntime::new(engine, std::path::PathBuf::from(&paths.postprocess))
@@ -259,14 +313,17 @@ fn main() {
             product_convert::convert_ssr_products,
             ntrip::ntrip_sourcetable,
             ntrip::ntrip_probe,
-            products::retry_product_dcb,
             products::set_product_date,
             products::dismiss_products,
             products::product_jobs,
             products::start_product,
             products::retry_product,
+            products::build_batch_opts,
             products::cancel_product,
             products::open_product_folder,
+            products::product_station_catalog,
+            products::refresh_product_stations,
+            products::probe_product_mirrors,
             products::create_post_document,
             engine_info,
             import_opts,
@@ -279,6 +336,9 @@ fn main() {
             realtime::create_live_document,
             start_realtime,
             stop_realtime,
+            pause_realtime,
+            resume_realtime,
+            reset_realtime,
             realtime_satellites,
             runtime_paths,
             dismiss_native,
@@ -289,10 +349,53 @@ fn main() {
             analysis_catalog,
             open_analysis,
             forget_analysis,
+            import_sinex,
             realtime_overview,
             stop_all_realtime,
             remove_realtime,
-            realtime_deltas
+            rename_realtime,
+            realtime_deltas,
+            stream_hub::stream_hub_snapshot,
+            stream_hub::upsert_hub_account,
+            stream_hub::reveal_hub_account_password,
+            stream_hub::remove_hub_account,
+            stream_hub::upsert_hub_stream,
+            stream_hub::batch_upsert_hub_streams,
+            stream_hub::add_hub_streams_to_groups,
+            stream_hub::remove_hub_stream,
+            stream_hub::toggle_hub_stream,
+            stream_hub::toggle_hub_stream_record,
+            stream_hub::batch_toggle_hub_stream_record,
+            stream_hub::batch_toggle_hub_streams,
+            stream_hub::batch_retry_hub_streams,
+            stream_hub::batch_remove_hub_streams,
+            stream_hub::hub_storage_overview,
+            stream_hub::maintain_hub_storage,
+            stream_hub::prepare_hub_history_logs,
+            stream_hub::open_hub_storage_root,
+            stream_hub::check_hub_solver_streams,
+            stream_hub::check_live_request_streams,
+            stream_hub::upsert_hub_group,
+            stream_hub::duplicate_hub_group,
+            stream_hub::transfer_hub_instances,
+            stream_hub::remove_hub_group,
+            stream_hub::start_hub_group,
+            stream_hub::stop_hub_group,
+            stream_hub::stop_all_hub,
+            stream_hub::start_all_hub_groups,
+            stream_hub::toggle_hub_instance,
+            stream_hub::batch_toggle_hub_instances,
+            stream_hub::reset_hub_instance,
+            stream_hub::set_hub_instance_reference_xyz,
+            stream_hub::open_hub_stream_folder,
+            stream_hub::open_hub_instance_folder,
+            stream_hub::test_hub_stream_connection,
+            stream_hub::focus_hub_instances,
+            stream_hub::browse_hub_instance,
+            stream_hub::hub_sourcetable,
+            stream_hub::import_legacy_opt_to_hub,
+            stream_hub::export_hub_config,
+            stream_hub::import_hub_config
         ])
         .build(context)
         .expect("FINDYOU desktop startup failed")
@@ -300,7 +403,9 @@ fn main() {
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<products::Products>().stop_all();
                 app.state::<native::NativeRuntime>().cancel_all();
-                app.state::<live_hub::LiveHub>().stop_all();
+                let live_hub = app.state::<live_hub::LiveHub>();
+                app.state::<stream_hub::StreamHub>().shutdown_all(&live_hub);
+                live_hub.stop_all();
             }
         });
 }

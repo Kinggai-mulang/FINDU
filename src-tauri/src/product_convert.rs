@@ -232,6 +232,17 @@ fn opt_text(request: &ConvertRequest, inputs: &Inputs, output: &Path) -> Result<
 }
 
 fn require(request: &ConvertRequest) -> Result<(), String> {
+    if request.source == Source::Ssr
+        && !request.bias.is_empty()
+        && Path::new(&request.bias)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .contains("EPH2IGS")
+    {
+        return Err("BIAS_EPH2IGS 是广播星历流，不是偏差流。请将它填入“广播星历”，将 PROD_SSRC00CHC1 填入“SSR 流”，偏差流留空；没有 RINEX 星历时请填写录制起始时间（UTC）。".into());
+    }
     if request.source != Source::Ssr {
         // the recording carries its own time, so only the product and, for orbits, the ephemerides are needed
         return match request.kind {
@@ -282,8 +293,11 @@ pub fn convert(engine_dir: &Path, root: &Path, request: &ConvertRequest) -> Resu
         }
     }
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
-    let directory: PathBuf =
-        root.join("exports").join("ssr-products").join(format!("{stamp}_{}", safe_name(&request.name)));
+    let directory: PathBuf = root.join("exports").join("ssr-products").join(format!(
+        "{stamp}_{}_{}",
+        safe_name(&request.name),
+        uuid::Uuid::new_v4()
+    ));
     fs::create_dir_all(&directory).map_err(|e| format!("无法创建输出目录：{e}"))?;
     let base = directory.join("products");
     let opt = directory.join("convert.opt");
@@ -479,6 +493,16 @@ mod tests {
     }
 
     #[test]
+    fn ephemeris_recordings_are_not_accepted_as_bias_streams() {
+        let mut r = request(Kind::Bias, "2026-10-22 11:16:00");
+        r.bias = "D:/rec/BIAS_EPH2IGS_20261022.rtcm3".into();
+        assert!(require(&r).unwrap_err().contains("不是偏差流"));
+        r.navi = r.bias;
+        r.bias = String::new();
+        assert!(require(&r).is_ok());
+    }
+
+    #[test]
     fn paths_with_option_separators_and_missing_files_are_refused() {
         assert!(check_path("a;b.rtcm3", "SSR 流").unwrap_err().contains("分隔符"));
         assert!(check_path("a\nb", "SSR 流").is_err());
@@ -579,7 +603,9 @@ mod tests {
     #[ignore]
     fn converts_with_a_real_engine() {
         let get = |k: &str| std::env::var(k).unwrap_or_default();
-        let root = std::env::temp_dir().join("findu-convert-check");
+        let root = std::env::var("FINDU_CONVERT_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("findu-convert-check"));
         let kind = if get("FINDU_CONVERT_KIND") == "bias" { Kind::Bias } else { Kind::Orbit };
         let result = convert(
             Path::new(&get("FINDU_CONVERT_ENGINE")),

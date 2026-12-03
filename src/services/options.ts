@@ -50,3 +50,33 @@ export function configFromOpt(text: string, name: string): SolverConfig {
     productPath: v.GNSS_FilePath || '',
   };
 }
+
+export const BATCH_SYNC_SWITCH_KEYS = [
+  'GNSS_PMode',
+  'GNSS_ARMode',
+  'GNSS_bUsePPPRTKIono',
+  'GNSS_bUsePPPRTKTrop',
+  'GNSS_bOutputNMEA',
+  'GNSS_bOutputLOG',
+  'GNSS_bOutputULog',
+  'GNSS_bOutputAccuracy',
+  'GNSS_ULogLevel',
+  'GNSS_ULogFileFilter',
+] as const;
+
+/**
+ * Copy solver mode, AR mode, regional atmosphere switches, and output flags from `sourceText`
+ * into `targetText` while leaving station-specific file paths, sampling interval, and reference XYZ untouched.
+ */
+export function syncBatchOptSwitches(targetText: string, sourceText: string): string {
+  const src = parseOpt(sourceText);
+  const patch: Record<string, string> = {};
+  for (const key of BATCH_SYNC_SWITCH_KEYS) {
+    if (src[key] !== undefined) patch[key] = src[key];
+  }
+  if (/^(ON|TRUE|1)$/i.test(src.GNSS_bUsePPPRTKIono || '')) {
+    patch.GNSS_PPPRTKIonoWeight = src.GNSS_PPPRTKIonoWeight || '4';
+    patch.GNSS_bUsePPPOSB = 'ON';
+  }
+  return Object.keys(patch).length ? patchOpt(targetText, patch) : targetText;
+}

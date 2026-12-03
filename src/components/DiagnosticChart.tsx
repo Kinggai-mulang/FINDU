@@ -1,16 +1,9 @@
 import { memo, useMemo } from 'react';
+import * as echarts from 'echarts/core';
 import { Chart } from './Charts';
 import { NoData } from './common';
 import { distinctNames, fileColors } from './chart-data';
-import {
-  chartText,
-  legendStyle,
-  timeAxisStyle,
-  timeSlider,
-  tooltipStyle,
-  valueAxisStyle,
-  valueSlider,
-} from './chart-theme';
+import { chartText, legendStyle, timeAxisStyle, tooltipStyle, valueAxisStyle } from './chart-theme';
 import { chartColumns, samplePoint } from '../diagnostics';
 import { DISPLAY_COLUMNS, decimateIndices } from './decimate';
 import { useDetail } from './detail-context';
@@ -63,15 +56,21 @@ export const DiagnosticChart = memo(
     const statesKey = JSON.stringify(states);
     const labelsKey = JSON.stringify(labels);
     const { series, outside, has } = useMemo(() => {
-      const has = datasets.some((d) =>
-        d.diagnostics?.some((m) => fields.some((k) => diagnosticValue(m[k], valueScale, logarithmic) !== null)),
-      );
+      let has = false;
       let outside = 0;
       // Compared results differ only in a short part of their file names; the legend shows just that part.
       const short = distinctNames(datasets.map((d) => d.name));
       const series = datasets.flatMap((d, i) =>
         fields.flatMap((k, j) => {
           const all = chartColumns(d.diagnostics ?? [], k, valueScale, logarithmic, bounds);
+          if (!has) {
+            for (let idx = 0; idx < all.length; idx++) {
+              if (!Number.isNaN(all.value[idx])) {
+                has = true;
+                break;
+              }
+            }
+          }
           // Gap markers (null) and out-of-window points always survive thinning.
           const picked =
             detail === 'all'
@@ -89,6 +88,17 @@ export const DiagnosticChart = memo(
           for (let index = 0; index < all.length; index++)
             if (all.overflow[index]) overflow.push(samplePoint(all, index));
           outside += overflow.length;
+          // Sparse pulses (e.g. 30 s RTCM 4073 assimilation: [..., null, value, null, ...]) have no line segment
+          // when connectNulls=false, so isolated non-null samples get explicit point markers.
+          const isolated: ReturnType<typeof samplePoint>[] = [];
+          if (data.length >= 3) {
+            for (let idx = 0; idx < data.length; idx++) {
+              if (data[idx][1] === null) continue;
+              const prevNull = idx === 0 || data[idx - 1][1] === null;
+              const nextNull = idx === data.length - 1 || data[idx + 1][1] === null;
+              if (prevNull && nextNull) isolated.push(data[idx]);
+            }
+          }
           const color =
             datasets.length > 1
               ? (d.color ?? fileColors[i % fileColors.length])
@@ -96,36 +106,62 @@ export const DiagnosticChart = memo(
                 ? (d.color ?? fileColors[0])
                 : fileColors[j % fileColors.length];
           const name = datasets.length > 1 ? `${short[i]} · ${labels[k] ?? k}` : (labels[k] ?? k);
+          const singleSeries = datasets.length === 1 && fields.length === 1;
+          const areaStyle =
+            singleSeries && !logarithmic
+              ? {
+                  color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                    { offset: 0, color: `${color}28` },
+                    { offset: 1, color: `${color}02` },
+                  ]),
+                }
+              : undefined;
           const line = {
             id: `${d.id}:${k}`,
             name,
             type: 'line' as const,
             showSymbol: data.length < 3,
-            symbolSize: 4,
+            symbol: 'circle',
+            symbolSize: 4.5,
             connectNulls: false,
             step: states ? ('end' as const) : undefined,
             encode: { x: 0, y: 1 },
             lineStyle: {
-              width: 1.7,
+              width: singleSeries ? 1.85 : 1.65,
               color,
-              type: j % 4 === 3 ? [8, 3, 2, 3] : (['solid', 'dashed', 'dotted'] as const)[j % 4],
+              type: 'solid' as const,
             },
+            ...(areaStyle ? { areaStyle } : {}),
             itemStyle: { color },
             data,
           };
-          if (!overflow.length) return [line];
-          // Points outside the reading window sit on its edge as triangles; tooltips keep the raw value.
-          const markers = {
-            id: `${d.id}:${k}:outside`,
-            name,
-            type: 'scatter' as const,
-            symbol: 'triangle',
-            symbolSize: 8,
-            itemStyle: { color },
-            encode: { x: 0, y: 1 },
-            data: overflow.map((v) => ({ value: v, symbolRotate: v[3] === -1 ? 180 : 0 })),
-          };
-          return [line, markers];
+          const outSeries: Record<string, unknown>[] = [line];
+          if (isolated.length) {
+            outSeries.push({
+              id: `${d.id}:${k}:isolated`,
+              name,
+              type: 'scatter' as const,
+              symbol: 'circle',
+              symbolSize: 5.5,
+              itemStyle: { color },
+              encode: { x: 0, y: 1 },
+              data: isolated,
+            });
+          }
+          if (overflow.length) {
+            // Points outside the reading window sit on its edge as triangles; tooltips keep the raw value.
+            outSeries.push({
+              id: `${d.id}:${k}:outside`,
+              name,
+              type: 'scatter' as const,
+              symbol: 'triangle',
+              symbolSize: 8,
+              itemStyle: { color },
+              encode: { x: 0, y: 1 },
+              data: overflow.map((v) => ({ value: v, symbolRotate: v[3] === -1 ? 180 : 0 })),
+            });
+          }
+          return outSeries;
         }),
       );
       return { series, outside, has };
@@ -133,6 +169,9 @@ export const DiagnosticChart = memo(
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [datasets, fieldsKey, valueScale, logarithmic, boundsKey, statesKey, labelsKey, detail]);
     if (!has) return <NoData text="该日志未提供这些诊断值，保留未知" />;
+    const showLegend = datasets.length > 1 || fields.length > 1;
+    const gridLeft = states ? 78 : 54;
+    const gridTop = showLegend ? 40 : 26;
     return (
       <>
         <Chart
@@ -150,7 +189,7 @@ export const DiagnosticChart = memo(
             animation: false,
             color: fileColors,
             textStyle: chartText,
-            legend: legendStyle(states ? 84 : 64),
+            legend: showLegend ? legendStyle(gridLeft) : { show: false },
             tooltip: {
               ...tooltipStyle,
               trigger: 'axis',
@@ -180,7 +219,7 @@ export const DiagnosticChart = memo(
                 );
               },
             },
-            grid: { left: states ? 84 : 64, right: 30, top: 58, bottom: 50 },
+            grid: { left: gridLeft, right: 16, top: gridTop, bottom: 26 },
             xAxis: {
               ...timeAxisStyle,
               type: 'time',
@@ -199,7 +238,7 @@ export const DiagnosticChart = memo(
               interval: states ? 1 : undefined,
               axisLabel: {
                 ...valueAxisStyle(unit).axisLabel,
-                formatter: (v: number) => (states ? (states[v] ?? '') : Number(v.toPrecision(9)).toString()),
+                formatter: (v: number) => (states ? (states[v] ?? '') : Number(v.toPrecision(5)).toString()),
               },
             },
             dataZoom: [
@@ -211,7 +250,6 @@ export const DiagnosticChart = memo(
                 zoomOnMouseWheel: 'shift',
                 moveOnMouseMove: 'shift',
               },
-              timeSlider(0, 5),
               {
                 id: 'coordinate-0',
                 type: 'inside',
@@ -220,7 +258,6 @@ export const DiagnosticChart = memo(
                 zoomOnMouseWheel: true,
                 moveOnMouseMove: true,
               },
-              valueSlider('coordinate-slider-0', 0, { top: 58, bottom: 50 }),
             ],
             series,
           }}

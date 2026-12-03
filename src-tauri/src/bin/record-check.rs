@@ -1,4 +1,7 @@
 //! Exercises native record-only lifecycle without using the user's desktop window.
+#![allow(dead_code)]
+#[path = "../engine_daemon.rs"]
+mod engine_daemon;
 #[path = "../gnss_log.rs"]
 mod gnss_log;
 #[path = "../library.rs"]

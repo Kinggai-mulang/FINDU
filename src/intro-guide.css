@@ -1,0 +1,312 @@
+/* Deep-Space Aerospace Poster layout for the 「导览」 landing page. */
+.intro-guide {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: 12px;
+}
+
+.intro-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 16px;
+  padding: 30px 34px;
+  background:
+    radial-gradient(circle at 82% 24%, rgba(101, 159, 255, 0.2), transparent 46%),
+    radial-gradient(circle at 18% 88%, rgba(69, 214, 176, 0.14), transparent 42%),
+    linear-gradient(135deg, rgba(22, 29, 40, 0.96), rgba(13, 20, 32, 0.98));
+  border: 1px solid rgba(128, 177, 235, 0.24);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.36);
+}
+
+.intro-hero-orbits {
+  position: absolute;
+  top: -20px;
+  right: -10px;
+  width: 420px;
+  height: 300px;
+  pointer-events: none;
+  opacity: 0.72;
+}
+
+.intro-hero-content {
+  position: relative;
+  z-index: 2;
+  max-width: 820px;
+}
+
+.intro-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.intro-brand-row img {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+}
+
+.intro-brand-name {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.intro-team-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(101, 159, 255, 0.14);
+  border: 1px solid rgba(101, 159, 255, 0.38);
+  color: var(--accent-blue);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.intro-hero h1 {
+  margin: 0;
+  font-size: clamp(26px, 2.5vw, 34px);
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.intro-hero h1 span {
+  color: var(--accent-green);
+}
+
+.intro-hero-sub {
+  margin: 10px 0 20px;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--muted);
+  max-width: 720px;
+}
+
+.intro-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Capability Matrix */
+.intro-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1180px) {
+  .intro-cap-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.intro-card {
+  padding: 18px 20px;
+  border-radius: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.intro-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.intro-card-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.intro-card-head small {
+  font-size: 12px;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.intro-mode-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.intro-mode-pill {
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line);
+}
+
+.intro-mode-pill strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.intro-mode-pill span {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.intro-service-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.intro-service-item {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--line);
+}
+
+.intro-service-item strong {
+  font-size: 13px;
+  color: var(--accent-blue);
+}
+
+.intro-service-item p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+/* Six Modular Workbench Cards */
+.intro-section-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.intro-section-title h2 {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 700;
+}
+
+.intro-section-title span {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.intro-modules-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1340px) {
+  .intro-modules-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.intro-module-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: 13px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    transform 0.16s ease,
+    background 0.16s ease;
+}
+
+.intro-module-card:hover {
+  border-color: rgba(101, 159, 255, 0.52);
+  background: rgba(28, 37, 51, 0.92);
+  transform: translateY(-2px);
+}
+
+.intro-module-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.intro-module-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.intro-module-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: rgba(101, 159, 255, 0.14);
+  color: var(--accent-blue);
+  font-size: 15px;
+}
+
+.intro-module-card p {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.intro-module-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent-blue);
+}
+
+/* Footer */
+.intro-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--line);
+}
+
+.intro-pillars {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.intro-pillars strong {
+  color: var(--ink);
+}

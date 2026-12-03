@@ -5,33 +5,77 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
-  align-items: start;
+  align-items: stretch;
+  margin-bottom: 18px;
+}
+.diagnostic-grid:not(.diagnostic-grid-three) > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+.diagnostic-grid.diagnostic-grid-three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .diagnostic-grid > .panel {
   margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
 }
-.diagnostic-grid {
-  margin-bottom: 18px;
+.diagnostic-grid > .panel > .empty-state {
+  flex: 1;
+  min-height: 270px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.diagnostic-grid > .panel > .chart-note:last-child {
+  margin-top: auto;
+}
+.diagnostic-compact-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  background: rgba(16, 23, 34, 0.72);
+  border: 1px solid rgba(148, 174, 212, 0.14);
+  border-radius: 10px;
+  color: #95abc8;
+  font-size: 13px;
+  line-height: 1.6;
 }
 .diagnostic-panel .panel-heading {
-  min-height: 57px;
+  min-height: 52px;
   gap: 12px;
 }
 .diagnostic-panel .panel-heading h3 {
-  font-size: 15px;
+  font-size: 14.5px;
   line-height: 1.5;
 }
+.diagnostic-live-readout {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(78, 161, 255, 0.08);
+  border: 1px solid rgba(148, 174, 212, 0.16);
+  color: #dce9fb;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
 .diagnostic-help {
-  font-size: 13px;
-  color: #8da9cd;
+  font-size: 12.5px;
+  color: #849bb9;
   cursor: help;
-  border-bottom: 1px dotted #567194;
+  border-bottom: 1px dotted #4a6282;
 }
 .diagnostic-intro {
-  padding: 17px 20px;
-  margin-bottom: 18px;
-  background: linear-gradient(110deg, #1a2739, #18212e);
-  border: 1px solid #304158;
+  padding: 15px 18px;
+  margin-bottom: 16px;
+  background: rgba(16, 23, 34, 0.76);
+  border: 1px solid rgba(148, 174, 212, 0.14);
   border-radius: 12px;
 }
 .diagnostic-intro strong {
@@ -247,7 +291,8 @@
   max-width: 100%;
 }
 @media (max-width: 1100px) {
-  .diagnostic-grid {
+  .diagnostic-grid,
+  .diagnostic-grid.diagnostic-grid-three {
     grid-template-columns: minmax(0, 1fr);
   }
   .ribbon-caption {
@@ -464,6 +509,94 @@
   grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
   gap: 12px;
   align-items: stretch;
+}
+.satellite-sky-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 10px 18px 0;
+  padding: 8px 12px;
+  background: #0f1826b8;
+  border: 1px solid #26364b;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #a9bdd6;
+}
+.satellite-sky-legend .legend-group-title {
+  color: #dce8f8;
+  font-weight: 600;
+}
+.satellite-sky-legend .legend-swatch-item,
+.satellite-sky-legend .legend-shape-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.satellite-sky-legend .legend-swatch-item i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.satellite-sky-legend .legend-swatch-item b {
+  color: #eef5ff;
+  font-weight: 600;
+}
+.satellite-sky-legend .legend-swatch-item small {
+  color: #8ea5c2;
+  font-size: 11px;
+}
+.satellite-sky-legend .shape-solid,
+.satellite-sky-legend .shape-hollow,
+.satellite-sky-legend .shape-ring {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.satellite-sky-legend .shape-solid {
+  background: #78adff;
+}
+.satellite-sky-legend .shape-hollow {
+  background: #152133;
+  border: 2px solid #78adff;
+  box-sizing: border-box;
+}
+.satellite-sky-legend .shape-ring {
+  background: #78adff;
+  box-shadow:
+    0 0 0 1.5px #152133,
+    0 0 0 3px #58d8af;
+}
+.satellite-diagnostic-panel {
+  margin-top: 12px;
+}
+.satellite-diagnostic-panel .satellite-panel-heading {
+  padding-bottom: 12px;
+}
+.satellite-signal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  background: #1a2739;
+  border: 1px solid #304259;
+  color: #cbd9ec;
+}
+.satellite-signal-chip.is-used {
+  border-color: #4a78b0;
+  background: #1b2f49;
+  color: #edf4ff;
+}
+.satellite-signal-chip.is-unused {
+  opacity: 0.72;
 }
 .satellite-details .chart-note {
   color: #8096b3;

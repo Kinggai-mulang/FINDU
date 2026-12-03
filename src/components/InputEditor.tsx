@@ -214,17 +214,11 @@ export function InputEditor({
         </Button>
       </Space.Compact>
       {converter && (
-        <>
-          {(['orbit', 'bias'] as const).map((kind) => (
-            <StreamConverter
-              key={kind}
-              kind={kind}
-              name={set.name || title}
-              level={converter.level}
-              onDone={(paths, _directory, info) => void add(paths, info)}
-            />
-          ))}
-        </>
+        <StreamConverter
+          name={set.name || title}
+          level={converter.level}
+          onDone={(paths, _directory, info) => void add(paths, info)}
+        />
       )}
     </div>
   );

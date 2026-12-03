@@ -1,0 +1,17 @@
+# IPSClient 实时配置示例：填写观测流和产品流的地址、端口及挂载点。
+# 当前内置天线表的引擎无需外部 ATX；导入旧配置时实时运行会忽略 GNSS_ATXFile。
+# 天线改正开关仍然有效；后处理的外部天线文件设置不受影响。
+GNSS_PMode = 2;
+GNSS_RoveSampleTime = 1.0;
+GNSS_ARMode = 0;
+GNSS_bUsePPPAntenna = ON;
+ROVE_NTRIP_CasterHost = ;
+ROVE_NTRIP_Port = 2101;
+ROVE_NTRIP_Mountpoint = ;
+ROVE_NTRIP_Format = RTCM3;
+ROVE_NTRIP_DataType = OBS|EPH;
+PRODUCT_NTRIP_Type = SSR;
+PRODUCT_NTRIP_CasterHost = ;
+PRODUCT_NTRIP_Port = 2101;
+PRODUCT_NTRIP_Mountpoint = ;
+PRODUCT_NTRIP_DataType = ORB|CLK|CODE_OSB|PHASE_OSB;

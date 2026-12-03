@@ -118,6 +118,25 @@ const fixture = [
     referenceOnly: [],
   },
 ];
+for (const r of fixture)
+  r.availability = ['orbit', 'clock'].map((kind) => ({
+    kind,
+    start: t0,
+    end: t0 + 1200000,
+    stepSeconds: 300,
+    expected: 4,
+    satellites: ['G01', 'G02', 'C07'].map((sat, i) => ({
+      sat,
+      available: i === 1 ? 0 : 3,
+      spans:
+        i === 1
+          ? []
+          : [
+              [t0, t0 + 300000],
+              [t0 + 600000, t0 + 1200000],
+            ],
+    })),
+  }));
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
 const page = await browser.newPage({ viewport: { width: 1360, height: 1100 } });
 page.setDefaultTimeout(15000);
@@ -130,15 +149,21 @@ await page.addInitScript((results) => {
       window.calls.push({ command, ...args });
       if (command === 'compare_products')
         return {
-          results: results.map((r) => ({
-            ...r,
-            excluded: (args.request.exclude ?? []).filter((sat) => r.candidates.includes(sat)),
-          })),
-          failures: [],
+          results: results
+            .filter((r) => !r.candidates.every((s) => args.request.exclude.includes(s)))
+            .map((r) => ({
+              ...r,
+              excluded: (args.request.exclude ?? []).filter((sat) => r.candidates.includes(sat)),
+            })),
+          failures: results
+            .filter((r) => r.candidates.every((s) => args.request.exclude.includes(s)))
+            .map((r) => ({ name: r.name, error: '剔除后没有剩余的卫星，请恢复一部分卫星' })),
         };
       if (command === 'engine_info') return { capabilities: { product_convert: 3 } };
-      if (command === 'convert_ssr_products')
+      if (command === 'convert_ssr_products') {
+        if (args.request.kind === 'bias') throw new Error('测试：录制流没有偏差');
         return { sp3: 'D:/out/products.sp3', clk: 'D:/out/products.clk', directory: 'D:/out', log: '' };
+      }
       throw new Error('unexpected ' + command);
     },
   };
@@ -162,7 +187,8 @@ await page.getByLabel('对比产品 1路径').fill('D:/p/whu.sp3|D:/p/whu.clk');
 await page.getByLabel('对比产品 1添加路径').click();
 await page.getByRole('button', { name: '添加对比产品' }).click();
 // Product 2 comes from a recorded stream: the engine writes SP3 / CLK and they join the product.
-const converter = page.getByText('从实时录制流生成 SP3 / CLK').nth(1);
+assert.equal(await page.getByText('从实时录制流生成产品').count(), 2);
+const converter = page.getByText('从实时录制流生成产品').nth(1);
 await converter.click();
 const generate = page.getByRole('button', { name: '生成并加入' }).last();
 assert.equal(await generate.isDisabled(), true, 'needs both inputs');
@@ -185,6 +211,23 @@ assert.deepEqual(convertCall.request, {
   startTime: '2026-10-18 09:58:00',
   name: '对比产品 2',
 });
+// The optional bias pass may fail after a successful orbit pass; keep the generated orbit and clock.
+await page.getByRole('button', { name: '添加对比产品' }).click();
+await page.getByText('从实时录制流生成产品').nth(2).click();
+const combined = page.locator('.product-editor[data-role="对比产品 3"]');
+await combined.getByRole('checkbox', { name: 'Bias-SINEX（可选）', exact: true }).check();
+await combined.getByLabel('SSR 流', { exact: true }).fill('D:/rec/ssr.rtcm3');
+await combined.getByLabel('广播星历', { exact: true }).fill('D:/rec/brdc.rnx');
+await combined.getByRole('button', { name: '生成并加入' }).click();
+await combined.getByText('生成失败', { exact: true }).waitFor();
+await combined.getByText('SP3 · products.sp3').waitFor();
+await combined.getByText('CLK · products.clk').waitFor();
+const lastCalls = await page.evaluate(() => window.calls.filter((c) => c.command === 'convert_ssr_products').slice(-2));
+assert.deepEqual(
+  lastCalls.map((c) => c.request.kind),
+  ['orbit', 'bias'],
+);
+await page.getByLabel('移除对比产品 3').click();
 await page.getByLabel('对比产品 1名称').fill('WHU 实时');
 await page.getByLabel('对比产品 2名称').fill('CHC 实时');
 assert.equal(await start.isDisabled(), false);
@@ -195,7 +238,14 @@ const sent = await page.evaluate(() => window.calls.find((c) => c.command === 'c
 assert.deepEqual(sent.request.reference.sp3, ['D:/p/ref_ORB.SP3']);
 assert.deepEqual(sent.request.reference.clk, ['D:/p/ref_CLK.CLK']);
 assert.equal(sent.request.tests.length, 2);
-assert.deepEqual(sent.request.tests[0], { name: 'WHU 实时', sp3: ['D:/p/whu.sp3'], clk: ['D:/p/whu.clk'], apc: false });
+assert.deepEqual(sent.request.tests[0], {
+  name: 'WHU 实时',
+  sp3: ['D:/p/whu.sp3'],
+  clk: ['D:/p/whu.clk'],
+  apc: false,
+  orbitMode: 'auto',
+  orbitSource: undefined,
+});
 assert.deepEqual(sent.request.tests[1].sp3, ['D:/out/products.sp3']);
 assert.deepEqual(sent.request.tests[1].clk, ['D:/out/products.clk']);
 
@@ -224,18 +274,50 @@ await page.locator('[role="tabpanel"]:visible .ant-table-tbody > tr', { hasText:
 await page.getByRole('tab', { name: '时间序列', selected: true }).waitFor();
 await page.locator('[role="tabpanel"]:visible canvas').first().waitFor();
 await page.getByText('钟差（去公共偏移）').click();
+await page.getByText('多星 · 按产品分图', { exact: true }).click();
+await page.getByRole('img', { name: 'CHC 实时 多星时间序列', exact: true }).scrollIntoViewIfNeeded();
+await page.locator('[role="tabpanel"]:visible canvas').nth(1).waitFor();
+assert.equal(await page.locator('[role="tabpanel"]:visible canvas').count(), 2);
+const legend = page.getByLabel('WHU 实时 卫星图例', { exact: true });
+assert.equal(await legend.locator('[data-system="G"]').count(), 1);
+assert.equal(await legend.locator('[data-system="C"]').count(), 1);
+await legend.getByRole('button', { name: 'C07 曲线', exact: true }).click();
+assert.equal(await legend.getByRole('button', { name: 'C07 曲线', exact: true }).getAttribute('aria-pressed'), 'false');
+await legend.getByRole('button', { name: '切换北斗 IGSO', exact: true }).click();
+assert.equal(await legend.getByRole('button', { name: 'C07 曲线', exact: true }).getAttribute('aria-pressed'), 'true');
+await page.getByLabel('时序系统', { exact: true }).click();
+await page.getByText('北斗 · IGSO', { exact: true }).click();
+assert.equal(await legend.getByRole('button', { name: /曲线$/ }).count(), 1);
+await page.getByLabel('时序系统', { exact: true }).click();
+await page.getByText('全部系统', { exact: true }).click();
+await page.screenshot({ path: 'runtime/compare-ui-orbit/multi-series.png', fullPage: true });
+await page.getByText('单星 · 产品对比', { exact: true }).click();
+await page.locator('[role="tabpanel"]:visible canvas').first().waitFor();
+assert.equal(await page.locator('[role="tabpanel"]:visible canvas').count(), 1);
+await page.getByRole('tab', { name: '连续性 / 可用性' }).click();
+await page.getByText('WHU 实时 · 轨道可用性').waitFor();
+await page.getByRole('img', { name: 'CHC 实时 产品连续性', exact: true }).scrollIntoViewIfNeeded();
+await page.locator('[role="tabpanel"]:visible canvas').nth(1).waitFor();
+assert.equal(await page.locator('[role="tabpanel"]:visible canvas').count(), 2);
+await page.screenshot({ path: 'runtime/compare-ui-orbit/availability.png', fullPage: true });
+await page.locator('[role="tabpanel"]:visible .ant-segmented-item-label', { hasText: /^钟差$/ }).click();
+await page.getByText('CHC 实时 · 钟差可用性').waitFor();
 await page.getByRole('tab', { name: '分时统计' }).click();
 await page.locator('[role="tabpanel"]:visible canvas').first().waitFor();
 await page.getByRole('tab', { name: '覆盖情况' }).click();
 await page.getByText(/参考中有、对比产品缺少：G01/).waitFor();
 // A HAS / B2b product refers to the antenna phase centre: one tick sends it with the comparison.
-await page.getByLabel('对比产品 1轨道为天线相位中心').check();
+await page.getByLabel('对比产品 1轨道参考点').click();
+await page.getByText('轨道：去径向常量', { exact: true }).click();
 await start.click();
 await page.waitForFunction(() => {
   const call = window.calls.filter((c) => c.command === 'compare_products').at(-1);
-  return call.request.tests[0].apc === true && !call.request.tests[1].apc;
+  return call.request.tests[0].orbitMode === 'remove' && call.request.tests[1].orbitMode === 'auto';
 });
-await page.getByLabel('对比产品 1轨道为天线相位中心').uncheck();
+await page.getByLabel('对比产品 1轨道参考点').click();
+await page.getByText('轨道：保持原值', { exact: true }).click();
+await start.click();
+await page.getByText('已完成对比：轨道钟差 2 组').last().waitFor();
 
 // Satellite selection: the flagged satellites in one click, then everything back; each change recomputes.
 const expectExclude = (list) =>
@@ -258,6 +340,24 @@ await page.getByText('下面的统计已剔除 2 颗卫星：C07 G31').waitFor()
 await page.getByRole('button', { name: '恢复全部' }).click();
 await expectExclude([]);
 await page.getByText('下面的统计已剔除').waitFor({ state: 'detached' });
+// Native comparison returns no results after every candidate is excluded; recovery must remain mounted.
+await page.getByLabel('按范围选择卫星').fill('C G');
+await page.getByRole('button', { name: /^剔\s?除$/ }).click();
+await expectExclude(['C07', 'G01', 'G31']);
+await page.getByText('已剔除全部卫星，请在上方“卫星筛选”中恢复卫星').waitFor();
+await page.getByTestId('satellite-summary').getByText('参与统计 0 / 3 颗').waitFor();
+await page.getByRole('button', { name: '恢复全部', exact: true }).click();
+await expectExclude([]);
+await page.getByRole('tab', { name: '总览' }).waitFor();
+// Changing input sets must also clear exclusions from the previous files.
+await page.getByLabel('按范围选择卫星').fill('C G');
+await page.getByRole('button', { name: /^剔\s?除$/ }).click();
+await expectExclude(['C07', 'G01', 'G31']);
+await page.getByText('已剔除全部卫星，请在上方“卫星筛选”中恢复卫星').waitFor();
+await page.getByLabel('对比产品 1名称').fill('WHU 已更新');
+await start.click();
+await expectExclude([]);
+await page.getByTestId('satellite-summary').getByText('参与统计 3 / 3 颗').waitFor();
 await page.getByRole('tab', { name: '总览' }).click();
 await page.screenshot({ path: 'runtime/compare-ui-orbit/result.png', fullPage: true });
 assert.deepEqual(errors, []);

@@ -154,13 +154,13 @@ export const BiasResults = memo(function BiasResults({ results }: { results: Bia
                               {h.within !== undefined
                                 ? `落在 ±0.1 周内 · RMS 中位数 ${h.rms.toFixed(3)} 周`
                                 : `各信号 RMS 的中位数 · ${h.rows} 个信号`}
-                              {h.outliers > 0 ? ` · 异常卫星 ${h.outliers}` : ''}
+                              {h.outliers > 0 ? ` · 超阈值卫星－信号项 ${h.outliers}` : ''}
                             </span>
                           </div>
                         );
                       })}
                     </div>
-                    <div className="bias-section-title">各信号的总体 RMS</div>
+                    <div className="bias-section-title">各信号的产品间差值 RMS</div>
                     <Chart
                       label={`${kindNames[kind]} 各信号 RMS`}
                       height={rmsBarHeight(results, kind)}

@@ -261,11 +261,22 @@ def fetch(args):
         for candidate in choice['candidates']:
             (output / candidate['id'] / 'IPSPOS.opt').unlink(missing_ok=True)
     transfer = Transfer(value['settings']['cache'], value['settings']['local_roots'], value['sources']['root'], args.offline, args.timeout, args.attempts)
+    mirror_health = transfer.probe_mirrors(timeout=min(3.5, args.timeout))
+    fresh_sources = Sources(value['repo'], value['sources']['root'])
+    for t in value['tasks'].values():
+        if t.get('kind') != 'atx' and t.get('dtype') and t.get('day'):
+            refreshed = fresh_sources.urls(t['dtype'], t['day'], t.get('prefix'))
+            if refreshed:
+                t['urls'] = refreshed
     results = []
     base_common = [k for k in value['common'] if value['tasks'][k]['kind'] != 'atx']
     default_atx = next(k for k in value['common'] if value['tasks'][k]['kind'] == 'atx')
     all_transfers = {}
     progress_warnings = []
+    try:
+        dump(output / 'progress.json', dict(mirrorHealth=mirror_health, transfers={}))
+    except OSError:
+        pass
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         def execute(ids):
             jobs = {pool.submit(transfer.get, value['tasks'][key]): key for key in set(ids) if key not in all_transfers}
@@ -277,13 +288,28 @@ def fetch(args):
                     all_transfers[key] = dict(id=key, status='internal_error', errors=[dict(message=str(exc))])
                 print(f'{key}: {all_transfers[key]["status"]}', file=sys.stderr, flush=True)
                 try:
-                    dump(output / 'progress.json', dict(transfers={k: {field: t[field] for field in ('id', 'status', 'origin', 'path', 'source', 'errors', 'warnings', 'antenna') if field in t} for k, t in all_transfers.items()}))
+                    dump(output / 'progress.json', dict(mirrorHealth=mirror_health, transfers={k: {field: t[field] for field in ('id', 'status', 'origin', 'path', 'source', 'errors', 'warnings', 'antenna') if field in t} for k, t in all_transfers.items()}))
                 except OSError as exc:
                     # A progress-reader/antivirus sharing conflict must not discard usable products.
                     warning = '进度文件暂不可写，下载结果继续保留：' + str(exc)
                     if warning not in progress_warnings:
                         progress_warnings.append(warning)
                         print(warning, file=sys.stderr, flush=True)
+
+        def fetch_antenna(result, frame):
+            day = value['observation']['start'][:10]
+            key = default_atx if frame == 'IGS20' else f'MGEX_IGS14_atx:{day}'
+            if key not in value['tasks']:
+                urls = Sources(value['repo'], value['sources']['root']).urls('MGEX_IGS14_atx', day)
+                value['tasks'][key] = dict(id=key, kind='atx', day=day, dtype='MGEX_IGS14_atx', prefix=None,
+                                          urls=urls, local_names=['igs14.atx', 'antenna.atx'])
+            value['tasks'][key].update(required_frame=frame,
+                observation_window=[value['observation']['start'], value['observation']['end']],
+                observed_satellites=[sv for sv in value['observation']['satellites'] if sv[0] in value['settings']['systems']])
+            result['atx_task'] = key
+            execute([key])
+            return key
+
         # Download the highest candidate from each center concurrently; lower grades are adaptive.
         execute(base_common + [key for c in value['choices'] if c['candidates'] for key in c['candidates'][0]['tasks']])
         for choice in value['choices']:
@@ -306,14 +332,7 @@ def fetch(args):
                     result.update(status='failed', check=dict(ready=False, errors=['轨道框架不一致或尚无适用天线入口：' + ','.join(sorted(frames))], warnings=[]))
                     break
                 frame = next(iter(frames))
-                atx_key = default_atx if frame == 'IGS20' else 'MGEX_IGS14_atx:' + value['observation']['start'][:10]
-                if atx_key not in value['tasks']:
-                    value['tasks'][atx_key] = dict(id=atx_key, kind='atx', day=value['observation']['start'][:10], dtype='MGEX_IGS14_atx', prefix=None,
-                        urls=Sources(value['repo'], value['sources']['root']).urls('MGEX_IGS14_atx', value['observation']['start'][:10]), local_names=['igs14.atx', 'antenna.atx'])
-                value['tasks'][atx_key]['required_frame'] = frame
-                value['tasks'][atx_key]['observation_window'] = [value['observation']['start'], value['observation']['end']]
-                value['tasks'][atx_key]['observed_satellites'] = [sv for sv in value['observation']['satellites'] if sv[0] in value['settings']['systems']]
-                execute([atx_key])
+                atx_key = fetch_antenna(result, frame)
                 if all_transfers[atx_key]['status'] != 'ok':
                     errors = [f'缺少适用的 {frame} 天线文件']
                     if value['settings']['mode'] == 'ar' and not value['settings'].get('bias_time_system') and any(value['tasks'][k]['kind'] == 'bia' and all_transfers[k]['metadata']['time_system'] not in ('G', 'GPS') for k in candidate['tasks']):
@@ -349,6 +368,12 @@ def fetch(args):
                     result['attempts'].append(dict(bundle=candidate['id'], status='组装/校验失败'))
                 # Product-content defects require diagnosis, never a silent quality downgrade.
                 break
+            if getattr(args, 'antenna_path', '') and result.get('failed_tasks') and 'atx_task' not in result:
+                # The desktop can still assemble a basic PPP configuration from partial products.
+                available = [k for k in candidate['tasks'] if all_transfers[k]['status'] == 'ok']
+                frames = {frame_name(all_transfers[k]['metadata']['frame']) for k in available if value['tasks'][k]['kind'] == 'sp3'}
+                if frames in ({'IGS14'}, {'IGS20'}) and any(value['tasks'][k]['kind'] == 'clk' for k in available):
+                    fetch_antenna(result, next(iter(frames)))
             if result['status'] == 'ready':
                 result['next_action'] = 'deliver_config'
             elif result.get('check', {}).get('errors'):

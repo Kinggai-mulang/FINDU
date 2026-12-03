@@ -117,6 +117,90 @@ export function AtmosphereDiagnostics(props: DiagnosticProps) {
             scale={1000}
             reading={[0, 20]}
           />
+          {(() => {
+            const regionalEnabled = results.some((r) =>
+              (r.diagnostics ?? []).some(
+                (m) =>
+                  m.IonS === 3 ||
+                  m.TrpS === 1 ||
+                  (typeof m.IonSup === 'number' && m.IonSup > 0) ||
+                  (typeof m.NIon === 'number' && m.NIon > 0) ||
+                  (typeof m.NTrp === 'number' && m.NTrp > 0) ||
+                  numeric(m, 'PAge') !== null,
+              ),
+            );
+            if (!regionalEnabled) {
+              return (
+                <div className="diagnostic-compact-banner">
+                  <Tag color="default">未启用区域大气增强</Tag>
+                  <span>当前方案采用非差估计斜电离层与天顶湿延迟（IonS=1, TrpS=0），未同化外部区域大气网格改正。</span>
+                </div>
+              );
+            }
+            const hasBoundAge = results.some((r) => (r.diagnostics ?? []).some((m) => numeric(m, 'PAge') !== null));
+            const hasPulseImpact = results.some((r) =>
+              (r.diagnostics ?? []).some((m) => numeric(m, 'CDPos') !== null || numeric(m, 'CVarR') !== null),
+            );
+            return (
+              <>
+                <div className="diagnostic-grid">
+                  <DiagnosticPanel
+                    {...props}
+                    results={results}
+                    title="区域电离层覆盖与大气约束行数"
+                    fields={['IonSup', 'NIon', 'NIscr', 'NTrp']}
+                    unit="颗 / 行"
+                    note="IonSup 为测站 IPP 落在区域大气网格内的卫星数；NIon 为接受的星间单差电离层约束行数，NIscr 为筛除行数，NTrp 为接受的湿延迟约束行数。"
+                  />
+                  {hasBoundAge && (
+                    <DiagnosticPanel
+                      {...props}
+                      results={results}
+                      title="大气产品龄期与网络"
+                      fields={['PAge']}
+                      unit="s"
+                      note="绑定的区域大气产品龄期（观测 GPST 减产品 GPST）；网络编号 Net 保留在原始诊断中。"
+                    />
+                  )}
+                </div>
+                {!hasBoundAge && (
+                  <div className="diagnostic-compact-banner">
+                    <Tag color="default">等待区域网格绑定</Tag>
+                    <span>
+                      已开启区域大气增强，当前时间窗尚未绑定有效区域大气产品历元；绑定后自动展开产品龄期（PAge）曲线。
+                    </span>
+                  </div>
+                )}
+                {hasPulseImpact ? (
+                  <div className="diagnostic-grid">
+                    <DiagnosticPanel
+                      {...props}
+                      results={results}
+                      title="约束引起的位置变化"
+                      fields={['CDPos']}
+                      unit="mm"
+                      scale={1000}
+                      note="施加区域大气伪观测约束前后三维位置变化量（脉冲点代表同化历元）。"
+                    />
+                    <DiagnosticPanel
+                      {...props}
+                      results={results}
+                      title="位置方差比"
+                      fields={['CVarR']}
+                      note="约束后与约束前位置方差迹之比，小于 1 表示压缩；不是实际定位误差。"
+                    />
+                  </div>
+                ) : (
+                  <div className="diagnostic-compact-banner">
+                    <Tag color="default">等待同化脉冲</Tag>
+                    <span>
+                      当前时间窗尚无区域大气约束同化脉冲样本；收到新大气产品历元并触发批次约束后，自动展开位置变化（CDPos）与方差比（CVarR）。
+                    </span>
+                  </div>
+                )}
+              </>
+            );
+          })()}
           <Collapse
             ghost
             items={[
@@ -176,8 +260,9 @@ export function AtmosphereDiagnostics(props: DiagnosticProps) {
               {...props}
               results={results}
               title="卫星支持与接受更新"
-              fields={['OC', 'FloUse']}
+              fields={['OC', 'ARSup', 'IonSup', 'FloUse']}
               unit="颗"
+              note="对比轨钟支持 OC、相位偏差支持 ARSup、本站区域电离层支持 IonSup 与最终接受更新卫星数 FloUse。"
             />
           </div>
         </>
@@ -212,9 +297,24 @@ export function AtmosphereDiagnostics(props: DiagnosticProps) {
                 { title: '峰值 UTC', dataIndex: 'time', render: (v: string) => v.replace('T', ' ').replace('Z', '') },
                 { title: '峰值 / mm', dataIndex: 'peak', render: (v: number) => format(v, 1) },
                 { title: '连续历元', dataIndex: 'n' },
-                ...['FloUse', 'Q', 'AmbR', 'FltR', 'SlL', 'PRj', 'LRj', 'OC', 'Disc'].map((k) => ({
+                ...[
+                  'FloUse',
+                  'Q',
+                  'IonSup',
+                  'NIon',
+                  'NIscr',
+                  'PAge',
+                  'AmbR',
+                  'FltR',
+                  'SlL',
+                  'PRj',
+                  'LRj',
+                  'OC',
+                  'Disc',
+                ].map((k) => ({
                   title: k,
-                  render: (_: unknown, r: (typeof events)[number]) => format(numeric(r.metric, k), 0),
+                  render: (_: unknown, r: (typeof events)[number]) =>
+                    format(numeric(r.metric, k), k === 'PAge' ? 1 : 0),
                 })),
                 {
                   title: '核查',

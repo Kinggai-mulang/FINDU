@@ -75,7 +75,7 @@ pub fn product_metric(v: &serde_json::Value) -> Option<serde_json::Value> {
     let dt = chrono::DateTime::from_timestamp(stamp, 0)?;
     let mut metric = serde_json::Map::new();
     metric.insert("time".into(), serde_json::json!(dt.to_rfc3339()));
-    for key in ["orbit", "clock", "code", "phase"] {
+    for key in ["orbit", "clock", "code", "phase", "iono", "trop"] {
         let rows: Vec<_> =
             v["products"].as_array().into_iter().flatten().filter(|r| r["component"] == key).collect();
         let counts: Vec<_> = rows.iter().filter_map(|r| r["fresh"].as_u64()).collect();
@@ -92,6 +92,20 @@ pub fn product_metric(v: &serde_json::Value) -> Option<serde_json::Value> {
             .min_by(|a, b| a.abs().total_cmp(&b.abs()));
         metric.insert(key.into(), count);
         metric.insert(format!("{key}Age"), serde_json::json!(age));
+        if key == "trop" {
+            let grids: Vec<_> = rows.iter().filter_map(|r| r["signals"].as_u64()).collect();
+            metric.insert(
+                "tropGrids".into(),
+                if grids.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(grids.iter().sum::<u64>())
+                },
+            );
+        } else if key == "iono" {
+            let nets = rows.iter().filter_map(|r| r["signals"].as_u64()).max();
+            metric.insert("ionoNets".into(), serde_json::json!(nets));
+        }
     }
     Some(serde_json::Value::Object(metric))
 }
@@ -206,7 +220,7 @@ pub fn find_solution_logs(root: &Path) -> Vec<PathBuf> {
                     .lines()
                     .take(256)
                     .map_while(Result::ok)
-                    .any(|l| l.split_whitespace().any(|s| s == "Log=4"))
+                    .any(|l| l.split_whitespace().any(|s| s == "Log=5"))
                 {
                     logs.push(p);
                 }
@@ -223,6 +237,25 @@ pub fn find_solution_log(root: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Select the active solution log in a multi-day / rotatable cluster instance directory.
+pub fn find_latest_solution_log(root: &Path) -> Option<PathBuf> {
+    let paths = find_solution_logs(root);
+    if paths.is_empty() {
+        return None;
+    }
+    let primary: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| !p.file_name().unwrap_or_default().to_string_lossy().contains("_prev_"))
+        .cloned()
+        .collect();
+    let pool = if primary.is_empty() { paths } else { primary };
+    pool.into_iter().max_by(|a, b| {
+        let ma = fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = fs::metadata(b).and_then(|m| m.modified()).ok();
+        ma.cmp(&mb).then_with(|| a.cmp(b))
+    })
 }
 
 pub fn quality_name(q: u8) -> &'static str {
@@ -388,8 +421,8 @@ pub fn read_solution(path: &Path, reference: Option<[f64; 3]>) -> Result<RealRes
         is_live_cache: false,
         product_history: Vec::new(),
         run_id: String::new(),
+        log_version: header.version.unwrap_or_default(),
         solution_mode: header.mode,
-        log_version: 4,
         engine_build_id: String::new(),
         ntrip_log_path: None,
         product_log_path: None,
@@ -442,9 +475,22 @@ mod tests {
         assert_eq!(quality_name(8), "HOLD");
     }
     #[test]
+    fn log5_discovers_and_preserves_atmosphere_markers() {
+        let root = std::env::temp_dir().join(format!("findu-log5-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("solution.log");
+        fs::write(&path, "# Program: IPSPOS Log=5\n# Mode : PPP\n#Week TOW UTC X Y Z Q NIon NTrp PAge CDPos CVarR\n# END OF HEADER\n2438 1 20261001000000.00 6378137 0 0 5 2 0 -1.000 -1.0000 -1.0000\n").unwrap();
+        assert_eq!(find_solution_log(&root), Some(path.clone()));
+        let result = read_solution(&path, None).unwrap();
+        assert_eq!(result.log_version, 5);
+        assert_eq!(result.total_rows, 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+    #[test]
     fn named_log_parser_excludes_invalid_startup_without_inventing_time() {
         let path = std::env::temp_dir().join(format!("findyou-log-{}.log", uuid::Uuid::new_v4()));
-        let header = "# Program: IPSPOS Log=4\n# Mode : PPP\n#Week TOW UTC X Y Z Q FloUse\n# END OF HEADER\n";
+        let header = "# Program: IPSPOS Log=5\n# Mode : PPP\n#Week TOW UTC X Y Z Q FloUse\n# END OF HEADER\n";
         let rows="2086 0 20200102000000.00 -99999999.999 -99999999.999 -99999999.999 0 0\n2438 1 20261001000000.00 6378137 0 0 6 20\n2438 2 20261001000001.00 6378138 2 3 8 21\n";
         fs::write(&path, format!("{header}{rows}")).unwrap();
         let result = read_solution(&path, None).unwrap();
@@ -468,12 +514,12 @@ mod filename_tests {
     fn case_names_and_uppercase_extension_are_content_discovered() {
         let root = std::env::temp_dir().join(format!("named-results-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        let first = root.join("rover_STA_BetaV0.611.LOG");
-        fs::write(&first, "# Program : IPSPOS BetaV0.611 Log=4\n").unwrap();
+        let first = root.join("rover_STA_BetaV0.625.LOG");
+        fs::write(&first, "# Program : IPSPOS BetaV0.625 Log=5\n").unwrap();
         fs::write(root.join("NTRIP.log"), "# StatusLog=1").unwrap();
         assert_eq!(find_solution_log(&root), Some(first.clone()));
-        let second = root.join("rover_KIN_BetaV0.611.log");
-        fs::write(&second, "# Program : IPSPOS Log=4\n").unwrap();
+        let second = root.join("rover_KIN_BetaV0.625.log");
+        fs::write(&second, "# Program : IPSPOS Log=5\n").unwrap();
         assert_eq!(find_solution_logs(&root).len(), 2);
         assert!(find_solution_log(&root).is_none());
         for p in [first, second, root.join("NTRIP.log")] {

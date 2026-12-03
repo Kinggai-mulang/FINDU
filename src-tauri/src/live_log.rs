@@ -51,6 +51,73 @@ impl LineTail {
         }
         Ok((reset, lines))
     }
+
+    /// Seeds the tail at a known byte offset in an existing log file while returning its `#` header lines.
+    pub fn seed_at(&mut self, path: &Path, offset: u64) -> Result<Vec<String>, String> {
+        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        if offset == 0 || len < offset {
+            return Ok(Vec::new());
+        }
+        let mut prefix = vec![0; len.min(64) as usize];
+        f.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+        let head_len = offset.min(65536) as usize;
+        f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut head_bytes = vec![0; head_len];
+        f.read_exact(&mut head_bytes).map_err(|e| e.to_string())?;
+        let mut headers = Vec::new();
+        for line in String::from_utf8_lossy(&head_bytes).lines() {
+            if !line.starts_with('#') {
+                break;
+            }
+            headers.push(line.to_string());
+        }
+        let anchor_len = offset.min(64) as usize;
+        f.seek(SeekFrom::Start(offset - anchor_len as u64)).map_err(|e| e.to_string())?;
+        let mut anchor = vec![0; anchor_len];
+        f.read_exact(&mut anchor).map_err(|e| e.to_string())?;
+        self.offset = offset;
+        self.prefix = prefix;
+        self.anchor = anchor;
+        self.pending.clear();
+        Ok(headers)
+    }
+
+    /// Position the tail near the end of an existing rolling text log on initial attach.
+    pub fn seek_tail(&mut self, path: &Path, max_tail_bytes: u64) {
+        let Ok(mut f) = fs::File::open(path) else { return };
+        let Ok(meta) = f.metadata() else { return };
+        let len = meta.len();
+        if len <= max_tail_bytes {
+            return;
+        }
+        let mut prefix = vec![0; len.min(64) as usize];
+        if f.read_exact(&mut prefix).is_err() {
+            return;
+        }
+        let raw_start = len - max_tail_bytes;
+        if f.seek(SeekFrom::Start(raw_start)).is_err() {
+            return;
+        }
+        let mut probe = vec![0; 512.min((len - raw_start) as usize)];
+        let start = if f.read_exact(&mut probe).is_ok() {
+            probe.iter().position(|b| *b == b'\n').map(|i| raw_start + i as u64 + 1).unwrap_or(raw_start)
+        } else {
+            raw_start
+        };
+        let anchor_len = start.min(64) as usize;
+        if f.seek(SeekFrom::Start(start - anchor_len as u64)).is_err() {
+            return;
+        }
+        let mut anchor = vec![0; anchor_len];
+        if f.read_exact(&mut anchor).is_err() {
+            return;
+        }
+        self.offset = start;
+        self.prefix = prefix;
+        self.anchor = anchor;
+        self.pending.clear();
+    }
 }
 
 #[derive(Default)]
@@ -72,7 +139,7 @@ impl LiveLog {
         let n = |key: &str| fields.get(key).and_then(|v| crate::gnss_log::number(key, v));
         let mut value = crate::results::diagnostic(&fields)?;
         value["solutionMode"] = serde_json::json!(self.header.mode);
-        value["logVersion"] = serde_json::json!(4);
+        value["logVersion"] = serde_json::json!(self.header.version);
         let utc = value["time"].as_str().ok_or("实时 UTC 无效")?.to_string();
         let q = fields["Q"].parse::<u8>().map_err(|_| "实时 Q 无效")?;
         let mut epoch = None;
@@ -129,9 +196,38 @@ mod tests {
         fs::remove_file(p).unwrap();
     }
     #[test]
+    fn seed_at_skips_prior_epochs_and_preserves_headers() {
+        let p = std::env::temp_dir().join(format!("tail-seed-{}", uuid::Uuid::new_v4()));
+        let prior = "# Program: IPSPOS Log=4\n#Week TOW UTC X Y Z Q\n# END OF HEADER\n2438 1 20261201000001.00 6378137 0 0 4\n";
+        fs::write(&p, prior).unwrap();
+        let mut t = LineTail::default();
+        let headers = t.seed_at(&p, prior.len() as u64).unwrap();
+        assert_eq!(headers.len(), 3);
+        assert!(t.read(&p).unwrap().1.is_empty());
+        let next = format!("{prior}2438 2 20261201000002.00 6378137 0 0 4\n");
+        fs::write(&p, next).unwrap();
+        let (reset, lines) = t.read(&p).unwrap();
+        assert!(!reset);
+        assert_eq!(lines, vec!["2438 2 20261201000002.00 6378137 0 0 4"]);
+        fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn log5_live_rows_keep_protocol_and_missing_atmosphere_fields() {
+        let mut p = LiveLog::default();
+        p.line("# Program: IPSPOS Log=5").unwrap();
+        p.line("# Mode : PPP").unwrap();
+        p.line("#Week TOW UTC X Y Z Q NIon NTrp PAge").unwrap();
+        p.line("# END OF HEADER").unwrap();
+        let (_, metrics) = p.line("2438 1 20261001000000.00 6378137 0 0 5 2 0 -1.000").unwrap().unwrap();
+        assert_eq!(metrics["logVersion"], 5);
+        assert_eq!(metrics["NIon"], 2.0);
+        assert_eq!(metrics["NTrp"], 0.0);
+        assert!(metrics["PAge"].is_null());
+    }
+    #[test]
     fn metrics_preserve_unknown_and_origin_is_stable() {
         let mut p = LiveLog::default();
-        p.line("# Program: IPSPOS Log=4").unwrap();
+        p.line("# Program: IPSPOS Log=5").unwrap();
         p.line("# Mode : PPP").unwrap();
         p.line("#Week TOW UTC X Y Z Q FloUse Ratio Obs").unwrap();
         p.line("# END OF HEADER").unwrap();
@@ -147,7 +243,7 @@ mod tests {
     #[test]
     fn a_missing_coordinate_cannot_be_replaced_with_zero() {
         let mut p = LiveLog::default();
-        p.line("# Program: IPSPOS Log=4").unwrap();
+        p.line("# Program: IPSPOS Log=5").unwrap();
         p.line("# Mode : RTK").unwrap();
         p.line("#Week TOW UTC X Y Z Q VX").unwrap();
         p.line("# END OF HEADER").unwrap();

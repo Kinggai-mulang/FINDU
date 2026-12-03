@@ -436,6 +436,115 @@
 .downloads-page .download-form-grid > div {
   min-width: 0;
 }
+.download-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid #2e3e55;
+  border-radius: 12px;
+  background: #151f2e;
+}
+.mirror-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border: 1px solid #2c3d54;
+  border-radius: 12px;
+  background: #141e2c;
+  font-size: 12.5px;
+  color: #b7c7dc;
+}
+.mirror-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #1c293c;
+  border: 1px solid #30445f;
+  font-size: 12px;
+}
+.mirror-pill i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.mirror-pill.is-ok i {
+  background: #58d8af;
+}
+.mirror-pill.is-down {
+  opacity: 0.65;
+}
+.mirror-pill.is-down i {
+  background: #7f93ad;
+}
+.station-picker-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.station-index-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.station-index-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid #31445e;
+  background: #172232;
+  color: #b5c6dc;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.station-index-btn:hover {
+  border-color: #5d8fd6;
+  color: #ffffff;
+}
+.station-index-btn.is-active {
+  background: #28518a;
+  border-color: #69a8ff;
+  color: #ffffff;
+  font-weight: 600;
+}
+.station-selected-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: #141d2b;
+  border: 1px solid #2b3b52;
+  max-height: 92px;
+  overflow-y: auto;
+}
+.product-type-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-bottom: 16px;
+}
+.product-type-checks .ant-checkbox-wrapper {
+  margin: 0;
+}
+.job-mirror-mini {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
 
 .column-resize-handle::after {
   content: '';
@@ -454,4 +563,47 @@
 body.column-resizing {
   cursor: col-resize;
   user-select: none;
+}
+
+.batch-opt-sync-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border: 1px solid #2f435e;
+  border-radius: 10px;
+  background: #141f2e;
+}
+.batch-summary-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.batch-summary-kpis > div {
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid #28384f;
+  background: #131c29;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.batch-summary-kpis span {
+  font-size: 11.5px;
+  color: #8fa6c4;
+}
+.batch-summary-kpis strong {
+  font-size: 18px;
+  color: #eaf2ff;
+}
+.batch-summary-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
 }

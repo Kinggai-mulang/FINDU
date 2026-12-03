@@ -98,8 +98,12 @@ impl Parser {
             return Err("状态日志时间倒退，请分开不同会话".into());
         }
         let (key, row, week, tow) = if self.kind == "NTRIP" {
-            let role = fields["Role"];
-            if !["ROVE", "BASE", "PRODUCT", "BIAS", "ATMO"].contains(&role) {
+            // `IPSClient --cluster` emits `PROD` whereas standalone emits `PRODUCT`; normalize to `PRODUCT`.
+            let role = match fields["Role"] {
+                "PROD" => "PRODUCT",
+                other => other,
+            };
+            if !["ROVE", "BASE", "PRODUCT", "BIAS", "ATMO", "EPH"].contains(&role) {
                 return Err("未知 Ntrip 流角色".into());
             }
             let state = uint("State")?;
@@ -120,7 +124,7 @@ impl Parser {
             )
         } else {
             let component = fields["Component"];
-            if !["orbit", "clock", "code", "phase"].contains(&component) {
+            if !["orbit", "clock", "code", "phase", "iono", "trop"].contains(&component) {
                 return Err("未知产品状态组件".into());
             }
             let week = uint("Week")?;
@@ -278,6 +282,10 @@ mod tests {
         assert_eq!(n.snapshot().unwrap()["streams"][1]["lastArrival"], 0);
         n.line("1792579201 ROVE 2 0 0 2 10 1 0 1792579100 0 0 0").unwrap();
         assert_eq!(n.snapshot().unwrap()["streams"].as_array().unwrap().len(), 1);
+        n.line("1792579201 PROD 2 0 0 1 4096 12 0 1792579201 0 12 0").unwrap();
+        let streams = n.snapshot().unwrap()["streams"].as_array().unwrap().clone();
+        assert_eq!(streams.len(), 2);
+        assert!(streams.iter().any(|s| s["role"] == "PRODUCT" && s["bytes"] == 4096));
     }
     #[test]
     fn product_signed_age_and_final_same_second_rows_remain_native() {
@@ -287,10 +295,15 @@ mod tests {
         );
         p.line("1792579200 2441 300 orbit GPS 8 0 0 2441 302 -2").unwrap();
         p.line("1792579200 2441 300 clock GAL 5 5 0 2441 299 1").unwrap();
+        p.line("1792579200 2441 300 iono GPS 7 7 4 2441 295 5").unwrap();
+        p.line("1792579200 2441 300 trop ALL 4 4 216 2441 295 5").unwrap();
         p.line("1792579200 2441 300 orbit GPS 8 3 0 2441 300 0").unwrap();
         let m = crate::results::product_metric(&p.snapshot().unwrap()).unwrap();
         assert_eq!(m["orbit"], 3);
-        assert_eq!(p.snapshot().unwrap()["products"].as_array().unwrap().len(), 2);
+        assert_eq!(m["iono"], 7);
+        assert_eq!(m["trop"], 4);
+        assert_eq!(m["tropGrids"], 216);
+        assert_eq!(p.snapshot().unwrap()["products"].as_array().unwrap().len(), 4);
         assert!(p.line("1792579201 2441 300 orbit GPS 2 3 0 2441 300 0").is_err());
     }
 }

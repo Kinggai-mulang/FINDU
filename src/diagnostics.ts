@@ -1,6 +1,7 @@
 import type { RealtimeMetrics, ResultSet } from '../contracts';
 import { enuVelocity } from './velocity';
 import { enu, estimateInterval, median, metricKey, quantile, type Cohort, type Window } from './analysis';
+import { getColumnStore, shareColumnStore, type NumericWireColumn } from './services/result-wire';
 
 import { solverMode } from './domain';
 export { solverMode, arEnabled } from './domain';
@@ -18,8 +19,35 @@ export const fieldInfo: Record<string, { name: string; unit: string; scale: numb
   VE: { name: '东向速度', unit: 'm/s', scale: 1, note: '按同历元流动站位置旋转 ECEF 测量速度；原始 VX/VY/VZ 保留。' },
   VN: { name: '北向速度', unit: 'm/s', scale: 1, note: '当前流动站位置的局部北向速度。' },
   VU: { name: '天向速度', unit: 'm/s', scale: 1, note: '当前流动站位置的局部天向速度。' },
+  Obs: { name: '观测卫星', unit: '颗', scale: 1, note: '启用星座内的流动站观测卫星数（SPP 可做）。' },
+  OC: {
+    name: '轨钟支持卫星',
+    unit: '颗',
+    scale: 1,
+    note: '配置排除后、高度角筛选前具备有效精密轨道与钟差的卫星数（基础浮点 PPP 可做）。',
+  },
+  IFBSup: {
+    name: '多频码偏差支持卫星',
+    unit: '颗',
+    scale: 1,
+    note: '同时具备双频基准码与额外频点有效码/OSB 的卫星数（多频 PPP 可做）。',
+  },
+  ARSup: {
+    name: '相位偏差支持卫星',
+    unit: '颗',
+    scale: 1,
+    note: '具备有效轨钟且至少一个频点相位观测匹配到有效相位 OSB 的卫星数（PPP-AR 可做）。',
+  },
+  IonSup: {
+    name: '区域电离层支持卫星',
+    unit: '颗',
+    scale: 1,
+    note: '当前历元测站上空穿刺点（IPP）落入区域网格且具备有效斜路径电离层参考的卫星数（PPP-RTK 电离层约束可做）。',
+  },
+  FloIn: { name: '进入更新卫星', unit: '颗', scale: 1, note: '通过验前筛选进入本历元滤波观测更新的卫星数。' },
+  FloUse: { name: '接受更新卫星', unit: '颗', scale: 1, note: '观测更新被接受所用的支持卫星数。' },
   ZWD: { name: '湿天顶延迟', unit: 'mm', scale: 1000, note: '浮点湿延迟状态；保留合法负值，不等同于模型湿延迟。' },
-  ZHD: { name: '干天顶延迟模型', unit: 'm', scale: 1, note: 'UNB3m 模型值，不是估计湿延迟。' },
+  ZHD: { name: '干天顶延迟模型', unit: 'm', scale: 1, note: 'UNB3m 模型值或区域产品干延迟，不是估计湿延迟。' },
   TrpSRMS: {
     name: '对流层形式不确定度',
     unit: 'mm',
@@ -50,6 +78,60 @@ export const fieldInfo: Record<string, { name: string; unit: string; scale: numb
     scale: 1,
     note: '星间条件方差消减比例的 P95；不是相关系数或固定成功率。',
   },
+  IonS: {
+    name: '电离层处理模式',
+    unit: '',
+    scale: 1,
+    note: '1 为非差非组合电离层估计，3 为非差估计叠加区域网络电离层约束。',
+  },
+  TrpS: {
+    name: '对流层增强模式',
+    unit: '',
+    scale: 1,
+    note: '0 为无外部对流层增强，1 为区域干延迟替换与湿天顶延迟约束。',
+  },
+  PAge: {
+    name: '大气产品龄期',
+    unit: 's',
+    scale: 1,
+    note: '当前绑定区域大气产品相对观测参考时间的龄期；未绑定时为缺测。',
+  },
+  Net: {
+    name: '区域大气网络号',
+    unit: '',
+    scale: 1,
+    note: '当前测站绑定的区域大气子网编号（0 表示未绑定）。',
+  },
+  NIon: {
+    name: '电离层单差约束行',
+    unit: '行',
+    scale: 1,
+    note: '本历元实际进入 GLS 约束批次的星间单差电离层虚拟观测行数（新产品到达时同化）。',
+  },
+  NIscr: {
+    name: '电离层筛除约束行',
+    unit: '行',
+    scale: 1,
+    note: '因 3σ 新息门限或无效方差在批次同化前被筛除的候选电离层单差行数。',
+  },
+  NTrp: {
+    name: '对流层湿延迟约束行',
+    unit: '行',
+    scale: 1,
+    note: '本历元实际接受的区域天顶湿延迟（ZWD）虚拟观测约束行数（0 或 1）。',
+  },
+  CDPos: {
+    name: '大气约束位置变化',
+    unit: 'mm',
+    scale: 1000,
+    note: '本历元施加区域大气约束批次前后的三维位置向量变化模长；未执行同化时为缺测。',
+  },
+  CVarR: {
+    name: '大气约束位置方差比',
+    unit: '',
+    scale: 1,
+    note: '施加区域大气约束后与约束前的位置协方差迹之比（小于 1 表示形式方差压缩）。',
+  },
   Com: { name: '共同观测卫星', unit: '颗', scale: 1, note: '筛选前共同卫星。' },
   UDS: { name: '非差支持卫星', unit: '颗', scale: 1, note: '满足输入条件的流动站非差支持。' },
   SDS: { name: '单差支持卫星', unit: '颗', scale: 1, note: '至少有一个共同信号被选择。' },
@@ -68,30 +150,41 @@ export const fieldInfo: Record<string, { name: string; unit: string; scale: numb
 };
 
 /** Preserve every point and explicit null; insert a break for absent epochs, never bridge a gap. */
-const timeCache = new WeakMap<RealtimeMetrics[], { times: number[]; interval: number }>();
+const timeCache = new WeakMap<RealtimeMetrics[], { times: ArrayLike<number>; interval: number }>();
 /**
  * Parsed UTC milliseconds and the median row spacing of one diagnostics array. Charts, state ribbons and windows
- * all need them; parsing 170 000 timestamps and sorting their spacings once per array instead of once per chart
- * field is what keeps long post-processing results responsive.
+ * all need them; binary-decoded results reuse their zero-copy Float64Array timestamps without Date.parse().
  */
 export function rowTimes(rows: RealtimeMetrics[]) {
   let hit = timeCache.get(rows);
   if (!hit) {
-    const times = rows.map((m) => Date.parse(m.time));
-    const steps = times
-      .slice(1)
-      .map((t, i) => t - times[i])
-      .filter((t) => t > 0);
+    const wireTime = getColumnStore(rows)?.timeMs;
+    const times: ArrayLike<number> =
+      wireTime && wireTime.length === rows.length ? wireTime : rows.map((m) => Date.parse(m.time));
+    const steps: number[] = [];
+    for (let i = 1; i < times.length; i++) {
+      const dt = times[i] - times[i - 1];
+      if (dt > 0) steps.push(dt);
+    }
     hit = { times, interval: median(steps) ?? 1000 };
     timeCache.set(rows, hit);
   }
   return hit;
 }
 
+function readWireNumeric(col: NumericWireColumn, index: number): number | null {
+  if (col.kind === 'int') {
+    const code = col.codes[index];
+    return code === col.nil ? null : code / col.scale;
+  }
+  const v = col.values[index];
+  return Number.isFinite(v) ? v : null;
+}
+
 /**
  * One chart field as columns: time, display value, raw value (NaN = null) and -1/0/1 for points clamped to the
  * reading window, with a null break inserted at each gap. Long results are thinned before any point object is
- * built, so a 170 000-row field no longer allocates 170 000 small arrays.
+ * built, and binary-decoded results read TypedArray columns directly without per-row object lookups.
  */
 export interface SampleColumns {
   length: number;
@@ -108,6 +201,7 @@ export function chartColumns(
   display?: [number, number],
 ): SampleColumns {
   const { times, interval } = rowTimes(rows);
+  const wireCol = getColumnStore(rows)?.numeric.get(key);
   // At most one gap marker per row.
   const capacity = rows.length * 2;
   const time = new Float64Array(capacity),
@@ -124,7 +218,7 @@ export function chartColumns(
       value[n] = raw[n] = NaN;
       n++;
     }
-    const r = numeric(rows[i], key);
+    const r = wireCol ? readWireNumeric(wireCol, i) : numeric(rows[i], key);
     let v = r === null ? null : r * scale;
     if (log) v = r === null || r < 0 ? null : Math.max(0.0001, r);
     overflow[n] = v === null || !display ? 0 : v < display[0] ? -1 : v > display[1] ? 1 : 0;
@@ -179,8 +273,13 @@ export function diagnosticCohort(results: ResultSet[], cohort: Cohort): ResultSe
 
 export function atmosphereStats(results: ResultSet[], common = false) {
   const ppp = results.filter((r) => solverMode(r) === 'PPP');
+  const baseKeys = ['ZHD', 'ZWD', 'TrpSRMS', 'IonDRMS', 'ZWDUCor', 'IAC50', 'IAC95'];
+  const ppprtkKeys = ['IonSup', 'PAge', 'NIon', 'NIscr', 'NTrp', 'CDPos', 'CVarR'].filter((k) =>
+    ppp.some((r) => (r.diagnostics ?? []).some((m) => numeric(m, k) !== null)),
+  );
+  const activeKeys = new Set([...baseKeys, ...ppprtkKeys]);
   return Object.entries(fieldInfo)
-    .filter(([key]) => ['ZHD', 'ZWD', 'TrpSRMS', 'IonDRMS', 'ZWDUCor', 'IAC50', 'IAC95'].includes(key))
+    .filter(([key]) => activeKeys.has(key))
     .flatMap(([key, info]) => {
       const sets = ppp.map(
         (r) => new Set((r.diagnostics ?? []).filter((m) => accepted(m) && numeric(m, key) !== null).map(metricKey)),
@@ -218,11 +317,7 @@ export function atmosphereEvents(results: ResultSet[], thresholdMm = 20) {
     .filter((r) => solverMode(r) === 'PPP')
     .flatMap((r) => {
       const rows = r.diagnostics ?? [];
-      const times = rows
-        .slice(1)
-        .map((m, i) => Date.parse(m.time) - Date.parse(rows[i].time))
-        .filter((v) => v > 0);
-      const interval = median(times) ?? 1000;
+      const { times: parsedTimes, interval } = rowTimes(rows);
       const events: {
         id: string;
         name: string;
@@ -235,9 +330,10 @@ export function atmosphereEvents(results: ResultSet[], thresholdMm = 20) {
       }[] = [];
       let last: (typeof events)[number] | undefined;
       let previous = 0;
-      for (const m of rows) {
+      for (let idx = 0; idx < rows.length; idx++) {
+        const m = rows[idx];
         const raw = numeric(m, 'IonDRMS');
-        const t = Date.parse(m.time);
+        const t = parsedTimes[idx];
         if (!accepted(m) || raw === null || raw * 1000 < thresholdMm) {
           last = undefined;
           previous = t;
@@ -303,13 +399,28 @@ export function atmosphereWindowStats(results: ResultSet[], common = false) {
 
 /** Derived display fields keep their source epoch; Q and VQ have independent validity. */
 const geometryCache = new WeakMap<object, { epochs: unknown; diagnostics: RealtimeMetrics[] }>();
+const DERIVED_GEOMETRY_KEYS = new Set([
+  'Baseline',
+  'BaselineE',
+  'BaselineN',
+  'BaselineU',
+  'BaseMove',
+  'Speed',
+  'VE',
+  'VN',
+  'VU',
+  'Speed2D',
+  'Up',
+]);
 /** Derived baseline, velocity and Up columns; cached per diagnostics array because it copies every row. */
 export function geometryDiagnostics(r: ResultSet): ResultSet {
   const source = r.diagnostics ?? [];
   const hit = geometryCache.get(source);
   if (hit && hit.epochs === r.epochs) return { ...r, diagnostics: hit.diagnostics };
   const derived = deriveGeometry(r);
-  geometryCache.set(source, { epochs: r.epochs, diagnostics: derived.diagnostics ?? [] });
+  const derivedRows = derived.diagnostics ?? [];
+  shareColumnStore(source, derivedRows, DERIVED_GEOMETRY_KEYS);
+  geometryCache.set(source, { epochs: r.epochs, diagnostics: derivedRows });
   return derived;
 }
 function deriveGeometry(r: ResultSet): ResultSet {
@@ -374,14 +485,33 @@ export function diagnosticInterval(r: ResultSet) {
   );
 }
 
-export function stateSegments(rows: RealtimeMetrics[], key: 'Q' | 'AC') {
+export function stateSegments(rows: RealtimeMetrics[], key: 'Q' | 'AC' | 'atmosphere') {
   const { times, interval } = rowTimes(rows);
-  const segments: { start: number; end: number; value: number; solution: RealtimeMetrics['solution'] }[] = [];
+  const segments: {
+    start: number;
+    end: number;
+    value: number;
+    solution: RealtimeMetrics['solution'];
+    sample?: RealtimeMetrics;
+  }[] = [];
   let previous: number | undefined;
   let current: (typeof segments)[number] | undefined;
   for (let i = 0; i < rows.length; i++) {
     const m = rows[i];
-    const raw = numeric(m, key);
+    const ion = key === 'atmosphere' ? numeric(m, 'NIon') : null;
+    const trp = key === 'atmosphere' ? numeric(m, 'NTrp') : null;
+    const page = key === 'atmosphere' ? numeric(m, 'PAge') : null;
+    const ionSup = key === 'atmosphere' ? numeric(m, 'IonSup') : null;
+    const raw =
+      key === 'atmosphere'
+        ? ion !== null && trp !== null && ion >= 0 && trp >= 0
+          ? ion > 0 || trp > 0
+            ? (ion > 0 ? 1 : 0) + (trp > 0 ? 2 : 0)
+            : (page !== null && page >= 0) || (ionSup !== null && ionSup > 0)
+              ? 4
+              : 0
+          : null
+        : numeric(m, key);
     const at = times[i];
     if (raw === null || !Number.isFinite(at)) {
       current = undefined;
@@ -391,7 +521,7 @@ export function stateSegments(rows: RealtimeMetrics[], key: 'Q' | 'AC') {
     if (current && current.value === value && previous !== undefined && at - previous <= interval * 1.5) {
       current.end = at;
     } else {
-      current = { start: at, end: at, value, solution: m.solution };
+      current = { start: at, end: at, value, solution: m.solution, ...(key === 'atmosphere' ? { sample: m } : {}) };
       segments.push(current);
     }
     previous = at;

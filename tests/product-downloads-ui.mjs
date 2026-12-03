@@ -27,84 +27,193 @@ try {
         if (command === 'runtime_paths') return { root: 'D:/test/runtime' };
         if (command === 'validate_input_path') return args.path;
         if (command === 'plugin:dialog|open') return 'D:/local/igs20.atx';
+        if (command === 'probe_product_mirrors')
+          return {
+            checkedAt: '2026-11-30T07:00:00Z',
+            proxy: 'http://127.0.0.1:7890',
+            mirrors: [
+              { host: 'bdspride.com', label: '武大 PRIDE 国内镜像', ok: true, route: 'direct', latencyMs: 260 },
+              { host: 'igs.bkg.bund.de', label: '德国 BKG HTTPS 中心', ok: true, route: 'proxy', latencyMs: 410 },
+            ],
+          };
         if (command === 'product_jobs')
-          return ['running', 'unavailable', 'ok'].map((status, index) => ({
-            job: {
-              id: String(index),
-              name: ['DCB 更新中', 'DCB 缺失', 'DCB 缓存回退'][index],
-              status: 'ready',
-              request: { centers: ['WHU'], grade: 'final', mode: 'ar', motion: 'static' },
+          return [
+            {
+              job: {
+                id: '0',
+                name: 'ROVE_ALLOY.rtcm3',
+                status: 'ready',
+                request: { jobKind: 'prepare', centers: ['WHU'], grade: 'rapid', mode: 'ar', motion: 'static' },
+              },
+              manifest: { ready: true, results: [{ id: 'one', status: 'ready', opt: 'D:/test/one.opt' }] },
             },
-            manifest: { ready: true, results: [{ id: 'one', status: 'ready', opt: 'D:/test/one.opt' }] },
-            dcb: {
-              status,
-              ...(status === 'ok'
-                ? {
-                    origin: 'cache',
-                    updateStatus: 'fallback',
-                    checkedAt: '2026-11-04T09:00:00Z',
-                    metadata: {
-                      start_gpst: '2026-10-31T00:00:00',
-                      end_gpst: '2026-11-01T00:00:00',
-                      hold_expiry_gpst: '2026-11-16T00:00:00',
-                    },
-                  }
-                : {}),
+            {
+              job: {
+                id: '1',
+                name: '批量观测 · 5 站 · 2026-11-25 ~ 2026-11-26',
+                status: 'incomplete',
+                request: {
+                  jobKind: 'batch_observations',
+                  stations: ['WUH200CHN', 'JFNG00CHN'],
+                  obsRate: '30s',
+                  startDate: '2026-11-25',
+                  endDate: '2026-11-26',
+                  centers: ['WHU'],
+                  grade: 'rapid',
+                  mode: 'ar',
+                  motion: 'static',
+                },
+              },
+              manifest: {
+                jobKind: 'batch_observations',
+                ready: false,
+                archiveRoot: 'D:/test/runtime/downloads/1/files',
+                counts: { total: 10, ok: 8, failed: 2 },
+                results: [],
+              },
             },
-          }));
+            {
+              job: {
+                id: '2',
+                name: '批量观测 · 105 站 · 2026-11-28',
+                status: 'incomplete',
+                request: {
+                  jobKind: 'batch_observations',
+                  stations: ['WUH200CHN', 'WTZR00DEU'],
+                  obsRate: '30s',
+                  startDate: '2026-11-28',
+                  endDate: '2026-11-28',
+                  preparePost: true,
+                  centers: ['WHU'],
+                  grade: 'rapid',
+                  mode: 'ar',
+                  motion: 'static',
+                },
+              },
+              manifest: {
+                jobKind: 'batch_observations',
+                ready: false,
+                archiveRoot: 'D:/test/runtime/downloads/2/files',
+                obsRoot: 'D:/test/runtime/downloads/2/files/obs',
+                sharedProductsRoot: 'D:/test/runtime/downloads/2/files/products',
+                optsRoot: 'D:/test/runtime/downloads/2/files/opts',
+                sharedProductCount: 5,
+                counts: { total: 105, ok: 90, failed: 15 },
+                results: Array.from({ length: 70 }, (_, i) => ({
+                  id: `S${i}_2026-11-28_WHU_RAPID`,
+                  status: 'ready',
+                  opt: `D:/test/runtime/downloads/2/files/opts/S${i}.opt`,
+                })),
+              },
+            },
+            {
+              job: {
+                id: '3',
+                name: '批量观测 · 20 站 · 2026-11-28',
+                status: 'running',
+                request: {
+                  jobKind: 'batch_observations',
+                  stations: ['WUH200CHN'],
+                  obsRate: '30s',
+                  startDate: '2026-11-28',
+                  endDate: '2026-11-28',
+                  preparePost: true,
+                  centers: ['WHU'],
+                  grade: 'rapid',
+                  mode: 'ar',
+                  motion: 'static',
+                },
+              },
+              plan: {
+                jobKind: 'batch_observations',
+                tasks: { A: { kind: 'obs', day: '2026-11-28' }, B: { kind: 'obs', day: '2026-11-28' } },
+              },
+              progress: {
+                phase: {
+                  stage: 'downloading_products',
+                  title: '阶段 2/3 · 正在下载并校验多站共用精密产品（4 / 5）',
+                  detail: '星历、天线、轨道、钟差与相位 OSB 全天仅下载一份，供所有测站共享读取…',
+                  done: 4,
+                  total: 5,
+                },
+                transfers: { A: { id: 'A', status: 'ok' } },
+              },
+            },
+          ];
+        if (command === 'import_opts')
+          return args.paths.map((p) => ({ sourcePath: p, name: p.split('/').at(-1), text: 'GNSS_PMode=3;' }));
         if (command.startsWith('plugin:')) return 1;
         return null;
       },
     };
   });
   await page.goto('http://127.0.0.1:1420/runtime/downloads-ui/index.html');
-  await page.getByText(/产品与 OPT：D:\/test\/runtime\/downloads/).waitFor();
-  await page.getByText(/产品缓存：D:\/test\/runtime\/cache\/products/).waitFor();
-  await page.getByText(/目录随程序所在位置自动确定并创建/).waitFor();
-  await page.getByText('主配置可用 · DCB 仍在准备', { exact: true }).waitFor();
-  await page.getByText('配置可用 · 存在缺项', { exact: true }).waitFor();
-  await page.getByText('配置可用 · 产品版本未联网确认', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: '重新检查主产品' }).first().isDisabled(), true);
-  await page.getByRole('button', { name: '清除已结束' }).click();
-  const dismissed = await page.evaluate(() => window.calls.find((call) => call.command === 'dismiss_products'));
-  assert.equal(dismissed.args.ids, null, 'backend clears completed records beyond the visible page too');
-  assert.equal(await page.locator('.ant-progress').count(), 0, 'candidate counts must not imply download percent');
-  assert.equal(await page.getByText(/文件拖放未就绪/).count(), 0);
-  assert.equal(await page.locator('.downloads-layout').evaluate((node) => getComputedStyle(node).display), 'grid');
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-  await page.getByText('天线与 DCB', { exact: true }).waitFor();
-  assert.ok(await page.getByText('拖入DCB 码偏差文件，或点击浏览', { exact: true }).isVisible());
+  await page.getByText(/下载与任务目录：D:\/test\/runtime\/downloads/).waitFor();
+  await page.getByText(/全局复用缓存：D:\/test\/runtime\/cache\/products/).waitFor();
+  assert.equal(await page.getByRole('textbox', { name: 'GNSS_DCBFile' }).count(), 0, 'DCB UI must be removed');
+  await page.getByText('配置可用', { exact: true }).waitFor();
+  await page.getByText('部分完成 · 已成功保存 8 / 10 项', { exact: true }).waitFor();
+  await page
+    .getByText('已生成 70 个测站解算方案（成功下载 90 / 105 站，15 站未发布已跳过）', { exact: true })
+    .waitFor();
+  await page.getByText('阶段 2/3 · 正在下载并校验多站共用精密产品（4 / 5）', { exact: true }).waitFor();
+  await page.getByText('4 / 5', { exact: true }).waitFor();
+  await page.getByText(/共用精密产品：products\/（共 5 份只读共享文件）/).waitFor();
+  await page.getByRole('button', { name: '送入后处理 · 70 个方案', exact: true }).click();
+  const importCalls = await page.evaluate(() => window.calls.filter((c) => c.command === 'import_opts'));
+  assert.equal(importCalls.length, 3, '70 OPTs must be imported in chunks of <= 32');
+  assert.deepEqual(
+    importCalls.map((c) => c.args.paths.length),
+    [32, 32, 6],
+  );
+
+  // Mirror probe strip
+  await page.getByRole('button', { name: /测试镜像与测速/ }).click();
+  await page.getByText(/武大 PRIDE 国内镜像/).waitFor();
+
+  // Mode 1: Prepare by observation
   await page.getByRole('button', { name: '选择 GNSS_ATXFile', exact: true }).click();
   await page.waitForFunction(
     () => document.querySelector('[aria-label="GNSS_ATXFile"]').value === 'D:/local/igs20.atx',
   );
-  assert.equal(
-    await page.getByRole('textbox', { name: 'GNSS_ATXFile', exact: true }).inputValue(),
-    'D:/local/igs20.atx',
-  );
-  const updateAntenna = page.getByRole('checkbox', {
-    name: '自动选择天线时，允许下载并检查匹配 ANTEX 的版本',
-    exact: true,
-  });
-  assert.ok(await updateAntenna.isDisabled());
-  await page.getByRole('textbox', { name: 'GNSS_DCBFile', exact: true }).fill('D:/local/CAS_DSB.BSX');
   await page.getByRole('textbox', { name: '产品下载观测路径', exact: true }).fill('D:/local/obs.rnx');
   await page.getByRole('button', { name: /准备产品并生成 OPT/ }).click();
   const prepared = await page.evaluate(() => window.calls.find((c) => c.command === 'start_product').args.request);
+  assert.equal(prepared.jobKind, 'prepare');
   assert.equal(prepared.antennaPath, 'D:/local/igs20.atx');
-  assert.equal(prepared.dcbPath, 'D:/local/CAS_DSB.BSX');
-  await page.getByRole('button', { name: '清空 GNSS_ATXFile', exact: true }).click();
-  await page.getByRole('button', { name: '清空 GNSS_DCBFile', exact: true }).click();
-  assert.ok(await updateAntenna.isEnabled());
-  assert.equal(await page.getByText('自动检查更新', { exact: true }).count(), 2);
-  await page.screenshot({ path: 'runtime/downloads-ui/statuses.png', fullPage: true });
-  const preview = await browser.newPage();
-  await preview.goto('http://127.0.0.1:1420/runtime/downloads-ui/index.html');
-  await preview.getByText('桌面版启动后显示实际存储位置。', { exact: true }).waitFor();
-  assert.equal(await preview.getByText(/产品与 OPT：/).count(), 0);
-  await preview.close();
+  await page.screenshot({ path: 'runtime/downloads-ui/mode1-prepare.png', fullPage: true });
+
+  // Mode 2: Batch products (no antenna checkboxes!)
+  await page.getByText('批量下载产品（按日期段）').click();
+  await page.getByText('SP3 精密轨道').waitFor();
+  assert.equal(await page.getByRole('textbox', { name: 'GNSS_ATXFile' }).count(), 0, 'Batch products omits antenna');
+  await page.getByRole('button', { name: '开始批量下载产品' }).click();
+  const batchProd = await page.evaluate(
+    () => window.calls.filter((c) => c.command === 'start_product').at(-1).args.request,
+  );
+  assert.equal(batchProd.jobKind, 'batch_products');
+  assert.ok(batchProd.productTypes.includes('sp3') && batchProd.productTypes.includes('nav'));
+  await page.screenshot({ path: 'runtime/downloads-ui/mode2-batch-products.png', fullPage: true });
+
+  // Mode 3: Batch observations with station table (continent + A-Z + coordinates + multi/select-all)
+  await page.getByText('批量下载观测数据（勾选测站）').click();
+  await page.getByText(/30\.53°N, 114\.36°E/).waitFor();
+  await page.getByRole('button', { name: /亚洲 \(/ }).click();
+  await page.getByRole('button', { name: /全选当前筛选/ }).click();
+  await page.getByText('按首字母 (A–Z) 排列').click();
+  await page.getByRole('button', { name: 'W', exact: true }).click();
+  await page.getByText('WTZR').waitFor();
+  await page.getByRole('button', { name: /开始批量下载观测数据/ }).click();
+  const batchObs = await page.evaluate(
+    () => window.calls.filter((c) => c.command === 'start_product').at(-1).args.request,
+  );
+  assert.equal(batchObs.jobKind, 'batch_observations');
+  assert.ok(batchObs.stations.includes('WUH200CHN') && batchObs.stations.includes('BJFS00CHN'));
+  await page.screenshot({ path: 'runtime/downloads-ui/mode3-batch-obs.png', fullPage: true });
+
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   assert.deepEqual(errors, []);
-  console.log('Product downloads UI: three readiness states, safe dismiss, no script errors or horizontal overflow');
+  console.log('Product downloads UI: 3 modes, mirror speed probe, continent/A-Z station picker, no DCB, zero errors');
 } finally {
   await browser.close();
 }

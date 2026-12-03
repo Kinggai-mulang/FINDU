@@ -102,35 +102,37 @@ function PathField({
  * the PPP solver does.
  */
 export function StreamConverter({
-  kind = 'orbit',
   name,
   level,
   onDone,
 }: {
-  kind?: ConvertKind;
   name: string;
   /** The `product_convert` capability level of the engine; 0 = none. */
   level: number;
   onDone: (paths: string[], directory: string, info: ConvertInfo) => void;
 }) {
   const { message } = App.useApp();
-  const bias = kind === 'bias';
+  const [orbit, setOrbit] = useState(true);
+  const [bias, setBias] = useState(false);
   const [source, setSource] = useState<ConvertSource>('ssr');
-  const supported = level >= convertLevel(kind, source);
+  const requiredLevel = convertLevel(bias ? 'bias' : 'orbit', source);
+  const supported = level >= requiredLevel;
   const recording = source === 'has' ? 'HAS 记录' : source === 'b2b' ? 'B2b 记录' : 'SSR 流';
   const [ssr, setSsr] = useState('');
   const [osb, setOsb] = useState('');
   const [navi, setNavi] = useState('');
   const [start, setStart] = useState('');
-  const [clock, setClock] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [completed, setCompleted] = useState<ConvertResult>();
   // Several recorded files dropped on the converter are sorted into the inputs by name.
   const assign = (paths: string[]) => {
-    const found = assignStreamFiles(paths, bias);
+    const found = assignStreamFiles(paths, true);
     if (found.ssr) setSsr(found.ssr);
-    if (found.osb) setOsb(found.osb);
+    if (found.osb) {
+      setOsb(found.osb);
+      setBias(true);
+    }
     if (found.navi) setNavi(found.navi);
     const taken = [found.ssr, found.osb, found.navi].filter(Boolean).length;
     if (taken) message.success(`已填入 ${taken} 个文件`);
@@ -149,39 +151,30 @@ export function StreamConverter({
   // Orbits need the SSR stream and ephemerides; biases need a stream and something that fixes the GPS week. A HAS or B2b
   // recording carries its own time: orbits need it and the ephemerides, biases only the recording.
   const timed = source !== 'ssr';
-  const ready = timed
-    ? ssr !== '' && (!bias || !clock || navi !== '') && (bias || navi !== '')
-    : bias
-      ? (ssr !== '' || osb !== '') &&
-        (navi !== '' || start.trim() !== '') &&
-        validStartTime(start) &&
-        (!clock || (ssr !== '' && navi !== ''))
-      : ssr !== '' && navi !== '' && validStartTime(start);
+  const ready =
+    (orbit || bias) &&
+    (!orbit || (ssr !== '' && navi !== '')) &&
+    (!bias || (timed ? ssr !== '' : (ssr !== '' || osb !== '') && (navi !== '' || start.trim() !== ''))) &&
+    (timed || validStartTime(start));
   const run = async () => {
     setBusy(true);
     setError('');
     setCompleted(undefined);
     try {
-      const request = { kind, source, ssr, bias: timed ? '' : osb, navi, startTime: timed ? '' : start.trim(), name };
-      // The narrow-lane with clock needs the clock of the same stream: the orbit conversion writes it next to the biases.
-      const orbit =
-        bias && clock
-          ? await invoke<ConvertResult>('convert_ssr_products', { request: { ...request, kind: 'orbit', bias: '' } })
-          : undefined;
-      const result = await invoke<ConvertResult>('convert_ssr_products', { request });
-      setCompleted(orbit ?? result);
-      onDone(
-        [result.sp3, result.clk, result.bia, orbit?.clk].filter((p): p is string => !!p),
-        result.directory,
-        { source, kind },
-      );
-      message.success(
-        bias
-          ? clock
-            ? '已生成 Bias-SINEX 和钟差，并加入这组产品'
-            : '已生成 Bias-SINEX，并加入这组产品'
-          : '已生成 SP3 / CLK，并加入这组产品',
-      );
+      const request = { source, ssr, navi, startTime: timed ? '' : start.trim(), name };
+      for (const kind of (['orbit', 'bias'] as const).filter((k) => (k === 'orbit' ? orbit : bias))) {
+        const result = await invoke<ConvertResult>('convert_ssr_products', {
+          request: { ...request, kind, bias: kind === 'bias' && !timed ? osb : '' },
+        });
+        // Keep successful outputs even if the optional second conversion fails.
+        setCompleted((previous) => (previous?.coverage ? previous : result));
+        onDone(
+          [result.sp3, result.clk, result.bia].filter((p): p is string => !!p),
+          result.directory,
+          { source, kind },
+        );
+        message.success(`已生成 ${kind === 'orbit' ? 'SP3 / CLK' : 'Bias-SINEX'}，并加入这组产品`);
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -196,11 +189,19 @@ export function StreamConverter({
           key: 'convert',
           label: (
             <span>
-              <ThunderboltOutlined /> {bias ? '从实时录制流生成 Bias-SINEX' : '从实时录制流生成 SP3 / CLK'}
+              <ThunderboltOutlined /> 从实时录制流生成产品
             </span>
           ),
           children: (
             <div ref={drop.ref} className={`stream-converter${drop.dragging ? ' drag-active' : ''}`}>
+              <Space wrap>
+                <Checkbox checked={orbit} disabled={busy} onChange={(e) => setOrbit(e.target.checked)}>
+                  SP3 / CLK
+                </Checkbox>
+                <Checkbox checked={bias} disabled={busy} onChange={(e) => setBias(e.target.checked)}>
+                  Bias-SINEX（可选）
+                </Checkbox>
+              </Space>
               <Segmented
                 aria-label="录制内容"
                 value={source}
@@ -215,7 +216,7 @@ export function StreamConverter({
                 <Alert
                   type="info"
                   showIcon
-                  message={`当前引擎不支持这项转换，请更换为包含该功能的 IPSPOS 引擎（清单需声明 product_convert ≥ ${convertLevel(kind, source)}）`}
+                  message={`当前引擎不支持这项转换，请更换为包含该功能的 IPSPOS 引擎（清单需声明 product_convert ≥ ${requiredLevel}）`}
                 />
               )}
               <PathField
@@ -249,10 +250,10 @@ export function StreamConverter({
                 onFiles={assign}
                 placeholder={
                   timed
-                    ? bias
+                    ? !orbit
                       ? '可选：同时生成钟差时需要。RINEX 导航文件、带星历的 RTCM3 流或接收机 Unicore 日志'
                       : '广播星历：RINEX 导航文件、带星历的 RTCM3 流，或接收机 Unicore 日志（B2b 用同一台接收机的日志）'
-                    : bias
+                    : !orbit
                       ? '可选：RINEX 导航文件，仅用来确定 GPS 周；也可只填起始时间'
                       : '广播星历：RINEX 导航文件，或带星历的 RTCM3 流'
                 }
@@ -269,11 +270,6 @@ export function StreamConverter({
                   }
                   onChange={(e) => setStart(e.target.value)}
                 />
-              )}
-              {bias && (
-                <Checkbox checked={clock} onChange={(e) => setClock(e.target.checked)}>
-                  同时生成钟差（.clk，需要 SSR 流和广播星历），用于“窄巷+钟差”
-                </Checkbox>
               )}
               <Button
                 type="primary"
@@ -293,11 +289,13 @@ export function StreamConverter({
                 />
               )}
               <div className="chart-note">
+                BIAS_EPH2IGS 是广播星历流，请放入“广播星历”；CHC 的码 / 相位偏差随 PROD_SSRC00CHC1
+                改正流提供，请放入“SSR 流”。
                 可以把录制的文件直接拖进来：拖到某个输入框里只填那一个，拖到框外的空白处则按文件名自动分到改正数据、偏差流和广播星历。
                 HAS 和 B2b
                 的记录自带时间，不用填起始时间；它们只有码偏差。轨道对比默认自动判别参考点差异，证据不足时保持原值。
               </div>
-              {source === 'b2b' && !bias && (
+              {source === 'b2b' && orbit && (
                 <Alert
                   type="info"
                   showIcon

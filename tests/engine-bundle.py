@@ -55,6 +55,24 @@ class Bundles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bundle.check(folder)
 
+    def test_supported_log_protocols_are_not_tied_to_engine_version(self):
+        folder = self.candidate('windows-x64')
+        path = folder / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        manifest['ipspos_version'] = 'future-engine'
+        manifest['protocols'] = {'gnss_log': 5, 'client_status': 1}
+        path.write_text(json.dumps(manifest))
+        self.assertEqual(bundle.check(folder)['ipspos_version'], 'future-engine')
+        manifest['protocols']['gnss_log'] = 6
+        path.write_text(json.dumps(manifest))
+        with self.assertRaises(ValueError):
+            bundle.check(folder)
+
+    def test_builtin_realtime_antenna_is_a_declared_capability(self):
+        for folder in ('resources/engine', 'resources/engine/linux-x64'):
+            manifest = bundle.check(Path(__file__).resolve().parents[1] / folder)
+            self.assertEqual(manifest['capabilities']['realtime_builtin_satellite_antenna'], 1)
+
     def test_runtime_links_stay_inside_the_archive(self):
         safe = tarfile.TarInfo('python/share/terminfo/1/1178')
         safe.type = tarfile.SYMTYPE

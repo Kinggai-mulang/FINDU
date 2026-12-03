@@ -4,6 +4,8 @@
 //! `FINDU_WIRE_OUT=<file>` saves the encoded bytes.
 // The app modules are included whole; only the analysis load path is used here.
 #![allow(dead_code)]
+#[path = "../engine_daemon.rs"]
+mod engine_daemon;
 #[path = "../gnss_log.rs"]
 mod gnss_log;
 #[path = "../library.rs"]

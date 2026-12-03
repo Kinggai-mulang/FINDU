@@ -71,6 +71,7 @@ struct Biases {
     /// (satellite, observable) -> sorted intervals, values in nanoseconds
     osb: BTreeMap<(String, String), Vec<Interval>>,
     time_system: String,
+    clock_references: BTreeMap<String, BTreeSet<String>>,
     /// satellite -> whole GPS seconds -> clock offset in seconds
     clocks: BTreeMap<String, HashMap<i64, f64>>,
 }
@@ -100,6 +101,11 @@ fn parse_bia(text: &str, into: &mut Biases) -> Result<(), String> {
             in_solution = false;
         } else if line.starts_with(" TIME_SYSTEM") && into.time_system.is_empty() {
             into.time_system = line.split_whitespace().nth(1).unwrap_or("").to_string();
+        } else if line.starts_with(" SATELLITE_CLOCK_REFERENCE_OBSERVABLES") {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() > 2 {
+                into.clock_references.entry(fields[1].into()).or_default().insert(fields[2..].join("/"));
+            }
         } else if in_solution && line.starts_with(" OSB ") {
             let (prn, station, signal, second) =
                 (column(line, 11, 14), column(line, 15, 24), column(line, 25, 29), column(line, 30, 34));
@@ -549,7 +555,7 @@ fn compare_without(
                 .collect(),
         });
     }
-    // code differences between two signals of the same satellite: no datum involved
+    // Same-satellite differences cancel a shared clock offset, but not frequency-dependent bias conventions.
     for system in signals.keys().map(|k| k.0).collect::<BTreeSet<u8>>() {
         let codes: Vec<&String> =
             signals.keys().filter(|k| k.0 == system && k.1.starts_with('C')).map(|k| &k.1).collect();
@@ -593,6 +599,31 @@ fn compare_without(
     let mut narrow_lane: BTreeSet<(u8, String)> = BTreeSet::new();
     let with_clocks = !reference.clocks.is_empty() && !test.clocks.is_empty();
     let mut hints = Vec::new();
+    for system in signals.keys().map(|k| k.0).collect::<BTreeSet<_>>() {
+        let key = (system as char).to_string();
+        if let (Some(a), Some(b)) = (reference.clock_references.get(&key), test.clock_references.get(&key)) {
+            if a != b {
+                hints.push(format!(
+                    "{key} 系统钟差参考信号不同：参考 {}，对比 {}。单信号码偏差差值包含基准差异，不能直接解释为精度误差",
+                    a.iter().cloned().collect::<Vec<_>>().join("；"),
+                    b.iter().cloned().collect::<Vec<_>>().join("；")
+                ));
+            }
+        }
+    }
+    for ((system, signal), sats) in signals.iter().filter(|(k, _)| k.1.starts_with('C')) {
+        if sats.len() < 3 {
+            continue;
+        }
+        let zero_ref = sats.iter().all(|(_, series)| series.iter().all(|(_, a, _)| *a == 0.0));
+        let zero_test = sats.iter().all(|(_, series)| series.iter().all(|(_, _, b)| *b == 0.0));
+        if zero_ref != zero_test {
+            hints.push(format!(
+                "{} {signal}：{}在共同样本的 {} 颗卫星上均为零，另一份产品并非全零。可能采用参考信号置零约定；涉及该信号的 OSB/DCB 差值不能直接判为产品误差，零值保留为有效记录",
+                *system as char, if zero_ref { "参考产品" } else { "对比产品" }, sats.len()
+            ));
+        }
+    }
     if reference.clocks.is_empty() != test.clocks.is_empty() {
         hints.push(
             "只有一份产品给了钟差文件，未计算带钟差的窄巷和码偏差；参考和对比产品都需要钟差".to_string(),
@@ -1110,6 +1141,39 @@ mod tests {
     }
 
     #[test]
+    fn flags_different_clock_references_and_all_zero_codes_without_discarding_them() {
+        let mut reference = products(&|_, _, v| v);
+        let mut test = products(&|_, s, v| if s.starts_with('C') { 0.0 } else { v });
+        let header = |codes: &str| {
+            format!(
+                " SATELLITE_CLOCK_REFERENCE_OBSERVABLES   G  {codes}\n{}",
+                file(&[line("G01", "L5Q", DAY.0, DAY.1, "ns", 1.0)])
+            )
+        };
+        parse_bia(&header("C1W C2W"), &mut reference).unwrap();
+        parse_bia(&header("C1C C5Q"), &mut test).unwrap();
+        let result = compare(&reference, &test, "zero convention").unwrap();
+        assert!(result.hints.iter().any(|h| h.contains("钟差参考信号不同") && h.contains("C1C/C5Q")));
+        assert!(result.hints.iter().any(|h| h.contains("C1W") && h.contains("5 颗卫星上均为零")));
+        assert_eq!(row(&result, "C1W").sats, 5);
+        assert!(row(&result, "C1W").total_rms > 1.0);
+        assert!(row(&result, "DCB C1W-C2W").total_rms > 0.0);
+        let same = compare(&test, &test, "same").unwrap();
+        assert!(same.hints.is_empty());
+        let partial = products(&|i, s, v| if i == 0 && s.starts_with('C') { 0.0 } else { v });
+        assert!(!compare(&reference, &partial, "partial")
+            .unwrap()
+            .hints
+            .iter()
+            .any(|h| h.contains("均为零")));
+        assert!(compare(&test, &reference, "reverse")
+            .unwrap()
+            .hints
+            .iter()
+            .any(|h| h.contains("参考产品在共同样本")));
+    }
+
+    #[test]
     fn identical_products_agree_and_a_datum_shift_is_removed_but_reported() {
         let same = compare(&products(&|_, _, v| v), &products(&|_, _, v| v), "same").unwrap();
         assert!(same.rows.iter().all(|r| r.rms < 1e-9 && r.outliers == 0), "{:?}", same.rows);
@@ -1144,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn code_differences_have_no_datum_and_show_up_in_both_signals_of_a_pair() {
+    fn code_differences_cancel_shared_offsets_and_show_up_in_both_signals_of_a_pair() {
         let result = compare(
             &products(&|_, _, v| v),
             &products(&|i, s, v| if i == 4 && s == "C2W" { v - 0.8 } else { v }),

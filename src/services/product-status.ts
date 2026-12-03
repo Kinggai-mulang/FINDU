@@ -1,41 +1,104 @@
 import type { ProductRecord } from '../../contracts/products';
 
-export const productBusy = (record: ProductRecord) =>
-  [record.job.status, record.dcb?.status].some((status) => status === 'queued' || status === 'running');
+export const productBusy = (record: ProductRecord) => record.job.status === 'queued' || record.job.status === 'running';
 
 export function productStatus(record: ProductRecord): {
   type: 'info' | 'warning' | 'success';
   title: string;
   detail: string;
 } {
+  const kind = record.job.request.jobKind ?? record.manifest?.jobKind ?? record.plan?.jobKind ?? 'prepare';
+  const transfers = Object.values(record.progress?.transfers ?? {});
+  const processedCount = transfers.length;
+  const okCount = record.manifest?.counts?.ok ?? transfers.filter((t) => t.status === 'ok').length;
+  const totalCount = record.manifest?.counts?.total ?? Object.keys(record.plan?.tasks ?? {}).length;
+
+  if (kind === 'batch_products' || kind === 'batch_observations') {
+    const readyOpts = record.manifest?.results.filter((r) => r.status === 'ready' && r.opt) ?? [];
+    if (productBusy(record)) {
+      const phase = record.progress?.phase;
+      if (phase?.title) {
+        return {
+          type: 'info',
+          title: phase.title,
+          detail: phase.detail,
+        };
+      }
+      return {
+        type: 'info',
+        title: kind === 'batch_products' ? '正在并发测速并批量下载产品' : '正在并发下载并自动转换测站观测',
+        detail:
+          totalCount > 0
+            ? `已处理 ${processedCount} / ${totalCount} 项（成功 ${okCount} 项）；单文件异常自动隔离并切换镜像。`
+            : '正在探测多源镜像延迟并建立按天目录索引…',
+      };
+    }
+    if (record.job.status === 'cancelled') {
+      return {
+        type: 'warning',
+        title: `任务已取消（已保留 ${okCount} 项完成文件）`,
+        detail: '已落盘和已缓存的文件全部保留，点击重试可断点续传剩余条目。',
+      };
+    }
+    if (record.manifest?.ready || (totalCount > 0 && okCount === totalCount)) {
+      return {
+        type: 'success',
+        title:
+          readyOpts.length > 0
+            ? `批量观测与共用产品 OPT 全部就绪（${okCount} 站 · ${readyOpts.length} 个解算方案）`
+            : `批量下载全部完成（共 ${okCount} 项通过校验）`,
+        detail:
+          readyOpts.length > 0
+            ? '观测（obs/）、全天单份共用精密产品（products/）与各站配置（opts/）已分目录归档，可直接送入后处理批量解算。'
+            : '文件已按 <年>/<年积日> 归档保存并写入本地复用缓存；可直接打开目录查看。',
+      };
+    }
+    if (readyOpts.length > 0) {
+      const skippedCount = Math.max(0, totalCount - okCount);
+      return {
+        type: 'success',
+        title: `已生成 ${readyOpts.length} 个测站解算方案（成功下载 ${okCount} / ${totalCount} 站，${skippedCount} 站未发布已跳过）`,
+        detail:
+          '可用测站已统一配齐单份共用精密产品（products/）并输出独立配置（opts/），可直接点击「送入后处理」开始解算；缺失站可稍后重试补齐。',
+      };
+    }
+    if (okCount > 0) {
+      return {
+        type: 'warning',
+        title: `部分完成 · 已成功保存 ${okCount} / ${totalCount} 项`,
+        detail: '成功文件已独立落盘且不受失败项影响；未完成项多为源端尚未发布或瞬时波动，点击重试将仅补下缺项。',
+      };
+    }
+    return {
+      type: 'warning',
+      title: '尚未取得所选日期的数据文件',
+      detail: '展开下方详情查看具体原因。若所选日期过新尚未发布，可调整日期或切换快速/超快速等级后重试。',
+    };
+  }
+
   const ready = record.manifest?.results.filter((result) => result.status === 'ready' && result.opt) ?? [];
   if (!ready.length) {
-    if (record.job.status === 'queued' || record.job.status === 'running')
-      return { type: 'info', title: '正在准备主产品', detail: '识别观测时段后下载并校验；候选文件数不是下载进度。' };
+    if (productBusy(record))
+      return {
+        type: 'info',
+        title: '正在竞速下载并准备配套产品',
+        detail: '识别观测时段后自动优选最快可用镜像并校验产品覆盖。',
+      };
     return {
       type: 'warning',
       title: '尚无可用配置',
-      detail: '展开文件状态查看缺项。网络失败可重试；未发布产品可换快速等级；认证失败需配置数据源访问权限。',
+      detail: '展开文件状态查看缺项。网络波动可点击重试（已完成文件直接复用缓存）；未发布产品可换快速等级。',
     };
   }
-  if (record.dcb?.status === 'queued' || record.dcb?.status === 'running')
-    return {
-      type: 'info',
-      title: '主配置可用 · DCB 仍在准备',
-      detail: '可先使用主配置。需要 DCB 时请等检查结束再送入后处理；已导入的配置不会自动更新。',
-    };
-  if (ready.some((result) => result.preparationLevel === 'basic') || record.dcb?.status === 'unavailable')
+  if (ready.some((result) => result.preparationLevel === 'basic'))
     return {
       type: 'warning',
       title: '配置可用 · 存在缺项',
-      detail: '可继续解算；缺失产品对应的改正或固定能力可能不可用，请查看下方缺项。DCB 可单独重试。',
+      detail: '轨道与钟差已就绪并生成可运行配置；缺失配套对应的固定或改正能力见下方提示。',
     };
-  const unconfirmed =
-    record.dcb?.updateStatus === 'fallback' ||
-    record.dcb?.updateStatus === 'offline' ||
-    Object.values(record.progress?.transfers ?? {}).some(
-      (transfer) => transfer.antenna && !transfer.antenna.explicit && !transfer.antenna.versionChecked,
-    );
+  const unconfirmed = Object.values(record.progress?.transfers ?? {}).some(
+    (transfer) => transfer.antenna && !transfer.antenna.explicit && !transfer.antenna.versionChecked,
+  );
   if (unconfirmed)
     return {
       type: 'warning',
@@ -45,6 +108,6 @@ export function productStatus(record: ProductRecord): {
   return {
     type: 'success',
     title: '配置可用',
-    detail: '已通过配套检查，可送入后处理。指定本地文件保持固定版本；来源与有效期见下方。',
+    detail: '已通过配套检查，可一键送入后处理。指定本地文件保持固定版本；来源与有效期见下方。',
   };
 }

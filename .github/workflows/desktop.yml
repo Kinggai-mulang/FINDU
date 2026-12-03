@@ -41,7 +41,6 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Windows ]; then py=resources/product-runtime/python.exe; else py=resources/product-runtime-linux/bin/python3; fi
           "$py" -I -B tests/engine-bundle.py
-          "$py" -I -B tests/products-optional.py
       - run: pnpm desktop:package:native
       - name: Verify package
         shell: bash

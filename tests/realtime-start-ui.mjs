@@ -83,6 +83,11 @@ try {
           return key;
         }
         if (command === 'realtime_overview') return window.publish ? [...window.sessions.values()].reverse() : [];
+        if (command === 'rename_realtime') {
+          if (window.renameFails) throw '改名失败，请重试';
+          window.sessions.get(args.sessionId).label = args.label;
+          return null;
+        }
         if (command === 'realtime_deltas')
           return args.requests.flatMap(({ sessionId }) => {
             const summary = window.sessions.get(sessionId);
@@ -109,6 +114,19 @@ try {
   await page.getByRole('button', { name: '载入方案', exact: true }).click();
   const rows = page.locator('.ant-table-row');
   await page.waitForFunction(() => document.querySelectorAll('.ant-table-row').length === 5);
+  // Imported drafts can be renamed before they have a native session.
+  await rows.nth(0).getByRole('button', { name: '改名', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '修改方案名称' });
+  const nameInput = dialog.getByLabel('新的方案名称');
+  await nameInput.fill('   ');
+  await dialog.getByRole('button', { name: /^保\s?存$/ }).click();
+  await page.getByText('方案名称不能为空、不能换行，最多 512 个字符', { exact: true }).waitFor();
+  await nameInput.fill('  01_自定义  ');
+  await nameInput.press('Enter');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await rows.nth(0).locator('.live-row-name strong').innerText(), '01_自定义');
+  assert.equal(await page.getByLabel('实时方案名称', { exact: true }).inputValue(), '01_自定义');
+  await page.getByRole('button', { name: '切换 01_自定义', exact: true }).waitFor();
   await page.evaluate(() => window.failPreparation());
   await page.getByLabel('启动所选方案', { exact: true }).click();
   await page.getByText('3 路已提交，2 路未启动；原因见对应方案行', { exact: true }).waitFor();
@@ -128,7 +146,7 @@ try {
   );
   assert.deepEqual(
     await rows.locator('.live-row-name strong').allTextContents(),
-    ['01_1', '02_2', '03_3', '04_4', '05_5'],
+    ['01_自定义', '02_2', '03_3', '04_4', '05_5'],
     'native UUID order does not reorder configured rows',
   );
   await page.evaluate(() => {
@@ -146,11 +164,51 @@ try {
   await page.waitForFunction(() =>
     [...document.querySelectorAll('.ant-table-row')].every((n) => n.textContent.includes('运行中')),
   );
+  // Running rename updates the selected detail and list without creating another run.
+  const beforeRename = await page.evaluate(() => ({
+    sessions: [...window.sessions.values()],
+    calls: window.startCalls.length,
+  }));
+  await rows.nth(2).getByRole('button', { name: '改名', exact: true }).click();
+  await nameInput.fill('03_连续 AR');
+  await page.evaluate(() => {
+    window.renameFails = true;
+  });
+  await dialog.getByRole('button', { name: /^保\s?存$/ }).click();
+  await page.getByText('改名失败，请重试', { exact: true }).waitFor();
+  assert.equal(await rows.nth(2).locator('.live-row-name strong').innerText(), '03_3');
+  await page.evaluate(() => {
+    window.renameFails = false;
+  });
+  await nameInput.press('Enter');
+  await dialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '切换 03_连续 AR', exact: true }).waitFor();
+  assert.equal(await page.getByLabel('实时方案名称', { exact: true }).inputValue(), '03_连续 AR');
+  const afterRename = await page.evaluate(() => ({
+    sessions: [...window.sessions.values()],
+    calls: window.startCalls.length,
+  }));
+  const renamed = beforeRename.sessions.find((s) => s.sourcePath.endsWith('3.opt'));
+  renamed.label = '03_连续 AR';
+  assert.deepEqual(afterRename, beforeRename, 'rename only changes metadata, preserving every run');
   await rows.nth(2).getByRole('button', { name: '停止', exact: true }).click();
   await page.waitForFunction(() =>
     [...document.querySelectorAll('.ant-table-row')].some((n) => n.textContent.includes('已停止')),
   );
   assert.equal(await page.evaluate(() => [...window.sessions.values()].filter((s) => s.state === 'running').length), 4);
+  // The detail uses the same dialog; cancelling and renaming a stopped session both work.
+  await page.locator('.live-identity-controls').getByRole('button', { name: '改名', exact: true }).click();
+  await nameInput.fill('不要保存');
+  await dialog.getByRole('button', { name: /^取\s?消$/ }).click();
+  assert.equal(await page.getByLabel('实时方案名称', { exact: true }).inputValue(), '03_连续 AR');
+  await rows.nth(2).getByRole('button', { name: '改名', exact: true }).click();
+  await nameInput.fill('03_已停止');
+  await nameInput.press('Enter');
+  await dialog.waitFor({ state: 'hidden' });
+  await rows.nth(2).getByRole('button', { name: '启动此路', exact: true }).click();
+  await page.waitForFunction(() =>
+    [...window.sessions.values()].some((s) => s.label === '03_已停止' && s.state === 'running'),
+  );
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   assert.deepEqual(errors, []);
   await page.screenshot({ path: `${folder}/passed.png`, fullPage: true });

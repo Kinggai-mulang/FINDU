@@ -17,13 +17,22 @@ PLATFORMS = {'windows-x64': ('IPSPOS.exe', 'IPSClient.exe'), 'linux-x64': ('IPSP
 
 def files(manifest):
     return (*PLATFORMS[manifest['platform']], 'manifest.json')
-PROTOCOLS = {'gnss_log': 4, 'client_status': 1}
+PROTOCOLS = {'gnss_log': 5, 'client_status': 1}
+
+def supported_protocols(protocols):
+    return isinstance(protocols, dict) and protocols.get('gnss_log') == 5 and protocols.get('client_status') == 1
 # Optional engine outputs this FINDU reads (docs/ENGINE-UPDATE.md): PMode=0 summary schema 2 and
 # IPSClient_SatelliteFile with snapshot schema 2.
 CAPABILITIES = {'observation_decode': 2, 'satellite_snapshot': 3}
 # GNSS_DecodeFormat=SP3 (SSR to SP3/CLK) exists only in source trees that contain StreamConvert.c.
 CONVERTER_SOURCE = 'src/IPSPOS/GNSSIO/StreamConvert.c'
 CONVERTER_CAPABILITY = {'product_convert': 3}
+REALTIME_ENGINE_HEADER = 'src/IPSClient/Engine/EngineControl.h'
+REALTIME_ENGINE_SOURCES = (
+    'src/IPSClient/App/main.c',
+    'src/IPSClient/Realtime/RealtimeSession.c',
+    'src/IPSClient/Engine/SolverPool.c',
+)
 SOURCE_SUFFIXES = {'.c', '.h', '.cpp', '.txt'}
 
 
@@ -66,17 +75,32 @@ def pack(repo, output, platform=None):
             raise ValueError(f'{name} 缺失或早于源码修改，请先编译 Release')
     version = re.search(r'#define\s+IPSPOSVERSION\s+"([^"]+)"', (repo / 'src/IPSDLL/BASEDLL/BaseSDC.h').read_text(encoding='utf-8'))
     commit, source = git(repo, 'rev-parse', 'HEAD'), source_sha(repo)
+    log_source = (repo / 'src/IPSDLL/GNSSDLL/App/CGNSSMember.c').read_text(encoding='utf-8')
+    if re.search(r'Log=5(?:\D|$)', log_source) or re.search(r'bPPPRTK\s*\?\s*5\s*:\s*4', log_source):
+        log_protocol = 5
+    elif re.search(r'Log=4(?:\D|$)', log_source):
+        log_protocol = 4
+    else:
+        raise ValueError('无法识别引擎日志协议，请先核对并适配 FINDU')
+    builtin_antenna = any(
+        (repo / rel).is_file()
+        and any(marker in (repo / rel).read_text(encoding='utf-8') for marker in ('LoadSatAntennaTable(', 'antenna_table.h'))
+        for rel in REALTIME_ENGINE_SOURCES
+    )
     if output.exists() and any(output.iterdir()):
         raise ValueError('输出目录须为空')
     output.mkdir(parents=True, exist_ok=True)
     for name, exe in exes.items():
         shutil.copy2(exe, output / name)
+    engine_cap = {'realtime_engine': 1} if (repo / REALTIME_ENGINE_HEADER).is_file() else {}
     manifest = {'commit': commit, 'build_id': f'{commit[:12]}-source-{source[:16]}',
                 'source_modified': bool(git(repo, 'status', '--porcelain', '--', 'CMakeLists.txt', 'src')),
                 'source_sha256': source,
                 'source_hash_method': 'SHA-256 of sorted source relative path NUL content NUL (CMakeLists.txt and src C/C++ headers/sources)',
-                'ipspos_version': version[1], 'protocols': PROTOCOLS,
-                'capabilities': {**CAPABILITIES, **(CONVERTER_CAPABILITY if (repo / CONVERTER_SOURCE).is_file() else {})},
+                'ipspos_version': version[1], 'protocols': {**PROTOCOLS, 'gnss_log': log_protocol},
+                'capabilities': {**CAPABILITIES, **(CONVERTER_CAPABILITY if (repo / CONVERTER_SOURCE).is_file() else {}),
+                                 **engine_cap,
+                                 **({'realtime_builtin_satellite_antenna': 1} if builtin_antenna else {})},
                 'built_at_utc': datetime.now(timezone.utc).isoformat(), 'platform': platform,
                 'configuration': 'Release', 'solver_sha256': sha(output / solver),
                 'client_sha256': sha(output / client)}
@@ -87,8 +111,8 @@ def pack(repo, output, platform=None):
 def check(directory):
     directory = Path(directory).resolve()
     manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8-sig'))
-    if manifest.get('protocols') != PROTOCOLS:
-        raise ValueError('需要 Log=4 / StatusLog=1；协议变化须先适配 FINDU')
+    if not supported_protocols(manifest.get('protocols')):
+        raise ValueError('需要 Log=4/5 / StatusLog=1；协议变化须先适配 FINDU')
     if not isinstance(manifest.get('build_id'), str) or not manifest['build_id'].strip():
         raise ValueError('缺少引擎 build_id')
     if not isinstance(manifest.get('ipspos_version'), str) or not manifest['ipspos_version'].strip():

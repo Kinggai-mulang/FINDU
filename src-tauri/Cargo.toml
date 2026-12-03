@@ -1,6 +1,6 @@
 [package]
 name = "findyou"
-version = "0.9.0"
+version = "0.11.8"
 default-run = "findyou"
 description = "FINDU GNSS 工作台"
 authors = ["FINDU"]
@@ -18,9 +18,12 @@ serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+flate2 = "1"
+tokio = { version = "1", features = ["macros", "net", "io-util", "sync", "time", "rt-multi-thread"] }
+tokio-native-tls = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -151,6 +151,15 @@ export function enu(xyz: number[], origin: number[]): [number, number, number] {
     cLat * cLon * dx + cLat * sLon * dy + sLat * dz,
   ];
 }
+export function xyzFromEnu([east, north, up]: number[], origin: number[]): [number, number, number] {
+  const { sLat, cLat, sLon, cLon } = rotation(origin);
+  const radial = -sLat * north + cLat * up;
+  return [
+    origin[0] - sLon * east + cLon * radial,
+    origin[1] + cLon * east + sLon * radial,
+    origin[2] + cLat * north + sLat * up,
+  ];
+}
 export function sharedResults(
   results: ResultSet[],
   baselineId: string,

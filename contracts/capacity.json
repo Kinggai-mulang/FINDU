@@ -1,6 +1,9 @@
 {
-  "realtimeRuns": 16,
-  "realtimeRecords": 16,
+  "realtimeRuns": 512,
+  "realtimeRecords": 512,
   "comparisonResults": 6,
-  "postprocessRuns": 32
+  "postprocessRuns": 32,
+  "hubGroups": 64,
+  "hubGroupInstances": 512,
+  "hubTotalInstances": 512
 }

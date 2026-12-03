@@ -11,6 +11,8 @@ export function ProductTimeline({ results }: { results: ResultSet[] }) {
     ['clock', '钟差'],
     ['code', '码偏差'],
     ['phase', '相位偏差'],
+    ['iono', '区域电离层'],
+    ['trop', '区域对流层'],
   ];
   // One result: the component alone; several: component plus the part of the name that differs.
   const short = results.length > 1 ? distinctNames(results.map((r) => r.name)) : results.map(() => '');

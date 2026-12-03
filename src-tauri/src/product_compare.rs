@@ -95,6 +95,13 @@ pub(crate) struct Products {
     orbits: BTreeMap<String, Satellite>,
     clocks: BTreeMap<String, Vec<(i64, f64)>>,
     time_system: String,
+    orbit_step: Option<i64>,
+    orbit_window: Option<[i64; 2]>,
+    clock_window: Option<[i64; 2]>,
+}
+
+fn extend_window(window: &mut Option<[i64; 2]>, t: i64) {
+    *window = Some(window.map_or([t, t], |[start, end]| [start.min(t), end.max(t)]));
 }
 
 pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -130,7 +137,17 @@ fn parse_sp3(text: &str, into: &mut Products) -> Result<(), String> {
     let mut t = None;
     let mut epochs = 0;
     for line in text.lines() {
-        if line.starts_with("%c") && into.time_system.is_empty() {
+        if let Some(header) = line.strip_prefix("##") {
+            if let Some(step) = header
+                .split_whitespace()
+                .nth(2)
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.001)
+            {
+                let step = (step * 1000.0).round() as i64;
+                into.orbit_step = Some(into.orbit_step.map_or(step, |old| old.min(step)));
+            }
+        } else if line.starts_with("%c") && into.time_system.is_empty() {
             let system = line.get(9..12).unwrap_or("").trim();
             if !system.is_empty() && system != "ccc" {
                 into.time_system = system.to_string();
@@ -143,6 +160,7 @@ fn parse_sp3(text: &str, into: &mut Products) -> Result<(), String> {
             let n = |i: usize| p[i].parse::<i64>().map_err(|_| format!("SP3 历元行格式错误：{line}"));
             let s = p[5].parse::<f64>().map_err(|_| format!("SP3 历元行格式错误：{line}"))?;
             t = Some(gps_ms(n(0)?, n(1)?, n(2)?, n(3)?, n(4)?, s));
+            extend_window(&mut into.orbit_window, t.unwrap());
             epochs += 1;
         } else if line.starts_with('P') && line.len() >= 46 {
             let Some(t) = t else { continue };
@@ -150,10 +168,10 @@ fn parse_sp3(text: &str, into: &mut Products) -> Result<(), String> {
             let field =
                 |i: usize| line.get(4 + 14 * i..18 + 14 * i).and_then(|s| s.trim().parse::<f64>().ok());
             let (Some(x), Some(y), Some(z)) = (field(0), field(1), field(2)) else { continue };
-            if x == 0.0 && y == 0.0 && z == 0.0 {
+            if ![x, y, z].iter().all(|v| v.is_finite()) || (x == 0.0 && y == 0.0 && z == 0.0) {
                 continue;
             }
-            let clock = field(3).filter(|c| *c < 999_999.0).map(|c| c * 1e-6);
+            let clock = field(3).filter(|c| c.is_finite() && c.abs() < 999_999.0).map(|c| c * 1e-6);
             let satellite = into.orbits.entry(sat).or_default();
             satellite.t.push(t);
             satellite.pos.push([x * 1e3, y * 1e3, z * 1e3]);
@@ -185,7 +203,12 @@ pub(crate) fn parse_clk(text: &str, into: &mut Products) {
         let (Ok(s), Ok(value)) = (p[7].parse::<f64>(), p[9].replace(['D', 'd'], "E").parse::<f64>()) else {
             continue;
         };
-        into.clocks.entry(p[1].to_string()).or_default().push((gps_ms(y, mo, d, h, mi, s), value));
+        if !s.is_finite() || !value.is_finite() {
+            continue;
+        }
+        let t = gps_ms(y, mo, d, h, mi, s);
+        extend_window(&mut into.clock_window, t);
+        into.clocks.entry(p[1].to_string()).or_default().push((t, value));
     }
 }
 
@@ -352,6 +375,22 @@ fn unit(a: [f64; 3]) -> [f64; 3] {
     [a[0] / n, a[1] / n, a[2] / n]
 }
 
+/// Geocentric radial and inertial along/cross axes, expressed in ECEF like the position difference.
+fn rac_axes(position: [f64; 3], ecef_velocity: [f64; 3]) -> Option<[[f64; 3]; 3]> {
+    let inertial = [
+        ecef_velocity[0] - EARTH_ROTATION * position[1],
+        ecef_velocity[1] + EARTH_ROTATION * position[0],
+        ecef_velocity[2],
+    ];
+    let normal = cross(position, inertial);
+    if dot(position, position) <= 0.0 || dot(normal, normal) <= 0.0 {
+        return None;
+    }
+    let radial = unit(position);
+    let cross_track = unit(normal);
+    Some([radial, cross(cross_track, radial), cross_track])
+}
+
 /// SISRE weights (radial, along/cross squared) for the satellite's constellation and orbit type.
 fn sisre_weights(sat: &str) -> (f64, f64) {
     let prn: u32 = sat[1..].parse().unwrap_or(0);
@@ -458,6 +497,120 @@ pub struct Comparison {
     pub hints: Vec<String>,
     pub test_only: Vec<String>,
     pub reference_only: Vec<String>,
+    pub availability: Vec<Availability>,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Availability {
+    kind: &'static str,
+    start: i64,
+    end: i64,
+    step_seconds: f64,
+    expected: usize,
+    /// File epoch envelope, not the per-satellite valid-sample envelope; it preserves empty edge epochs.
+    file_start: i64,
+    file_end: i64,
+    satellites: Vec<AvailabilitySatellite>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct AvailabilitySatellite {
+    sat: String,
+    available: usize,
+    spans: Vec<[i64; 2]>,
+}
+
+/// Keep raw availability independent of reference matching, velocity edges and clock datum removal.
+fn availability(reference: &Products, test: &Products, exclude: &BTreeSet<String>) -> Vec<Availability> {
+    let reference_times: BTreeSet<i64> =
+        reference.orbits.values().flat_map(|s| s.t.iter().copied()).collect();
+    let (Some(&start), Some(&last)) = (reference_times.first(), reference_times.last()) else {
+        return vec![];
+    };
+    let systems: BTreeSet<u8> = test.orbits.keys().map(|s| s.as_bytes()[0]).collect();
+    let sats: BTreeSet<String> = reference
+        .orbits
+        .keys()
+        .chain(test.orbits.keys())
+        .chain(test.clocks.keys())
+        .filter(|s| systems.contains(&s.as_bytes()[0]) && !exclude.contains(*s))
+        .cloned()
+        .collect();
+    let mut out = Vec::new();
+    for kind in ["orbit", "clock"] {
+        let times: BTreeMap<String, Vec<i64>> = sats
+            .iter()
+            .map(|sat| {
+                let t = if kind == "orbit" {
+                    test.orbits.get(sat).map(|s| s.t.clone()).unwrap_or_default()
+                } else {
+                    clock_series(test, sat).iter().map(|v| v.0).collect()
+                };
+                (sat.clone(), t)
+            })
+            .collect();
+        let grid: Vec<i64> = times.values().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        let cadence = |t: &[i64]| {
+            let mut counts = BTreeMap::new();
+            for w in t.windows(2) {
+                *counts.entry(w[1] - w[0]).or_insert(0usize) += 1;
+            }
+            counts.into_iter().max_by_key(|(step, count)| (*count, std::cmp::Reverse(*step))).map(|v| v.0)
+        };
+        let Some(step) = (if kind == "orbit" { test.orbit_step } else { None })
+            .or_else(|| cadence(&grid))
+            .or(reference.orbit_step)
+            .or_else(|| cadence(&reference_times.iter().copied().collect::<Vec<_>>()))
+        else {
+            continue;
+        };
+        let anchor = grid.first().copied().unwrap_or(start);
+        let first = start + (anchor - start).rem_euclid(step);
+        if first > last {
+            continue;
+        }
+        let expected = ((last - first) / step + 1) as usize;
+        let end = first + expected as i64 * step;
+        let satellites = times
+            .into_iter()
+            .map(|(sat, t)| {
+                let slots: BTreeSet<i64> =
+                    t.into_iter().filter(|t| *t >= first && *t < end && (*t - first) % step == 0).collect();
+                let available = slots.len();
+                let mut spans: Vec<[i64; 2]> = Vec::new();
+                for t in slots {
+                    if let Some(span) = spans.last_mut().filter(|span| span[1] == t) {
+                        span[1] = t + step;
+                    } else {
+                        spans.push([t, t + step]);
+                    }
+                }
+                AvailabilitySatellite {
+                    sat,
+                    available,
+                    spans: spans.into_iter().map(|s| [utc_unix_ms(s[0]), utc_unix_ms(s[1])]).collect(),
+                }
+            })
+            .collect();
+        out.push(Availability {
+            kind,
+            start: utc_unix_ms(first),
+            end: utc_unix_ms(end),
+            step_seconds: step as f64 / 1000.0,
+            expected,
+            file_start: utc_unix_ms(
+                if kind == "orbit" { test.orbit_window } else { test.clock_window.or(test.orbit_window) }
+                    .map_or(first, |w| w[0]),
+            ),
+            file_end: utc_unix_ms(
+                if kind == "orbit" { test.orbit_window } else { test.clock_window.or(test.orbit_window) }
+                    .map_or(end, |w| w[1] + step),
+            ),
+            satellites,
+        });
+    }
+    out
 }
 
 #[derive(Serialize, Debug)]
@@ -513,7 +666,7 @@ fn compare_with(
         clock: Vec<(i64, f64)>,
     }
     let mut work: BTreeMap<String, Work> = BTreeMap::new();
-    let mut step = 0;
+    let mut step = reference.orbit_step.unwrap_or(0);
     let candidates: Vec<String> =
         test.orbits.keys().filter(|s| reference.orbits.contains_key(*s)).cloned().collect();
     for (sat, t) in &test.orbits {
@@ -529,9 +682,7 @@ fn compare_with(
         for (k, key) in t.t.iter().enumerate() {
             let Some(&i) = index.get(key) else { continue };
             let Some(v) = velocity(r, i) else { continue };
-            let along = unit(v);
-            let cross_track = unit(cross(r.pos[i], v));
-            let radial = cross(along, cross_track);
+            let Some([radial, along, cross_track]) = rac_axes(r.pos[i], v) else { continue };
             let d = [t.pos[k][0] - r.pos[i][0], t.pos[k][1] - r.pos[i][1], t.pos[k][2] - r.pos[i][2]];
             entry.keys.push(*key);
             entry.r.push(dot(d, radial));
@@ -734,6 +885,7 @@ fn compare_with(
     Ok(Comparison {
         name: name.to_string(),
         time_system: test.time_system.clone(),
+        availability: availability(reference, test, exclude),
         epochs: grid.iter().map(|k| utc_unix_ms(*k)).collect(),
         step_seconds: step as f64 / 1000.0,
         systems,
@@ -901,9 +1053,14 @@ mod tests {
 
     fn state(sat: usize, t: f64, radial: f64, along: f64) -> [f64; 3] {
         let phase = OMEGA * t + sat as f64 * 0.7;
-        let r = RADIUS + radial;
-        let angle = phase + along / RADIUS;
-        [r * angle.cos(), r * angle.sin() * 0.8, r * angle.sin() * 0.6]
+        let position = [RADIUS * phase.cos(), RADIUS * phase.sin() * 0.8, RADIUS * phase.sin() * 0.6];
+        let velocity = [
+            -RADIUS * OMEGA * phase.sin(),
+            RADIUS * OMEGA * phase.cos() * 0.8,
+            RADIUS * OMEGA * phase.cos() * 0.6,
+        ];
+        let [r, a, _] = rac_axes(position, velocity).unwrap();
+        std::array::from_fn(|i| position[i] + radial * r[i] + along * a[i])
     }
 
     /// SP3 text with `sats` circular orbits every 300 s for `epochs` epochs; `shift` perturbs (radial, along) per satellite.
@@ -1160,6 +1317,91 @@ mod tests {
     }
 
     #[test]
+    fn rac_frame_uses_geocentric_radial_and_inertial_velocity() {
+        let p = [26_560_000.0, 0.0, 0.0];
+        // Radial velocity must not tilt R; Earth rotation must rotate A/C out of the ECEF velocity plane.
+        let v = [120.0, 2000.0, 3000.0];
+        let [r, a, c] = rac_axes(p, v).unwrap();
+        let vy = 2000.0 + EARTH_ROTATION * p[0];
+        let norm = vy.hypot(3000.0);
+        assert_eq!(r, [1.0, 0.0, 0.0]);
+        assert!((a[1] - vy / norm).abs() < 1e-12);
+        assert!((a[2] - 3000.0 / norm).abs() < 1e-12);
+        assert!((c[1] + 3000.0 / norm).abs() < 1e-12);
+        let d = [0.12, -0.34, 0.56];
+        assert!((dot(d, d) - [r, a, c].iter().map(|axis| dot(d, *axis).powi(2)).sum::<f64>()).abs() < 1e-12);
+        assert_eq!(
+            rac_axes([42_164_000.0, 0.0, 0.0], [0.0; 3]).unwrap(),
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        );
+    }
+
+    #[test]
+    fn raw_availability_includes_edges_whole_outages_and_missing_satellites() {
+        let reference = products(&sp3(&["G01", "G02"], 14, &|_, _| (0.0, 0.0, 0.0)), None);
+        let mut test = products(&sp3(&["G01"], 14, &|_, _| (0.0, 0.0, 0.0)), None);
+        let s = test.orbits.get_mut("G01").unwrap();
+        for i in [13, 7, 6, 0] {
+            s.t.remove(i);
+            s.pos.remove(i);
+            s.clk.remove(i);
+        }
+        let data = availability(&reference, &test, &BTreeSet::new());
+        for a in &data {
+            assert_eq!(a.expected, 14);
+            assert_eq!(a.step_seconds, 300.0);
+            assert_eq!(a.satellites[0].available, 10);
+            assert_eq!(a.satellites[0].spans.len(), 2);
+            assert_eq!(a.satellites[0].spans[0], [a.start + 300_000, a.start + 6 * 300_000]);
+            assert_eq!(a.satellites[1].available, 0);
+            assert!(a.satellites[1].spans.is_empty());
+        }
+        // Separate CLK cadence is independent of the SP3 cadence, and zero is a valid clock value.
+        let t = reference.orbits["G01"].t[0];
+        test.clocks
+            .insert("G01".into(), (0..131).filter(|i| *i != 60).map(|i| (t + i * 30_000, 0.0)).collect());
+        let data = availability(&reference, &test, &BTreeSet::from(["G02".into()]));
+        assert_eq!(data[1].expected, 131);
+        assert_eq!(data[1].satellites[0].available, 130);
+        assert_eq!(data[1].satellites.len(), 1);
+    }
+
+    #[test]
+    fn file_window_is_not_the_reference_day_or_the_first_valid_satellite_epoch() {
+        let reference = products(&sp3(&["G01", "G02"], 14, &|_, _| (0.0, 0.0, 0.0)), None);
+        let mut test = products(&sp3(&["G01"], 5, &|_, _| (0.0, 0.0, 0.0)), None);
+        let sat = test.orbits.get_mut("G01").unwrap();
+        sat.t.remove(0);
+        sat.pos.remove(0);
+        sat.clk.remove(0);
+        let data = availability(&reference, &test, &BTreeSet::new());
+        assert_eq!(data[0].file_start, data[0].start);
+        assert_eq!(data[0].file_end, data[0].start + 5 * 300_000);
+        assert_eq!(data[0].expected, 14);
+        assert_eq!(data[0].satellites[0].available, 4);
+        assert_eq!(data[0].satellites[0].spans[0][0], data[0].file_start + 300_000);
+        assert_eq!(data[0].satellites[1].available, 0);
+    }
+    #[test]
+    fn sp3_declared_cadence_detects_missing_epochs_even_when_every_satellite_is_absent() {
+        let reference = products(&sp3(&["G01"], 14, &|_, _| (0.0, 0.0, 0.0)), None);
+        let mut test = products(
+            &(String::from("## 2436 0.0 300.0 0 0.0\n") + &sp3(&["G01"], 14, &|_, _| (0.0, 0.0, 0.0))),
+            None,
+        );
+        let s = test.orbits.get_mut("G01").unwrap();
+        for i in (1..14).step_by(2).rev() {
+            s.t.remove(i);
+            s.pos.remove(i);
+            s.clk.remove(i);
+        }
+        let data = availability(&reference, &test, &BTreeSet::new());
+        assert_eq!(data[0].step_seconds, 300.0);
+        assert_eq!(data[0].expected, 14);
+        assert_eq!(data[0].satellites[0].available, 7);
+    }
+
+    #[test]
     fn identical_products_have_zero_error_and_a_known_radial_offset_is_recovered() {
         let sats = ["G01", "G02", "G03", "G04", "G05"];
         let reference = products(&sp3(&sats, 14, &|_, _| (0.0, 0.0, 0.0)), None);
@@ -1255,6 +1497,7 @@ mod tests {
             keys(&value),
             [
                 "apc",
+                "availability",
                 "candidates",
                 "epochs",
                 "excluded",
@@ -1383,6 +1626,9 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let result = run(request).unwrap().results;
+        if let Ok(path) = std::env::var("FINDU_CMP_JSON") {
+            fs::write(path, serde_json::to_vec(&result).unwrap()).unwrap();
+        }
         println!("{:.1} s", started.elapsed().as_secs_f64());
         for s in &result[0].systems {
             println!("{s:?}");

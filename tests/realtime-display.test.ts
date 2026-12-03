@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import type { RealtimeMetrics, RealtimeSnapshot } from '../contracts';
+import type { RealtimeMetrics, RealtimeSnapshot, RealtimeStream } from '../contracts';
+import { streamLabel } from '../src/pages/realtime/format';
 import { realtimeDisplay } from '../src/services/realtime-display';
 const now = Date.parse('2026-10-22T00:00:10Z') / 1000;
 function session(metrics: Partial<RealtimeMetrics> = {}, changes: Partial<RealtimeSnapshot> = {}): RealtimeSnapshot {
@@ -99,4 +100,27 @@ it('expires live transfer rates if heartbeat output freezes and zeroes them afte
   expect(realtimeDisplay(live, now).statusFresh).toBe(true);
   expect(realtimeDisplay(live, now + 5).statusFresh).toBe(false);
   expect(realtimeDisplay({ ...live, state: 'stopped' }, now).statusFresh).toBe(false);
+});
+it('never labels HTTP 200 as a rejection and distinguishes fast reconnect from hard failure', () => {
+  const base = {
+    role: 'PRODUCT',
+    endpoint: '139.9.162.148:2102/SSRC00CHC1',
+    state: 3,
+    httpStatus: 200,
+    attempts: 2,
+    reconnects: 1,
+    bytes: 12000,
+    bps: 0,
+    frames: 30,
+    lastArrival: now - 50,
+  } as RealtimeStream;
+  expect(streamLabel(base, now, true)).toEqual({ label: '连接异常', color: 'error' });
+  expect(streamLabel({ ...base, httpStatus: 401 }, now, true)).toEqual({
+    label: '响应拒绝 · HTTP 401',
+    color: 'error',
+  });
+  expect(streamLabel({ ...base, state: 1, lastArrival: now - 20 }, now, true)).toEqual({
+    label: '快连重连中',
+    color: 'warning',
+  });
 });

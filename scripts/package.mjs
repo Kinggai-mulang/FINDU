@@ -11,11 +11,11 @@ const engineDir = process.env.FINDYOU_ENGINE_DIR ?? platform.engine;
 const engine = JSON.parse(await readFile(path.join(engineDir, 'manifest.json'), 'utf8'));
 if (
   engine.platform !== platform.id ||
-  engine.protocols?.gnss_log !== 4 ||
+  ![4, 5].includes(engine.protocols?.gnss_log) ||
   engine.protocols?.client_status !== 1 ||
   !engine.build_id
 ) {
-  throw new Error(`打包需要 ${platform.id} 的 Log=4 / StatusLog=1 引擎及构建记录`);
+  throw new Error(`打包需要 ${platform.id} 的 Log=4/5 / StatusLog=1 引擎及构建记录`);
 }
 for (const [name, key] of [
   [platform.solver, 'solver_sha256'],

@@ -33,6 +33,26 @@ const result = (id: string, rows: RealtimeMetrics[], mode: 'PPP' | 'RTK' = 'PPP'
 });
 
 describe('mode-aware native diagnostics', () => {
+  it('classifies applied atmospheric constraints without treating missing as zero', () => {
+    const rows = [
+      row(0, { NIon: 0, NTrp: 0 }),
+      row(1, { NIon: 2, NTrp: 0 }),
+      row(2, { NIon: 0, NTrp: 1 }),
+      row(3, { NIon: 3, NTrp: 1 }),
+      row(4, { NIon: null, NTrp: 0 }),
+      row(5, { NIon: 0, NTrp: 0 }),
+    ];
+    expect(stateSegments(rows, 'atmosphere').map((s) => s.value)).toEqual([0, 1, 2, 3, 0]);
+  });
+  it('classifies active regional atmosphere hold intervals between assimilation pulses as state 4', () => {
+    const rows = [
+      row(0, { NIon: 0, NTrp: 0, PAge: -1, IonSup: 0 }),
+      row(1, { NIon: 5, NTrp: 1, PAge: 0, IonSup: 8 }),
+      row(2, { NIon: 0, NTrp: 0, PAge: 1, IonSup: 8 }),
+      row(3, { NIon: 0, NTrp: 0, PAge: 2, IonSup: 8 }),
+    ];
+    expect(stateSegments(rows, 'atmosphere').map((s) => s.value)).toEqual([0, 3, 4]);
+  });
   it('uses native mode and never guesses real mode from a default PPP configuration', () => {
     const r = result('rtk', [], 'RTK');
     expect(solverMode(r)).toBe('RTK');

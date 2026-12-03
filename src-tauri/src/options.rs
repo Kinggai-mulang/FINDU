@@ -32,6 +32,7 @@ pub fn canonical(key: &str) -> &str {
         "GNSS_bOutputULOG" => "GNSS_bOutputULog",
         "GNSS_ULOGLevel" => "GNSS_ULogLevel",
         "GNSS_ULOGFileFilter" => "GNSS_ULogFileFilter",
+        "GNSS_BasePoss" => "GNSS_BaseXYZ",
         other => other,
     }
 }
@@ -155,11 +156,13 @@ mod tests {
     }
     #[test]
     fn engine_identity_requires_the_current_protocol_pair() {
-        let mut manifest = serde_json::json!({"build_id":"current-source","platform":crate::native::platform::TARGET,"protocols":{"gnss_log":4,"client_status":1}});
+        let mut manifest = serde_json::json!({"build_id":"current-source","platform":crate::native::platform::TARGET,"protocols":{"gnss_log":5,"client_status":1}});
         assert!(check_protocol(&manifest).is_ok());
+        manifest["protocols"]["gnss_log"] = serde_json::json!(4);
+        assert!(check_protocol(&manifest).is_err());
         manifest["protocols"]["gnss_log"] = serde_json::json!(2);
         assert!(check_protocol(&manifest).is_err());
-        manifest["protocols"]["gnss_log"] = serde_json::json!(4);
+        manifest["protocols"]["gnss_log"] = serde_json::json!(5);
         manifest["protocols"]["client_status"] = serde_json::Value::Null;
         assert!(check_protocol(&manifest).is_err());
     }
@@ -170,11 +173,11 @@ pub fn check_protocol(manifest: &serde_json::Value) -> Result<(), String> {
     if manifest["platform"].as_str().unwrap_or("windows-x64") != crate::native::platform::TARGET {
         return Err(format!("引擎平台不匹配，需要 {} 引擎", crate::native::platform::TARGET));
     }
-    if manifest["protocols"]["gnss_log"] != 4
+    if manifest["protocols"]["gnss_log"].as_u64() != Some(5)
         || manifest["protocols"]["client_status"] != 1
         || manifest["build_id"].as_str().is_none()
     {
-        return Err("需要最新 IPSPOS：Log=4、StatusLog=1 及可核验的引擎构建记录".into());
+        return Err("需要兼容的 IPSPOS：Log=5、StatusLog=1 及可核验的引擎构建记录".into());
     }
     Ok(())
 }

@@ -2,14 +2,18 @@ import { memo, useMemo, useState } from 'react';
 import { Alert, Button, Segmented, Select, Space, Table, Tabs, Tag, Tooltip } from 'antd';
 import type { ProductComparison, ProductSatellite } from '../../contracts';
 import { Chart } from '../components/Charts';
+import { ProductSeriesChart } from '../components/ProductSeriesChart';
+import { ProductTimeSeries } from '../components/ProductTimeSeries';
+import { matchesSatelliteGroup, orbitClassNames } from '../services/satellite-select';
 import { fileColors } from '../components/chart-data';
 import {
   hourlyOption,
+  availabilityOption,
+  availabilityWindow,
   barMetrics,
   satelliteBarOption,
   type BarMetric,
   seriesNames,
-  seriesOption,
   type SeriesKey,
 } from '../components/product-charts';
 import { cm, systemNames } from '../services/product-compare';
@@ -20,14 +24,23 @@ export const ProductResults = memo(function ProductResults({ results }: { result
   const [product, setProduct] = useState(0);
   const [system, setSystem] = useState('all');
   const [sat, setSat] = useState<string | undefined>();
+  const [seriesMode, setSeriesMode] = useState('single');
+  const [detail, setDetail] = useState('auto');
+  const [seriesGroup, setSeriesGroup] = useState('all');
+  const [selectedSats, setSelectedSats] = useState<string[] | undefined>();
   const [metric, setMetric] = useState<SeriesKey>('r');
   const [barMetric, setBarMetric] = useState<BarMetric>('d3');
   const [allHints, setAllHints] = useState(false);
+  const [availabilityKind, setAvailabilityKind] = useState('orbit');
+  const [availabilityScope, setAvailabilityScope] = useState('product');
   const current = results[Math.min(product, results.length - 1)];
   const allSats = useMemo(() => [...new Set(results.flatMap((r) => r.satellites.map((s) => s.sat)))].sort(), [results]);
   const selectedSat =
     sat && allSats.includes(sat) ? sat : (current.satellites.find((s) => s.outlier)?.sat ?? allSats[0]);
   const systems = [...new Set(results.flatMap((r) => r.satellites.map((s) => s.system)))];
+  const classes = Object.assign({}, ...results.map((r) => r.orbitClasses));
+  const visibleSats = allSats.filter((s) => matchesSatelliteGroup(s, seriesGroup, classes));
+  const multiSats = visibleSats.filter((s) => selectedSats === undefined || selectedSats.includes(s));
   const hints = results.flatMap((r) => r.hints.map((h) => (results.length > 1 ? `${r.name}：${h}` : h)));
   const overview = results.flatMap((r, i) =>
     r.systems.map((s) => ({
@@ -161,7 +174,8 @@ export const ProductResults = memo(function ProductResults({ results }: { result
                 footer={() => (
                   <span className="chart-note">
                     三维、径向、切向、法向和钟差为每颗卫星 RMS（钟差为标准差）的系统内中位数；全体 RMS
-                    为所有卫星历元合并。 钟差已逐历元扣除同系统的公共偏移，SISRE 另外扣除了各星的固定偏差。
+                    为所有卫星历元合并。标准差使用样本标准差（n−1）。钟差已逐历元扣除同系统的公共偏移，SISRE
+                    另外扣除了各星的固定偏差。
                     参考匹配率以产品已有轨道历元为分母，不代表整段连续供给；各产品分别与参考匹配，并非多组共同样本。
                   </span>
                 )}
@@ -226,6 +240,7 @@ export const ProductResults = memo(function ProductResults({ results }: { result
                   onRow={(s) => ({
                     onClick: () => {
                       setSat(s.sat);
+                      setSeriesMode('single');
                       setTab('series');
                     },
                   })}
@@ -239,14 +254,54 @@ export const ProductResults = memo(function ProductResults({ results }: { result
             children: (
               <>
                 <Space wrap style={{ marginBottom: 8 }}>
-                  <Select
-                    aria-label="卫星"
-                    showSearch
-                    style={{ width: 120 }}
-                    value={selectedSat}
-                    onChange={setSat}
-                    options={allSats.map((s) => ({ value: s, label: s }))}
+                  <Segmented
+                    aria-label="时序显示方式"
+                    value={seriesMode}
+                    onChange={setSeriesMode}
+                    options={[
+                      { value: 'single', label: '单星 · 产品对比' },
+                      { value: 'multi', label: '多星 · 按产品分图' },
+                    ]}
                   />
+                  {seriesMode === 'single' ? (
+                    <Select
+                      aria-label="卫星"
+                      showSearch
+                      style={{ width: 120 }}
+                      value={selectedSat}
+                      onChange={setSat}
+                      options={allSats.map((s) => ({ value: s, label: s }))}
+                    />
+                  ) : (
+                    <>
+                      <Select
+                        aria-label="时序系统"
+                        value={seriesGroup}
+                        onChange={setSeriesGroup}
+                        style={{ width: 170 }}
+                        options={[
+                          { value: 'all', label: '全部系统' },
+                          ...systems.map((s) => ({ value: s, label: systemNames[s] ?? s })),
+                          ...[...orbitClassNames, 'unknown']
+                            .filter((type) => allSats.some((s) => matchesSatelliteGroup(s, `C:${type}`, classes)))
+                            .map((type) => ({
+                              value: `C:${type}`,
+                              label: `北斗 · ${type === 'unknown' ? '未分类' : type}`,
+                            })),
+                        ]}
+                      />
+                      <Select
+                        aria-label="多星选择"
+                        mode="multiple"
+                        maxTagCount="responsive"
+                        style={{ minWidth: 260 }}
+                        value={multiSats}
+                        onChange={setSelectedSats}
+                        options={visibleSats.map((s) => ({ value: s, label: s }))}
+                      />
+                      <Button onClick={() => setSelectedSats(undefined)}>全部卫星</Button>
+                    </>
+                  )}
                   <Segmented
                     aria-label="指标"
                     value={metric}
@@ -256,9 +311,38 @@ export const ProductResults = memo(function ProductResults({ results }: { result
                       label: seriesNames[k],
                     }))}
                   />
-                  <span className="chart-note">点击“各卫星”表格中的一行可直接跳到这里</span>
+                  <span className="chart-note">时间均为 UTC；点击“各卫星”表格中的一行可直接跳到单星对比</span>
+                  <Segmented
+                    aria-label="产品绘图精度"
+                    value={detail}
+                    onChange={setDetail}
+                    options={[
+                      { value: 'auto', label: '自动抽稀' },
+                      { value: 'all', label: '全部历元' },
+                    ]}
+                  />
                 </Space>
-                <Chart label="单星时间序列" height={340} option={seriesOption(results, selectedSat, metric)} />
+                <p className="chart-note">
+                  抽稀仅用于显示，保留区间首尾、峰谷和断点；缩放后重新细化。统计与导出使用全部数据。全部历元模式在大数据窗口下需要更多时间和内存。
+                </p>
+                {seriesMode === 'single' ? (
+                  <ProductTimeSeries
+                    label="单星时间序列，时间 UTC"
+                    results={results}
+                    satellites={selectedSat}
+                    metric={metric}
+                    all={detail === 'all'}
+                  />
+                ) : (
+                  results.map((r, i) => (
+                    <section key={i}>
+                      <h3>
+                        {r.name} · {seriesNames[metric]}
+                      </h3>
+                      <ProductSeriesChart result={r} satellites={multiSats} metric={metric} all={detail === 'all'} />
+                    </section>
+                  ))
+                )}
               </>
             ),
           },
@@ -266,6 +350,75 @@ export const ProductResults = memo(function ProductResults({ results }: { result
             key: 'hourly',
             label: '分时统计',
             children: <Chart label="分时轨道 RMS" height={320} option={hourlyOption(results)} />,
+          },
+          {
+            key: 'availability',
+            label: '连续性 / 可用性',
+            children: (
+              <>
+                <Space wrap>
+                  <Segmented
+                    aria-label="可用性类型"
+                    value={availabilityKind}
+                    onChange={setAvailabilityKind}
+                    options={[
+                      { value: 'orbit', label: '轨道' },
+                      { value: 'clock', label: '钟差' },
+                    ]}
+                  />
+                  <Segmented
+                    aria-label="可用性窗口"
+                    value={availabilityScope}
+                    onChange={setAvailabilityScope}
+                    options={[
+                      { value: 'product', label: '产品时段可用率' },
+                      { value: 'reference', label: '参考时段覆盖率' },
+                    ]}
+                  />
+                  <Select
+                    aria-label="可用性系统"
+                    value={system}
+                    onChange={setSystem}
+                    style={{ width: 140 }}
+                    options={[
+                      { value: 'all', label: '全部系统' },
+                      ...systems.map((s) => ({ value: s, label: systemNames[s] ?? s })),
+                    ]}
+                  />
+                </Space>
+                <p className="chart-note">
+                  绿色为有效样本，红色为文件时段内缺失，灰色为文件时段外（未评估），不能据此认定录制故障。
+                  默认统计各产品文件与参考重叠时段；参考时段模式的百分比表示对参考窗口的覆盖率。
+                  文件时段按整组产品确定，不按单星首尾裁剪；内部全星缺口和整星缺失仍保留。此图不代表实时消息时效或定位可用性。
+                </p>
+                {results.map((r, i) => {
+                  const coverage = r.availability?.find((a) => a.kind === availabilityKind);
+                  if (!coverage) return <p key={i}>{r.name}：请重新对比以生成连续性数据。</p>;
+                  const rows = coverage.satellites.filter((s) => system === 'all' || s.sat[0] === system);
+                  const window = availabilityWindow(coverage, availabilityScope);
+                  return (
+                    <section key={i}>
+                      <h3>
+                        {r.name} · {availabilityKind === 'orbit' ? '轨道' : '钟差'}可用性
+                      </h3>
+                      <p className="chart-note">
+                        采样间隔 {coverage.stepSeconds} s（轨道优先用 SP3
+                        头声明，否则按主采样间隔推断，无样本时使用参考间隔）；当前窗口每星应有 {window.expected}{' '}
+                        个样本。UTC {new Date(window.start).toISOString().replace('T', ' ').slice(0, 19)} 至{' '}
+                        {new Date(window.end).toISOString().replace('T', ' ').slice(0, 19)}
+                        （右端不含）。样本延续到下一采样边界，不插值。
+                      </p>
+                      <Chart
+                        label={`${r.name} 产品连续性`}
+                        height={Math.max(280, rows.length * 23 + 110)}
+                        key={availabilityScope}
+                        option={availabilityOption(coverage, system, availabilityScope)}
+                      />
+                    </section>
+                  );
+                })}
+              </>
+            ),
           },
           {
             key: 'coverage',

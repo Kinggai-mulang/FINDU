@@ -1,7 +1,7 @@
 import type { Epoch, Solution } from '../../contracts';
 
-export const fileColors = ['#78adff', '#5bd8bc', '#efba71', '#c4a0f6', '#f28fa5', '#86d4ee', '#a8d96c', '#f07a6a'];
-export const directionColors = { e: '#78adff', n: '#5bd8bc', u: '#efba71' } as const;
+export const fileColors = ['#4ea1ff', '#38d9a9', '#f6a64d', '#b892ff', '#f27894', '#56cfe1', '#95d65c', '#f07167'];
+export const directionColors = { e: '#4ea1ff', n: '#38d9a9', u: '#f6a64d' } as const;
 export const solutionGroups = [
   { name: '计算参考', states: ['REFERENCE'], color: '#5bd8bc' },
   { name: '固定解', states: ['FIX', 'HOLD'], color: '#58d8af' },

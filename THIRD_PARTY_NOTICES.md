@@ -5,6 +5,7 @@
 - FAST：使用下载地址目录、时间辅助函数与压缩工具，保留 resources/product-tools/ThirdParty/FAST/LICENSE（GPL-3.0）。
 - Python 3.12 运行时：许可证见 resources/product-runtime/LICENSE.txt，包含的标准库及运行依赖适用其各自许可条款。
 - gzip 与 Cygwin：随 FAST 工具目录提供；GNU gzip https://www.gnu.org/software/gzip/ ，Cygwin https://cygwin.com/ 。原始版权及许可证适用。
+- RNXCMP（crx2rnx 4.2.0）：日本国土地理院（Yuki Hatanaka, Geospatial Information Authority of Japan）Compact RINEX 解压工具，用于解压 CRINEX 1.0–3.1 观测文件，遵循上游许可条款（https://terras.gsi.go.jp/ja/crx2rnx.html）。
 - React、Ant Design、ECharts、Tauri 等前端与桌面依赖：版本锁定于 pnpm-lock.yaml 和 src-tauri/Cargo.lock，按各自上游许可证使用。
 
 FINDU 自有代码未在本次发布中指定额外的开源许可证。

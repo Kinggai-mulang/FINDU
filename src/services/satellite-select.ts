@@ -3,6 +3,15 @@
 /** Orbit types in the order they are offered. */
 export const orbitClassNames = ['GEO', 'IGSO', 'MEO'];
 
+export const systemOrder = ['G', 'E', 'C', 'R', 'J'];
+
+/** Display groups use measured orbit classes, never a PRN-based guess. */
+export function matchesSatelliteGroup(sat: string, group: string, classes: Record<string, string>) {
+  if (group === 'all') return true;
+  const [system, orbit] = group.split(':');
+  return sat[0] === system && (!orbit || (orbitClassNames.includes(classes[sat]) ? classes[sat] : 'unknown') === orbit);
+}
+
 /**
  * Satellites of one system by orbit type, from the classes the comparison measured (`classes`: satellite -> type), not
  * from the PRN, which a constellation renumbers and upgrades. Empty classes give no groups.

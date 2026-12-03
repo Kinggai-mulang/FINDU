@@ -18,10 +18,12 @@ if (!desktop) await page.goto('http://127.0.0.1:1420');
 await page.waitForSelector('.nav-item');
 const prefix = desktop ? 'desktop-' : '';
 const pages = [
-  ['实时监控 Monitor', '实时工作区', '01-monitor'],
+  ['流与站点 Stream Hub', null, '00-stream-hub'],
+  ['实时监控 Monitor', '实时监控', '01-monitor'],
   ['后处理 Processing', null, '02-post'],
   ['数据与下载 Data & Products', '数据与下载', '03-products'],
   ['分析对比 Analysis', '分析对比', '04-analysis'],
+  ['导览 Overview', null, '06-intro'],
 ];
 for (const [nav, heading, shot] of pages) {
   await page.getByRole('button', { name: nav }).click();

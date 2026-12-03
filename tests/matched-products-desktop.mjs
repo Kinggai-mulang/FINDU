@@ -67,7 +67,7 @@ try {
     await screenshot(`orbit-${tab}`);
   }
   await page.locator('[aria-label="对比内容"]').getByText('偏差', { exact: true }).click();
-  await page.getByText('各信号的总体 RMS').waitFor();
+  await page.getByText('各信号的产品间差值 RMS').waitFor();
   assert.equal(await page.getByTestId('bias-tile').count(), 4);
   await page
     .getByTestId('bias-tile')

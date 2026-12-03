@@ -4,6 +4,7 @@ import type { ResultSet, Solution } from '../../contracts';
 import { format, type Window } from '../analysis';
 import { arEnabled, fieldInfo, geometryDiagnostics, numeric, solverMode, stateSegments } from '../diagnostics';
 import { DiagnosticChart } from './DiagnosticChart';
+import { atmosphereColors } from './chart-theme';
 import { Panel, NoData } from './common';
 import { solutionColor } from './chart-data';
 import '../diagnostics.css';
@@ -37,12 +38,31 @@ export function DiagnosticPanel({
 }) {
   const [focused, setFocused] = useState(false);
   const info = fields.length === 1 ? fieldInfo[fields[0]] : undefined;
+  const latestReadout = useMemo(() => {
+    if (props.results.length !== 1 || fields.length !== 1) return null;
+    const rows = props.results[0].diagnostics;
+    if (!rows?.length) return null;
+    const key = fields[0];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const raw = numeric(rows[i], key);
+      if (raw !== null) {
+        if (states) return states[raw] ?? String(raw);
+        const scaled = raw * scale;
+        const abs = Math.abs(scaled);
+        const text =
+          abs >= 100 ? scaled.toFixed(1) : abs >= 10 ? scaled.toFixed(2) : Number(scaled.toPrecision(4)).toString();
+        return unit ? `${text} ${unit}` : text;
+      }
+    }
+    return null;
+  }, [fields, props.results, scale, states, unit]);
   return (
     <Panel
       className="diagnostic-panel"
       title={title}
       extra={
         <Space size={8}>
+          {latestReadout && <span className="diagnostic-live-readout">{latestReadout}</span>}
           {info && (
             <Tooltip title={info.note}>
               <span className="diagnostic-help">说明</span>
@@ -98,6 +118,14 @@ const qSolutions: Record<number, Solution> = {
   6: 'FLOFIX',
   7: 'FIX',
 };
+const atmosphereNames: Record<number, string> = {
+  0: '未应用增强',
+  4: '区域增强保持中',
+  1: '电离层约束同化',
+  2: '对流层约束同化',
+  3: '电离层与对流层同化',
+};
+const atmosphereOrder = [0, 4, 1, 2, 3];
 const acNames: Record<number, string> = { 0: '未进入', 1: '条件不足', 2: '未通过', 3: '确认中', 4: '成功' };
 const acColors = ['#728199', '#a996d5', '#f07891', '#e5be62', '#58d8af'];
 export const StateRibbon = memo(
@@ -108,29 +136,37 @@ export const StateRibbon = memo(
           result: r,
           q: stateSegments(r.diagnostics ?? [], 'Q'),
           ac: arEnabled(r) ? stateSegments(r.diagnostics ?? [], 'AC') : [],
+          atmosphere: stateSegments(r.diagnostics ?? [], 'atmosphere'),
         })),
       [results],
     );
-    const times = useMemo(() => data.flatMap((r) => [...r.q, ...r.ac].flatMap((s) => [s.start, s.end])), [data]);
+    const times = useMemo(
+      () => data.flatMap((r) => [...r.q, ...r.ac, ...r.atmosphere].flatMap((s) => [s.start, s.end])),
+      [data],
+    );
     if (!times.length) return null;
     const start = timeDomain?.start ?? times.reduce((a, b) => Math.min(a, b)),
       end = timeDomain?.end ?? times.reduce((a, b) => Math.max(a, b));
     const span = Math.max(end - start, 1000);
     const qValues = [...new Set(data.flatMap((r) => r.q.map((s) => s.value)))].sort((a, b) => a - b);
     const acValues = [...new Set(data.flatMap((r) => r.ac.map((s) => s.value)))].sort((a, b) => a - b);
-    const segments = (values: ReturnType<typeof stateSegments>, key: 'Q' | 'AC') =>
+    const segments = (values: ReturnType<typeof stateSegments>, key: 'Q' | 'AC' | 'atmosphere') =>
       values.map((m, i) => {
         const at = Math.max(start, m.start),
           until = Math.min(end, m.end);
         if (until < start || at > end) return null;
-        const name = (key === 'Q' ? qNames : acNames)[m.value] ?? String(m.value);
-        const color = key === 'Q' ? solutionColor(m.solution) : acColors[m.value];
+        const name = (key === 'Q' ? qNames : key === 'AC' ? acNames : atmosphereNames)[m.value] ?? String(m.value);
+        const details = m.sample
+          ? ` · 起始历元 IonSup=${m.sample.IonSup ?? '—'} NIon=${m.sample.NIon ?? '—'} NTrp=${m.sample.NTrp ?? '—'} PAge=${m.sample.PAge ?? '—'} s Net=${m.sample.Net ?? '—'}`
+          : '';
+        const color =
+          key === 'Q' ? solutionColor(m.solution) : key === 'AC' ? acColors[m.value] : atmosphereColors[m.value];
         return (
           <button
             key={`${at}:${i}`}
             type="button"
             aria-label={`${key} ${name} ${new Date(at).toISOString()}`}
-            title={`${new Date(at).toISOString()} → ${new Date(until).toISOString()} · ${key} ${name}`}
+            title={`${new Date(at).toISOString()} → ${new Date(until).toISOString()} · ${key} ${name}${details}`}
             style={{
               left: `${((at - start) / span) * 100}%`,
               width: `${Math.max(0.12, ((until - at) / span) * 100)}%`,
@@ -146,7 +182,7 @@ export const StateRibbon = memo(
           <strong>发布状态与 AR 处理</strong>
           <span>固定包含 FIX / HOLD · 空白为缺测或时间缺口</span>
         </div>
-        {data.map(({ result: r, q, ac }) => (
+        {data.map(({ result: r, q, ac, atmosphere }) => (
           <div className="state-ribbon" key={r.id}>
             <div className="ribbon-result" title={r.name}>
               {r.name}
@@ -178,6 +214,20 @@ export const StateRibbon = memo(
                 <span>本次配置关闭 AR（GNSS_ARMode=0），未执行固定处理。</span>
               </div>
             )}
+            {solverMode(r) === 'PPP' && (
+              <div className="ribbon-row">
+                <Tooltip title="区分未应用增强、区域增强保持中（已绑定有效区域大气产品或具备 IonSup 覆盖但处于 30 s 同化脉冲间隔）以及实际接受电离层/对流层约束同化脉冲的历元；缺测不视为零。">
+                  <span className="ribbon-label">大气增强状态</span>
+                </Tooltip>
+                {atmosphere.length ? (
+                  <div className="ribbon-track" aria-label={`${r.name} 大气增强状态带`}>
+                    {segments(atmosphere, 'atmosphere')}
+                  </div>
+                ) : (
+                  <span>日志未提供</span>
+                )}
+              </div>
+            )}
           </div>
         ))}
         <div className="ribbon-legends">
@@ -201,6 +251,17 @@ export const StateRibbon = memo(
               ))}
             </div>
           )}
+          {data.some((r) => r.atmosphere.length > 0) && (
+            <div className="ribbon-legend">
+              <strong>大气增强状态</strong>
+              {atmosphereOrder.map((v) => (
+                <span key={v}>
+                  <i style={{ background: atmosphereColors[v] }} />
+                  {atmosphereNames[v]}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -218,15 +279,15 @@ export function ObservationDiagnostics(props: DiagnosticProps) {
     rtk = useMemo(() => native.filter((r) => solverMode(r) === 'RTK'), [native]);
   return (
     <div className="solver-diagnostics">
-      {!native.length && <NoData text="载入 PPP 或 RTK Log=4 后查看观测诊断" />}
+      {!native.length && <NoData text="载入 PPP 或 RTK Log=5 后查看观测诊断" />}
       {ppp.length > 0 && (
         <DiagnosticPanel
           {...props}
           results={ppp}
           title="PPP 观测与产品支持"
-          fields={['Obs', 'OC', 'IFBSup']}
+          fields={['Obs', 'OC', 'IFBSup', 'ARSup', 'IonSup']}
           unit="颗"
-          note="Obs 为观测，OC 在高度角筛选前；产品支持不等于最终进入更新。"
+          note="五级能力漏斗：Obs 观测（SPP 可做） → OC 轨钟完备（基础 PPP） → IFBSup 多频码偏差完备（多频 PPP） → ARSup 相位偏差完备（AR 可做） → IonSup 本站 IPP 区域电离层完备（PPP-RTK 电离层约束可做）。均在高度角筛选前计数。"
         />
       )}
       {rtk.length > 0 && (
@@ -268,6 +329,17 @@ export function ObservationDiagnostics(props: DiagnosticProps) {
 export function AmbiguityDiagnostics(props: DiagnosticProps) {
   const enabled = useMemo(() => props.results.filter(arEnabled), [props.results]);
   const off = useMemo(() => props.results.filter((r) => !arEnabled(r)), [props.results]);
+  const hasSearchQuality = useMemo(
+    () => enabled.some((r) => (r.diagnostics ?? []).some((m) => ['Ratio', 'ADOP'].some((k) => numeric(m, k) !== null))),
+    [enabled],
+  );
+  const hasCandidateQuality = useMemo(
+    () =>
+      enabled.some((r) =>
+        (r.diagnostics ?? []).some((m) => ['ALRMS', 'PCR', 'APRMS', 'ADR'].some((k) => numeric(m, k) !== null)),
+      ),
+    [enabled],
+  );
   return (
     <div className="solver-diagnostics">
       {off.length > 0 && (
@@ -280,65 +352,99 @@ export function AmbiguityDiagnostics(props: DiagnosticProps) {
         </div>
       )}
       <StateRibbon {...props} />
-      {enabled.length > 0 && (
+      {enabled.length > 0 ? (
         <>
-          <div className="diagnostic-grid">
-            <Panel title="AR Ratio">
-              <DiagnosticChart datasets={enabled} fields={['Ratio']} label="AR Ratio" {...props} />
-            </Panel>
-            <Panel title="模糊度 DOP">
-              <DiagnosticChart
-                datasets={enabled}
-                fields={['ADOP']}
-                label="模糊度 DOP"
-                unit="cycle"
-                logarithmic
+          {hasSearchQuality ? (
+            <div className="diagnostic-grid">
+              <DiagnosticPanel
                 {...props}
+                results={enabled}
+                title="AR Ratio"
+                fields={['Ratio']}
+                note="整数搜索次优与最优残差比值；未通过确认时也可能有值，最终固定以 Q (FIX/HOLD) 与 FixS/FixA 为准。"
               />
-            </Panel>
-          </div>
-          <div className="diagnostic-intro">
-            <p>
-              以下按独立约束数分行：候选 → 搜索 → 单历元接受 →
-              发布。时间确认与最终发布分别核查；各阶段不是必然嵌套集合。
-            </p>
-          </div>
+              <Panel title="模糊度 DOP">
+                <DiagnosticChart
+                  datasets={enabled}
+                  fields={['ADOP']}
+                  label="模糊度 DOP"
+                  unit="cycle"
+                  logarithmic
+                  {...props}
+                />
+                <div className="chart-note">模糊度协方差几何强度指标（对数坐标），越小越有利于整数可靠固定。</div>
+              </Panel>
+            </div>
+          ) : (
+            <div className="diagnostic-compact-banner">
+              <Tag color="default">尚未进入整数搜索</Tag>
+              <span>
+                当前时间窗尚无 Ratio / ADOP 搜索样本；满足候选卫星与几何门限进入整数搜索后，将自动展开 AR Ratio 与模糊度
+                DOP 曲线。
+              </span>
+            </div>
+          )}
           <div className="diagnostic-grid">
-            {[
-              ['CanA', '候选约束'],
-              ['SchA', '参与搜索'],
-              ['InstA', '单历元接受'],
-            ].map(([key, title]) => (
-              <DiagnosticPanel {...props} results={enabled} key={key} title={title} fields={[key]} unit="个约束" />
-            ))}
-          </div>
-          <div className="diagnostic-grid">
-            <DiagnosticPanel {...props} results={enabled} title="候选卫星" fields={['CanS']} unit="颗" />
             <DiagnosticPanel
               {...props}
               results={enabled}
-              title="跨频一致性 PCR"
-              fields={['PCR']}
-              unit="mm"
-              scale={1000}
+              title="AR 约束转化漏斗"
+              fields={['CanA', 'SchA', 'InstA', 'FixA']}
+              unit="个约束"
+              note="独立模糊度约束四阶段对比：候选 CanA → 参与搜索 SchA → 单历元接受 InstA → 时间确认并最终发布 FixA。"
             />
-            <DiagnosticPanel {...props} results={enabled} title="候选伪距残差" fields={['APRMS']} unit="m" />
             <DiagnosticPanel
               {...props}
               results={enabled}
-              title="候选相位残差"
-              fields={['ALRMS']}
-              unit="mm"
-              scale={1000}
+              title="AR 候选与固定卫星"
+              fields={['CanS', 'FixS']}
+              unit="颗"
+              note="通过候选检验的卫星数 CanS 与最终确认固定的目标卫星数 FixS（不含参考端卫星）。"
             />
-            <DiagnosticPanel {...props} results={enabled} title="模糊度差异 ADR" fields={['ADR']} unit="cycle" />
           </div>
+          {hasCandidateQuality ? (
+            <div className="diagnostic-grid diagnostic-grid-three">
+              <DiagnosticPanel
+                {...props}
+                results={enabled}
+                title="固定候选相位质量 (ALRMS / PCR)"
+                fields={['ALRMS', 'PCR']}
+                unit="mm"
+                scale={1000}
+                note="候选相位残差 RMS 与星内跨频距离一致性 PCR。"
+              />
+              <DiagnosticPanel
+                {...props}
+                results={enabled}
+                title="固定候选伪距残差"
+                fields={['APRMS']}
+                unit="m"
+                note="已发布固定候选对应的伪距残差 RMS。"
+              />
+              <DiagnosticPanel
+                {...props}
+                results={enabled}
+                title="模糊度整周距离 ADR"
+                fields={['ADR']}
+                unit="cycle"
+                note="已发布整数模糊度相对浮点解的均方根距离。"
+              />
+            </div>
+          ) : (
+            <div className="diagnostic-compact-banner">
+              <Tag color="default">等待固定候选</Tag>
+              <span>
+                当前时间窗尚无已发布的固定候选残差样本；一旦进入固定或产生有效候选，此处将自动展示候选相位残差（ALRMS）、跨频一致性（PCR）、伪距残差（APRMS）与整周偏差距离（ADR）。
+              </span>
+            </div>
+          )}
         </>
+      ) : (
+        <div className="diagnostic-grid">
+          <DiagnosticPanel {...props} title="最终发布约束" fields={['FixA']} unit="个约束" />
+          <DiagnosticPanel {...props} title="最终发布卫星" fields={['FixS']} unit="颗" />
+        </div>
       )}
-      <div className="diagnostic-grid">
-        <DiagnosticPanel {...props} title="最终发布约束" fields={['FixA']} unit="个约束" />
-        <DiagnosticPanel {...props} title="最终发布卫星" fields={['FixS']} unit="颗" />
-      </div>
     </div>
   );
 }
@@ -469,10 +575,22 @@ export function EpochInspector({
     'Up',
     'FloUse',
     'OC',
+    'IFBSup',
+    'ARSup',
+    'IonSup',
     'Com',
     'ZWD',
     'TrpSRMS',
     'IonDRMS',
+    'IonS',
+    'TrpS',
+    'PAge',
+    'Net',
+    'NIon',
+    'NIscr',
+    'NTrp',
+    'CDPos',
+    'CVarR',
     'ZWDUCor',
     'IAC95',
     'FltR',

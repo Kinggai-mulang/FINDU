@@ -1,4 +1,5 @@
 import capacity from '../../contracts/capacity.json';
+import { SequenceSwitcher } from '../components/SequenceSwitcher';
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -12,6 +13,7 @@ import {
   Modal,
   Select,
   Space,
+  Switch,
   Table,
   Tabs,
   Tag,
@@ -26,17 +28,25 @@ import {
   diagnosticEvents,
   format,
   validReference,
+  xyzFromEnu,
   type Cohort,
   type Motion,
 } from '../analysis';
 import { exportText, exportPng, isDesktop, pickPath } from '../services/files';
 import { useEngine, workbenchEngine } from '../services/native-engine';
+import {
+  clearSinexReference,
+  formatReferenceXyz,
+  loadSinexReferenceFile,
+  matchStationReference,
+  useStationReferenceStore,
+} from '../services/station-reference';
 import { readStored, writeStored } from '../services/storage';
 import { useFileDrop } from '../services/file-drop';
 import { isOptPath } from '../services/input-schema';
 import { CompareChart } from '../components/Charts';
 import { isThinned } from '../components/decimate';
-import { DetailContext, type Detail } from '../components/detail-context';
+import { CrosshairBus, CrosshairContext, DetailContext, type Detail } from '../components/detail-context';
 import { DiagnosticChart } from '../components/DiagnosticChart';
 import { ProductTimeline } from '../components/ProductTimeline';
 import { Metric, NoData, PageHeading, Panel } from '../components/common';
@@ -68,14 +78,26 @@ type Meta = { name?: string; group?: string };
 const utcValue = (value: number) => (Number.isFinite(value) ? new Date(value).toISOString().slice(0, 23) : '');
 const parseUtc = (s: string) => (s ? Date.parse(s + 'Z') : undefined);
 const time = (s: string | undefined | null) => (s ? s.replace('T', ' ').replace('Z', '') : '—');
-function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (ids: string[]) => void }) {
+function Analysis({
+  selected,
+  onSelected,
+  browseOrder,
+  onBrowse,
+  onExitBrowse,
+}: {
+  selected: string[];
+  onSelected: (ids: string[]) => void;
+  browseOrder?: string[];
+  onBrowse?: (id: string) => void;
+  onExitBrowse?: () => void;
+}) {
   const results = useEngine((s) => s.results);
   const { message } = App.useApp();
   const [paths, setPaths] = useState('');
   const [busy, setBusy] = useState(false);
   const [catalog, setCatalog] = useState<ResultEntry[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [tab, setTab] = useState('overview');
+  const [tab, setTab] = useState(browseOrder ? 'position' : 'overview');
   const [revision, setRevision] = useState(0);
   const [meta, setMeta] = useState<Record<string, Meta>>(() => readStored('analysisMeta', {}));
   const [group, setGroup] = useState('');
@@ -91,6 +113,28 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
   const [inspectAt, setInspectAt] = useState<number | null>(null);
   const [positionSection, setPositionSection] = useState('position');
   const [observationSection, setObservationSection] = useState('support');
+  const [showImportBar, setShowImportBar] = useState(false);
+  const [syncCrosshair, setSyncCrosshair] = useState(() => Boolean(readStored('syncCrosshair', false)));
+  const [crosshairBus] = useState(() => new CrosshairBus(Boolean(readStored('syncCrosshair', false))));
+  const toggleCrosshair = (checked: boolean) => {
+    setSyncCrosshair(checked);
+    crosshairBus.setEnabled(checked);
+    writeStored('syncCrosshair', checked);
+  };
+  const browseOptions = useMemo(() => {
+    if (!browseOrder) return [];
+    const available = new Map(results.map((result) => [result.id, result]));
+    return browseOrder.flatMap((id) => {
+      const result = available.get(id);
+      return result ? [{ value: id, label: meta[id]?.name || result.name }] : [];
+    });
+  }, [browseOrder, results, meta]);
+  const navigateResults = (id: string) => {
+    setStart('');
+    setEnd('');
+    setInspectAt(null);
+    onBrowse?.(id);
+  };
   const picked = useMemo(
     () => results.filter((r) => selected.slice(0, capacity.comparisonResults).includes(r.id)),
     [results, selected],
@@ -122,6 +166,69 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
     () => (settings.useReference ? validReference(settings.referenceText) : null),
     [settings.useReference, settings.referenceText],
   );
+  const { igsStations, sinex } = useStationReferenceStore();
+  const matchedStation = useMemo(() => {
+    if (!active.length) return null;
+    const hints = active.flatMap((r) => [r.station, r.name, r.logPath, r.analysisConfig?.GNSS_RoveFile]);
+    return matchStationReference(hints, igsStations, sinex);
+  }, [active, igsStations, sinex]);
+  const applyStationReference = (xyz: [number, number, number], label: string) => {
+    updateSettings({
+      referenceText: formatReferenceXyz(xyz, 4),
+      useReference: true,
+      motion: settings.motion === 'unknown' ? 'static' : settings.motion,
+      horizontal: settings.horizontal ?? 0.1,
+      vertical: settings.vertical ?? 0.2,
+      hold: settings.hold ?? 60,
+    });
+    message.success(`已填入 ${label} 参考坐标并启用真实误差/收敛评估`);
+  };
+  const importSinexFile = async () => {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: 'IGS SINEX 坐标解', extensions: ['snx', 'SNX', 'gz'] }],
+      });
+      const file = Array.isArray(picked) ? picked[0] : picked;
+      if (!file) return;
+      const cat = await loadSinexReferenceFile(file);
+      const hints = active.flatMap((r) => [r.station, r.name, r.logPath, r.analysisConfig?.GNSS_RoveFile]);
+      const autoMatch = matchStationReference(hints, igsStations, cat);
+      if (autoMatch && autoMatch.source === 'sinex') {
+        applyStationReference(autoMatch.xyz, `${autoMatch.code} · ${autoMatch.sourceLabel}`);
+      } else {
+        message.success(`已载入 SINEX 真值文件 ${cat.fileName}（共 ${cat.count} 个测站）`);
+      }
+    } catch (e) {
+      message.error(String(e));
+    }
+  };
+  const stationPickerOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const opts: { value: string; label: string; xyz: [number, number, number]; sourceLabel: string }[] = [];
+    if (sinex) {
+      for (const s of Object.values(sinex.stations)) {
+        seen.add(s.code);
+        opts.push({
+          value: `SINEX:${s.code}`,
+          label: `[SINEX] ${s.code}${s.domes ? ` (${s.domes})` : ''}`,
+          xyz: s.xyz,
+          sourceLabel: `${s.code} · SINEX (${sinex.fileName})`,
+        });
+      }
+    }
+    for (const s of igsStations) {
+      if (!s.xyz || seen.has(s.code)) continue;
+      opts.push({
+        value: `IGS:${s.id}`,
+        label: `[IGS] ${s.id} · ${s.countryName}`,
+        xyz: s.xyz,
+        sourceLabel: `${s.id} · IGS 站表`,
+      });
+    }
+    return opts;
+  }, [igsStations, sinex]);
   const referenceLabel = reference ? '独立参考误差' : '共用原点相对位置';
   const live = active.some((r) => r.isLiveCache);
   // Realtime buffers (≤ 3600 epochs) are always drawn in full; the switch appears only for long results.
@@ -254,14 +361,14 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
       setBusy(false);
     }
   };
-  // Any page area accepts result logs or session folders; non-Log=4 files get the import error text.
+  // Any page area accepts result logs or session folders; non-Log=5 files get the import error text.
   const { ref: dropRef, dragging } = useFileDrop<HTMLDivElement>({
     accepts: (p) => !isOptPath(p),
     onDrop: importPaths,
     multiple: true,
     priority: 5,
     enabled: !busy,
-    hint: '请拖入 IPSPOS Log=4 结果日志（.log）或会话目录',
+    hint: '请拖入 IPSPOS Log=5 结果日志（.log）或会话目录',
   });
   const openHistory = async () => {
     try {
@@ -286,7 +393,16 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
   );
   const chartResults = useMemo(
     () =>
-      analysis.projected.map((r) => ({ ...r, epochs: analysis.rows.find((row) => row.id === r.id)?.samples ?? [] })),
+      analysis.projected.map((r) => {
+        const row = analysis.rows.find((entry) => entry.id === r.id);
+        const means = row?.axes.map((axis) => axis.mean ?? NaN);
+        const ref = r.referenceXyz;
+        const meanXyz =
+          means?.every(Number.isFinite) && ref?.length === 3 && ref.every(Number.isFinite) && Math.hypot(...ref) > 1e6
+            ? xyzFromEnu(means, ref)
+            : undefined;
+        return { ...r, epochs: row?.samples ?? [], meanXyz };
+      }),
     [analysis.projected, analysis.rows],
   );
   const exportImage = async () => {
@@ -445,7 +561,22 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
   );
   const position = (
     <>
-      <Panel title={reference ? 'ENU 参考误差' : 'ENU 共用原点位置变化'}>
+      <Panel
+        title={reference ? 'ENU 参考误差' : 'ENU 共用原点位置变化'}
+        extra={
+          <Segmented
+            size="small"
+            aria-label="定位分析分区"
+            value={positionSection}
+            onChange={setPositionSection}
+            options={[
+              { value: 'position', label: '位置' },
+              { value: 'continuity', label: '连续性' },
+              ...(diagnosticMode ? [{ value: 'velocity', label: '独立测速' }] : []),
+            ]}
+          />
+        }
+      >
         {chartResults.length ? (
           <CompareChart
             results={chartResults}
@@ -643,7 +774,7 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
   );
   return (
     <div ref={dropRef} className="page analysis-page">
-      {dragging && <div className="opt-drop-overlay">松开即可载入结果 · 支持多个 Log=4 .log 或会话目录</div>}
+      {dragging && <div className="opt-drop-overlay">松开即可载入结果 · 支持多个 Log=5 .log 或会话目录</div>}
       <PageHeading
         eyebrow="RESULTS & COMPARISON"
         title="分析对比"
@@ -665,56 +796,75 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
           </Space>
         }
       />
-      <Panel title="结果工作区" extra={<Tag>{chosen.length} 个已选结果</Tag>}>
-        <div className="analysis-import">
-          <Input
-            aria-label="分析结果路径"
-            value={paths}
-            onChange={(e) => setPaths(e.target.value)}
-            placeholder="Log=4 日志或会话目录，多个路径用 | 分隔"
-          />
-          <Button
-            aria-label="按路径载入"
-            disabled={!isDesktop() || busy || !paths.trim()}
-            loading={busy}
-            onClick={() =>
-              importPaths(
-                paths
-                  .split('|')
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-              )
-            }
-          >
-            按路径载入
-          </Button>
-          <Button
-            icon={<UploadOutlined />}
-            disabled={!isDesktop() || busy}
-            onClick={async () => {
-              try {
-                const { open } = await import('@tauri-apps/plugin-dialog');
-                const p = await open({ multiple: true, filters: [{ name: 'IPSPOS Log=4', extensions: ['log'] }] });
-                if (p) await importPaths(Array.isArray(p) ? p : [p]);
-              } catch (e) {
-                message.error(String(e));
+      <Panel
+        title="结果工作区"
+        extra={
+          <Space size={8}>
+            {chosen.length > 0 && (
+              <Button size="small" type="link" onClick={() => setShowImportBar((v) => !v)}>
+                {showImportBar ? '收起路径导入栏' : '按路径导入更多'}
+              </Button>
+            )}
+            <Button
+              size="small"
+              icon={<UploadOutlined />}
+              disabled={!isDesktop() || busy}
+              onClick={async () => {
+                try {
+                  const { open } = await import('@tauri-apps/plugin-dialog');
+                  const p = await open({ multiple: true, filters: [{ name: 'IPSPOS Log=5', extensions: ['log'] }] });
+                  if (p) await importPaths(Array.isArray(p) ? p : [p]);
+                } catch (e) {
+                  message.error(String(e));
+                }
+              }}
+            >
+              导入日志
+            </Button>
+            <Button
+              size="small"
+              icon={<FolderOpenOutlined />}
+              disabled={!isDesktop() || busy}
+              onClick={async () => {
+                const p = await pickPath(true);
+                if (p) await importPaths([p]);
+              }}
+            >
+              会话目录
+            </Button>
+            <Tag>{chosen.length} 个已选结果</Tag>
+          </Space>
+        }
+      >
+        {(chosen.length === 0 || showImportBar) && (
+          <div className="analysis-import">
+            <Input
+              aria-label="分析结果路径"
+              value={paths}
+              onChange={(e) => setPaths(e.target.value)}
+              placeholder="拖入或粘贴 Log=5 日志 / 会话目录路径，多个路径用 | 分隔"
+            />
+            <Button
+              aria-label="按路径载入"
+              disabled={!isDesktop() || busy || !paths.trim()}
+              loading={busy}
+              onClick={() =>
+                importPaths(
+                  paths
+                    .split('|')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                )
               }
-            }}
-          >
-            导入日志
-          </Button>
-          <Button
-            icon={<FolderOpenOutlined />}
-            disabled={!isDesktop() || busy}
-            onClick={async () => {
-              const p = await pickPath(true);
-              if (p) await importPaths([p]);
-            }}
-          >
-            会话目录
-          </Button>
-        </div>
-        <div className="result-picker">
+            >
+              按路径载入
+            </Button>
+          </div>
+        )}
+        <div
+          className="result-picker"
+          style={{ padding: chosen.length > 0 && !showImportBar ? '12px 18px' : undefined }}
+        >
           <Select
             aria-label="选择对比结果"
             optionFilterProp="label"
@@ -728,7 +878,7 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
               value: r.id,
               label: `${r.source === 'ipspos' ? '[真实]' : '[模拟]'} ${meta[r.id]?.name || r.name}`,
             }))}
-            placeholder={`最多选择 ${capacity.comparisonResults} 路同站方案对比`}
+            placeholder={`最多选择 ${capacity.comparisonResults} 路同站方案对比（支持直接拖入多个 .log 文件）`}
           />
         </div>
       </Panel>
@@ -751,7 +901,28 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
       <Panel
         title="分析条件"
         extra={
-          <Space>
+          <Space wrap>
+            {matchedStation &&
+              (!settings.useReference ||
+                settings.referenceText.trim() !== formatReferenceXyz(matchedStation.xyz, 4)) && (
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  onClick={() =>
+                    applyStationReference(matchedStation.xyz, `${matchedStation.id}（${matchedStation.sourceLabel}）`)
+                  }
+                >
+                  填入 {matchedStation.code} 参考坐标（{matchedStation.source === 'sinex' ? 'SINEX 真值' : 'IGS 站表'}）
+                </Button>
+              )}
+            {matchedStation &&
+              settings.useReference &&
+              settings.referenceText.trim() === formatReferenceXyz(matchedStation.xyz, 4) && (
+                <Tag color="success">
+                  {matchedStation.code} · {matchedStation.sourceLabel}
+                </Tag>
+              )}
             {live && (
               <Tag color={following ? 'success' : 'warning'}>
                 {following ? '实时跟随更新' : '固定时间窗 · 新数据仍在接收'}
@@ -849,17 +1020,57 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
                     />
                   </label>
                   <div className="analysis-reference-value">
-                    <Checkbox
-                      checked={settings.useReference}
-                      onChange={(e) => updateSettings({ useReference: e.target.checked })}
-                    >
-                      使用已核验的独立 ECEF 参考 / m
-                    </Checkbox>
+                    <Space wrap size={6} style={{ marginBottom: 6 }}>
+                      <Checkbox
+                        checked={settings.useReference}
+                        onChange={(e) => updateSettings({ useReference: e.target.checked })}
+                      >
+                        使用已核验的独立 ECEF 参考 / m
+                      </Checkbox>
+                      {matchedStation && (
+                        <Button
+                          size="small"
+                          type="link"
+                          onClick={() =>
+                            applyStationReference(
+                              matchedStation.xyz,
+                              `${matchedStation.id}（${matchedStation.sourceLabel}）`,
+                            )
+                          }
+                        >
+                          一键填入识别测站 {matchedStation.id}
+                        </Button>
+                      )}
+                      <Button size="small" disabled={!isDesktop()} onClick={importSinexFile}>
+                        导入 SINEX 真值 (.snx)
+                      </Button>
+                      {sinex && (
+                        <Tag closable onClose={() => clearSinexReference()}>
+                          SINEX: {sinex.fileName} ({sinex.count}站)
+                        </Tag>
+                      )}
+                      {stationPickerOptions.length > 0 && (
+                        <Select
+                          size="small"
+                          showSearch
+                          optionFilterProp="label"
+                          aria-label="从测站库选择参考坐标"
+                          placeholder="搜索测站填入坐标…"
+                          style={{ width: 205 }}
+                          value={null}
+                          options={stationPickerOptions.map(({ value, label }) => ({ value, label }))}
+                          onChange={(val) => {
+                            const item = stationPickerOptions.find((o) => o.value === val);
+                            if (item) applyStationReference(item.xyz, item.sourceLabel);
+                          }}
+                        />
+                      )}
+                    </Space>
                     <Input
                       aria-label="分析参考坐标"
                       value={settings.referenceText}
                       onChange={(e) => updateSettings({ referenceText: e.target.value })}
-                      placeholder="X, Y, Z；请核对坐标框架、参考点与天线高"
+                      placeholder="X, Y, Z；支持自动识别 IGS 测站或导入周解 SINEX (.snx)"
                     />
                   </div>
                   <label>
@@ -914,7 +1125,7 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
         <span>
           {modes.length > 1
             ? '定位支持跨模式对比；专属诊断按算法分组，UD 与 DD 残差分别解读。'
-            : '依据 Log=4 文件头识别模式 · 专属诊断沿用当前时间窗与样本集合'}
+            : '依据 Log=5 文件头识别模式 · 专属诊断沿用当前时间窗与样本集合'}
           <br />
           <small>{chartInteractionHint}</small>
         </span>
@@ -932,167 +1143,202 @@ function Analysis({ selected, onSelected }: { selected: string[]; onSelected: (i
             />
           </Tooltip>
         )}
+        <Tooltip title="开启后鼠标在任意时间图移动时，同页其余图表仅同步显示竖向时间准星，不弹出额外浮窗遮挡曲线">
+          <label className="crosshair-toggle">
+            <Switch size="small" checked={syncCrosshair} onChange={toggleCrosshair} aria-label="多图准星联动" />
+            <span>多图准星</span>
+          </label>
+        </Tooltip>
         <Button size="small" disabled={!diagnosticResults.length} onClick={exportEpochs}>
           导出原始诊断 CSV
         </Button>
       </div>
-      <DetailContext.Provider value={detail}>
-        <Tabs
-          key={revision}
-          activeKey={tab}
-          onChange={setTab}
-          items={[
-            { key: 'overview', label: '结果总览', children: overview },
-            {
-              key: 'position',
-              label: '定位与连续性',
-              children: (
-                <>
-                  <div className="diagnostic-subnav">
-                    <Segmented
-                      aria-label="定位分析分区"
-                      value={positionSection}
-                      onChange={setPositionSection}
-                      options={[
-                        { value: 'position', label: '位置' },
-                        { value: 'continuity', label: '连续性' },
-                        ...(diagnosticMode ? [{ value: 'velocity', label: '独立测速' }] : []),
-                      ]}
-                    />
-                  </div>
-                  <div style={{ display: positionSection === 'position' ? undefined : 'none' }}>{position}</div>
-                  {positionSection === 'continuity' && continuity}
-                  {positionSection === 'velocity' && <VelocityDiagnostics {...diagnosticProps} />}
-                </>
-              ),
-            },
-            ...(diagnosticMode
-              ? [
-                  {
-                    key: 'satellites',
-                    label: diagnosticMode === 'RTK' ? '共视与差分' : '观测与质控',
-                    destroyOnHidden: true,
-                    children: (
-                      <>
-                        <div className="diagnostic-subnav">
-                          <Segmented
-                            aria-label="观测诊断分区"
-                            value={observationSection}
-                            onChange={setObservationSection}
-                            options={[
-                              { value: 'support', label: '观测支持与质控' },
-                              { value: 'residuals', label: '后验残差' },
-                            ]}
-                          />
-                        </div>
-                        {observationSection === 'support' ? (
-                          <ObservationDiagnostics {...diagnosticProps} />
-                        ) : (
-                          <>
-                            <div className="diagnostic-intro">
-                              <Tag>{diagnosticMode === 'RTK' ? '双差 DD 行' : '非差 UD 行'}</Tag>
-                              <p>码残差使用 m，相位残差使用 mm。不同观测模型的残差不直接用于精度排名。</p>
-                            </div>
-                            <div className="diagnostic-grid">
-                              {diagnosticPanel('伪距后验 RMS / m', ['FPRMS'], 'm')}
-                              {diagnosticPanel('相位后验 RMS / mm', ['FLRMS'], 'mm', 1000)}
-                              {diagnosticPanel('标准化伪距残差', ['PNRMS'])}
-                              {diagnosticPanel('标准化载波残差', ['LNRMS'])}
-                            </div>
-                          </>
-                        )}
-                      </>
-                    ),
-                  },
-                  {
-                    key: 'ambiguity',
-                    destroyOnHidden: true,
-                    label: '模糊度与固定',
-                    children: <AmbiguityDiagnostics {...diagnosticProps} />,
-                  },
-                  diagnosticMode === 'PPP'
-                    ? {
-                        key: 'atmosphere',
-                        destroyOnHidden: true,
-                        label: '大气与状态耦合',
-                        children: <AtmosphereDiagnostics {...diagnosticProps} />,
-                      }
-                    : {
-                        key: 'base',
-                        destroyOnHidden: true,
-                        label: '基站与同步',
-                        children: <BaseDiagnostics {...diagnosticProps} />,
-                      },
-                ]
-              : []),
-            ...(diagnosticMode === 'PPP'
-              ? [
-                  {
-                    key: 'products',
-                    destroyOnHidden: true,
-                    label: '产品覆盖',
-                    children: (
-                      <>
-                        <Alert
-                          showIcon
-                          type="info"
-                          title="产品快照使用本机接收 UTC，独立于定位时间窗"
-                          description="时效有效不等于实际采用或 AR 资格；录制回放的接收时间与观测时间可能不同。"
+      {browseOptions.length > 0 && onBrowse && (
+        <SequenceSwitcher
+          item="结果"
+          context="后处理"
+          options={browseOptions}
+          current={selected[0]}
+          onChange={navigateResults}
+          extra={
+            onExitBrowse && (
+              <Button
+                size="small"
+                type="link"
+                onClick={() => {
+                  setStart('');
+                  setEnd('');
+                  onExitBrowse();
+                }}
+              >
+                返回对比
+              </Button>
+            )
+          }
+        />
+      )}
+      <CrosshairContext.Provider value={crosshairBus}>
+        <DetailContext.Provider value={detail}>
+          <Tabs
+            key={revision}
+            activeKey={tab}
+            onChange={setTab}
+            items={[
+              { key: 'overview', label: '结果总览', children: overview },
+              {
+                key: 'position',
+                label: '定位与连续性',
+                children: (
+                  <>
+                    {positionSection !== 'position' && (
+                      <div className="diagnostic-subnav" style={{ marginBottom: 12 }}>
+                        <Segmented
+                          size="small"
+                          aria-label="定位分析分区"
+                          value={positionSection}
+                          onChange={setPositionSection}
+                          options={[
+                            { value: 'position', label: '位置' },
+                            { value: 'continuity', label: '连续性' },
+                            ...(diagnosticMode ? [{ value: 'velocity', label: '独立测速' }] : []),
+                          ]}
                         />
-                        <Panel title="产品时效快照">
-                          <ProductTimeline results={active.filter((r) => solverMode(r) === 'PPP')} />
-                        </Panel>
-                        <Panel
-                          title="产品数量与 age"
-                          extra={
-                            <Select
-                              aria-label="对比产品组件"
-                              value={productComponent}
-                              onChange={setProductComponent}
-                              options={['orbit', 'clock', 'code', 'phase'].map((value, i) => ({
-                                value,
-                                label: ['轨道', '钟差', '码偏差', '相位偏差'][i],
-                              }))}
-                            />
-                          }
-                        >
-                          <div className="diagnostic-grid">
-                            <DiagnosticChart
-                              datasets={active
-                                .filter((r) => solverMode(r) === 'PPP')
-                                .map((r) => ({ ...r, diagnostics: r.productHistory }))}
-                              fields={[productComponent]}
-                              label="产品时效有效卫星数"
-                              unit="颗"
-                            />
-                            <DiagnosticChart
-                              datasets={active
-                                .filter((r) => solverMode(r) === 'PPP')
-                                .map((r) => ({ ...r, diagnostics: r.productHistory }))}
-                              fields={[productComponent + 'Age']}
-                              label="最新产品 age"
-                              unit="s"
-                            />
-                          </div>
-                        </Panel>
-                      </>
-                    ),
-                  },
-                ]
-              : diagnosticMode === 'RTK'
+                      </div>
+                    )}
+                    <div style={{ display: positionSection === 'position' ? undefined : 'none' }}>{position}</div>
+                    {positionSection === 'continuity' && continuity}
+                    {positionSection === 'velocity' && <VelocityDiagnostics {...diagnosticProps} />}
+                  </>
+                ),
+              },
+              ...(diagnosticMode
                 ? [
                     {
-                      key: 'sources',
+                      key: 'satellites',
+                      label: diagnosticMode === 'RTK' ? '共视与差分' : '观测与质控',
                       destroyOnHidden: true,
-                      label: '数据源与同步',
-                      children: <DataSources results={active.filter((r) => solverMode(r) === 'RTK')} />,
+                      children: (
+                        <>
+                          <div className="diagnostic-subnav">
+                            <Segmented
+                              aria-label="观测诊断分区"
+                              value={observationSection}
+                              onChange={setObservationSection}
+                              options={[
+                                { value: 'support', label: '观测支持与质控' },
+                                { value: 'residuals', label: '后验残差' },
+                              ]}
+                            />
+                          </div>
+                          {observationSection === 'support' ? (
+                            <ObservationDiagnostics {...diagnosticProps} />
+                          ) : (
+                            <>
+                              <div className="diagnostic-intro">
+                                <Tag>{diagnosticMode === 'RTK' ? '双差 DD 行' : '非差 UD 行'}</Tag>
+                                <p>码残差使用 m，相位残差使用 mm。不同观测模型的残差不直接用于精度排名。</p>
+                              </div>
+                              <div className="diagnostic-grid">
+                                {diagnosticPanel('伪距后验 RMS / m', ['FPRMS'], 'm')}
+                                {diagnosticPanel('相位后验 RMS / mm', ['FLRMS'], 'mm', 1000)}
+                                {diagnosticPanel('标准化伪距残差', ['PNRMS'])}
+                                {diagnosticPanel('标准化载波残差', ['LNRMS'])}
+                              </div>
+                            </>
+                          )}
+                        </>
+                      ),
                     },
+                    {
+                      key: 'ambiguity',
+                      destroyOnHidden: true,
+                      label: '模糊度与固定',
+                      children: <AmbiguityDiagnostics {...diagnosticProps} />,
+                    },
+                    diagnosticMode === 'PPP'
+                      ? {
+                          key: 'atmosphere',
+                          destroyOnHidden: true,
+                          label: '大气与状态耦合',
+                          children: <AtmosphereDiagnostics {...diagnosticProps} />,
+                        }
+                      : {
+                          key: 'base',
+                          destroyOnHidden: true,
+                          label: '基站与同步',
+                          children: <BaseDiagnostics {...diagnosticProps} />,
+                        },
                   ]
                 : []),
-            { key: 'provenance', label: '来源与配置', children: provenance },
-          ]}
-        />
-      </DetailContext.Provider>
+              ...(diagnosticMode === 'PPP'
+                ? [
+                    {
+                      key: 'products',
+                      destroyOnHidden: true,
+                      label: '产品覆盖',
+                      children: (
+                        <>
+                          <Alert
+                            showIcon
+                            type="info"
+                            title="产品快照使用本机接收 UTC，产品 age 与时效以最新流动站观测历元 GPST（m_RefTime）评估"
+                            description="轨道/钟差/偏差/区域电离层按卫星颗数统计（全网播发），区域对流层按活跃子网与有效格点统计；本站穿刺点是否落在区域电离层格网内见观测诊断的 IonSup。"
+                          />
+                          <Panel title="产品时效快照">
+                            <ProductTimeline results={active.filter((r) => solverMode(r) === 'PPP')} />
+                          </Panel>
+                          <Panel
+                            title="产品数量与 age"
+                            extra={
+                              <Select
+                                aria-label="对比产品组件"
+                                value={productComponent}
+                                onChange={setProductComponent}
+                                options={['orbit', 'clock', 'code', 'phase', 'iono', 'trop'].map((value, i) => ({
+                                  value,
+                                  label: ['轨道', '钟差', '码偏差', '相位偏差', '区域电离层', '区域对流层'][i],
+                                }))}
+                              />
+                            }
+                          >
+                            <div className="diagnostic-grid">
+                              <DiagnosticChart
+                                datasets={active
+                                  .filter((r) => solverMode(r) === 'PPP')
+                                  .map((r) => ({ ...r, diagnostics: r.productHistory }))}
+                                fields={[productComponent]}
+                                label={productComponent === 'trop' ? '产品时效有效活跃网络数' : '产品时效有效卫星数'}
+                                unit={productComponent === 'trop' ? '个网络' : '颗'}
+                              />
+                              <DiagnosticChart
+                                datasets={active
+                                  .filter((r) => solverMode(r) === 'PPP')
+                                  .map((r) => ({ ...r, diagnostics: r.productHistory }))}
+                                fields={[productComponent + 'Age']}
+                                label="最新产品 age"
+                                unit="s"
+                              />
+                            </div>
+                          </Panel>
+                        </>
+                      ),
+                    },
+                  ]
+                : diagnosticMode === 'RTK'
+                  ? [
+                      {
+                        key: 'sources',
+                        destroyOnHidden: true,
+                        label: '数据源与同步',
+                        children: <DataSources results={active.filter((r) => solverMode(r) === 'RTK')} />,
+                      },
+                    ]
+                  : []),
+              { key: 'provenance', label: '来源与配置', children: provenance },
+            ]}
+          />
+        </DetailContext.Provider>
+      </CrosshairContext.Provider>
       {inspectAt !== null && (
         <EpochInspector
           results={diagnosticResults.map(geometryDiagnostics)}

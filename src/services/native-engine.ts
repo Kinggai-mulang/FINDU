@@ -2,12 +2,27 @@ import capacity from '../../contracts/capacity.json';
 import { useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  BatchRemoveStreamsResult,
+  BatchUpsertHubStreamsResult,
   EngineInfo,
+  HubGroupInput,
+  HubImportSummary,
+  HubSourcetableResult,
+  HubStorageMaintenanceResult,
+  HubStorageOverview,
+  HubStreamInput,
+  HubStreamTestInput,
   NativeRunRequest,
   NativeSnapshot,
   NativeTask,
+  NtripAccountInput,
+  OpenHubPathResult,
+  RealtimeRequest,
   ResultSet,
+  StoppedStreamPromptItem,
+  StreamHubSnapshot,
   Task,
+  TransferHubInstancesResult,
   RealtimeSnapshot,
   WorkbenchSnapshot,
 } from '../../contracts';
@@ -45,13 +60,17 @@ export class WorkbenchEngine {
   private realtimeVisible = true;
   private realtime?: RealtimeSnapshot;
   private sessions: RealtimeSnapshot[] = [];
+  private streamHub?: StreamHubSnapshot;
   private buffers = new Map<string, LiveSessionBuffer>();
   private selectedLiveId?: string;
   private comparisonKeys: string[] = [];
   private liveResults: ResultSet[] = [];
+  private realtimeCompareKeys: string[] = [];
+  private liveComparison: ResultSet[] = [];
   private publishedInputs: unknown[] = [];
   private nativeText?: string;
   private overviewText?: string;
+  private streamHubText?: string;
   private mappedTasks = new WeakMap<NativeTask, Task>();
   private tasksFor?: NativeSnapshot;
   private visibleAnalysisIds?: Set<string>;
@@ -59,7 +78,7 @@ export class WorkbenchEngine {
 
   private publish = () => {
     const incoming = [...this.results.values(), ...this.liveResults];
-    const inputs = [this.native, this.realtime, this.sessions, ...incoming];
+    const inputs = [this.native, this.realtime, this.sessions, this.streamHub, this.liveComparison, ...incoming];
     if (sameItems(inputs, this.publishedInputs)) return;
     this.publishedInputs = inputs;
     const nativeChanged = this.tasksFor !== this.native;
@@ -67,6 +86,8 @@ export class WorkbenchEngine {
     this.snapshot = {
       realtime: this.realtime,
       realtimeSessions: this.sessions,
+      liveComparison: this.liveComparison,
+      streamHub: this.streamHub,
       tasks: nativeChanged ? this.native.tasks.map((t) => this.task(t)) : this.snapshot.tasks,
       results: sameItems(incoming, this.snapshot.results) ? this.snapshot.results : incoming,
       logs: nativeChanged ? this.native.logs.slice(-500) : this.snapshot.logs,
@@ -129,17 +150,24 @@ export class WorkbenchEngine {
     if (!sameItems(next, this.liveResults)) this.liveResults = next;
   }
 
+  private refreshRealtimeComparison() {
+    const next = this.realtimeCompareKeys.flatMap((k) => this.buffers.get(k)?.result() ?? []);
+    if (!sameItems(next, this.liveComparison)) this.liveComparison = next;
+  }
+
   private async poll() {
     if (this.polling) return;
     this.polling = true;
     try {
-      const [native, sessions] = await Promise.all([
+      const [native, sessions, hub] = await Promise.all([
         invoke<NativeSnapshot>('native_snapshot'),
         invoke<RealtimeSnapshot[]>('realtime_overview'),
+        invoke<StreamHubSnapshot>('stream_hub_snapshot').catch(() => undefined),
       ]);
       // Both payloads are small (no epoch histories), so a full comparison is cheap.
       const nativeText = JSON.stringify(native),
-        overviewText = JSON.stringify(sessions);
+        overviewText = JSON.stringify(sessions),
+        hubText = hub ? JSON.stringify(hub) : undefined;
       if (nativeText !== this.nativeText) {
         this.native = native;
         this.nativeText = nativeText;
@@ -147,6 +175,10 @@ export class WorkbenchEngine {
       if (overviewText !== this.overviewText) {
         this.sessions = sessions;
         this.overviewText = overviewText;
+      }
+      if (hub && hubText !== this.streamHubText) {
+        this.streamHub = hub;
+        this.streamHubText = hubText;
       }
       for (const key of this.buffers.keys()) if (!sessions.some((s) => s.sessionKey === key)) this.buffers.delete(key);
 
@@ -163,7 +195,14 @@ export class WorkbenchEngine {
       if (compare)
         this.comparisonKeys = this.comparisonKeys.filter((k) => this.sessions.some((s) => s.sessionKey === k));
       const detailKey = showDetail && owner ? owner.sessionKey : undefined;
-      await this.readDeltas([...(detailKey ? [detailKey] : []), ...(compare ? this.comparisonKeys : [])], detailKey);
+      const activeRealtimeCompare =
+        showDetail && this.realtimeCompareKeys.length > 0
+          ? this.realtimeCompareKeys.filter((k) => this.sessions.some((s) => s.sessionKey === k))
+          : [];
+      await this.readDeltas(
+        [...(detailKey ? [detailKey] : []), ...(compare ? this.comparisonKeys : []), ...activeRealtimeCompare],
+        detailKey,
+      );
 
       // A selection change while the request was in flight must not show the previous station's data.
       if (this.liveSelectionVersion === selectionVersion && this.selectedLiveId === selected && showDetail) {
@@ -171,6 +210,7 @@ export class WorkbenchEngine {
         this.realtime = detail && detail.sessionKey === selected && detail.id === owner?.id ? detail : undefined;
       }
       if (compare) this.refreshLiveResults();
+      if (showDetail) this.refreshRealtimeComparison();
       for (const t of this.native.tasks) {
         if (t.resultId && !this.results.has(t.resultId)) {
           const [r] = await decodeResults(await invoke<ArrayBuffer>('native_result', { id: t.resultId }));
@@ -201,6 +241,35 @@ export class WorkbenchEngine {
     this.publish();
     if (isDesktop()) void this.poll();
   };
+  getLiveSelection = () => this.selectedLiveId;
+  getRealtimeCompareKeys = () => this.realtimeCompareKeys;
+  setRealtimeCompare = async (ids: string[]) => {
+    const unique = [...new Set(ids)].slice(0, capacity.comparisonResults);
+    this.realtimeCompareKeys = unique;
+    const hubIds = unique.filter((k) => k.startsWith('hub-')).map((k) => k.slice(4));
+    if (isDesktop() && hubIds.length > 0) {
+      await invoke<string[]>('focus_hub_instances', { instanceIds: hubIds }).catch(() => undefined);
+      const sessions = await invoke<RealtimeSnapshot[]>('realtime_overview').catch(() => this.sessions);
+      const overviewText = JSON.stringify(sessions);
+      if (overviewText !== this.overviewText) {
+        this.sessions = sessions;
+        this.overviewText = overviewText;
+      }
+    }
+    if (isDesktop()) {
+      const ready = unique.filter((k) => this.sessions.some((s) => s.sessionKey === k));
+      if (ready.length > 0) await this.readDeltas(ready, this.selectedLiveId);
+    }
+    this.refreshRealtimeComparison();
+    this.publish();
+  };
+  clearRealtimeCompare = () => {
+    this.realtimeCompareKeys = [];
+    if (this.liveComparison.length > 0) {
+      this.liveComparison = [];
+      this.publish();
+    }
+  };
   async compareLive(ids: string[]) {
     if (ids.length > capacity.comparisonResults) throw new Error(`一次最多对比 ${capacity.comparisonResults} 路方案`);
     await this.readDeltas(ids);
@@ -223,6 +292,8 @@ export class WorkbenchEngine {
     this.buffers.delete(key);
     this.comparisonKeys = this.comparisonKeys.filter((k) => k !== key);
     this.liveResults = this.liveResults.filter((r) => r.id !== `live-${key}`);
+    this.realtimeCompareKeys = this.realtimeCompareKeys.filter((k) => k !== key);
+    this.liveComparison = this.liveComparison.filter((r) => r.id !== `live-${key}`);
     if (this.selectedLiveId === key) {
       this.liveSelectionVersion++;
       this.selectedLiveId = undefined;
@@ -230,6 +301,28 @@ export class WorkbenchEngine {
     }
     this.publish();
   };
+  renameLive = async (key: string, label: string) => {
+    await invoke('rename_realtime', { sessionId: key, label });
+    await this.poll();
+  };
+  pauseLive = async (sessionId?: string) => {
+    await invoke('pause_realtime', { sessionId: sessionId ?? null });
+    await this.poll();
+  };
+  resumeLive = async (sessionId?: string) => {
+    await invoke('resume_realtime', { sessionId: sessionId ?? null });
+    await this.poll();
+  };
+  resetLive = async (sessionId?: string) => {
+    await invoke('reset_realtime', { sessionId: sessionId ?? null });
+    await this.poll();
+  };
+  checkHubSolverStreams = (groupIds: string[], instanceIds: string[]) =>
+    isDesktop()
+      ? invoke<StoppedStreamPromptItem[]>('check_hub_solver_streams', { groupIds, instanceIds })
+      : Promise.resolve([]);
+  checkLiveRequestStreams = (request: RealtimeRequest) =>
+    isDesktop() ? invoke<StoppedStreamPromptItem[]>('check_live_request_streams', { request }) : Promise.resolve([]);
   clearLiveComparison = () => {
     this.comparisonKeys = [];
     this.liveResults = [];
@@ -260,6 +353,206 @@ export class WorkbenchEngine {
         .then(() => this.poll())
         .catch(console.error);
     }
+  };
+  refreshHub = async () => {
+    if (!isDesktop()) return undefined;
+    const hub = await invoke<StreamHubSnapshot>('stream_hub_snapshot');
+    const hubText = JSON.stringify(hub);
+    if (hubText !== this.streamHubText) {
+      this.streamHub = hub;
+      this.streamHubText = hubText;
+      this.publish();
+    }
+    return hub;
+  };
+  upsertHubAccount = async (input: NtripAccountInput) => {
+    const id = await invoke<string>('upsert_hub_account', { input });
+    await this.refreshHub();
+    return id;
+  };
+  revealHubAccountPassword = (accountId: string) => invoke<string>('reveal_hub_account_password', { accountId });
+  removeHubAccount = async (accountId: string) => {
+    await invoke('remove_hub_account', { accountId });
+    await this.refreshHub();
+  };
+  upsertHubStream = async (input: HubStreamInput) => {
+    const id = await invoke<string>('upsert_hub_stream', { input });
+    await this.refreshHub();
+    return id;
+  };
+  batchUpsertHubStreams = async (streams: HubStreamInput[], targetGroupIds: string[]) => {
+    const res = await invoke<BatchUpsertHubStreamsResult>('batch_upsert_hub_streams', { streams, targetGroupIds });
+    await this.refreshHub();
+    return res;
+  };
+  addHubStreamsToGroups = async (streamIds: string[], targetGroupIds: string[]) => {
+    const count = await invoke<number>('add_hub_streams_to_groups', { streamIds, targetGroupIds });
+    await this.refreshHub();
+    return count;
+  };
+  removeHubStream = async (streamId: string) => {
+    await invoke('remove_hub_stream', { streamId });
+    await this.refreshHub();
+  };
+  toggleHubStream = async (streamId: string, enabled: boolean) => {
+    await invoke('toggle_hub_stream', { streamId, enabled });
+    await this.refreshHub();
+  };
+  batchToggleHubStreams = async (streamIds: string[], enabled: boolean) => {
+    const count = await invoke<number>('batch_toggle_hub_streams', { streamIds, enabled });
+    await this.refreshHub();
+    return count;
+  };
+  batchRetryHubStreams = async (streamIds: string[]) => {
+    const count = await invoke<number>('batch_retry_hub_streams', { streamIds });
+    await this.refreshHub();
+    return count;
+  };
+  batchRemoveHubStreams = async (streamIds: string[], forceUnbind: boolean) => {
+    const res = await invoke<BatchRemoveStreamsResult>('batch_remove_hub_streams', { streamIds, forceUnbind });
+    await this.refreshHub();
+    return res;
+  };
+  upsertHubGroup = async (input: HubGroupInput) => {
+    const id = await invoke<string>('upsert_hub_group', { input });
+    await this.refreshHub();
+    return id;
+  };
+  duplicateHubGroup = async (sourceGroupId: string, newName: string, color: string) => {
+    const id = await invoke<string>('duplicate_hub_group', { sourceGroupId, newName, color });
+    await this.refreshHub();
+    return id;
+  };
+  transferHubInstances = async (
+    sourceGroupId: string,
+    targetGroupId: string,
+    instanceIds: string[],
+    copyOnly: boolean,
+  ) => {
+    const res = await invoke<TransferHubInstancesResult>('transfer_hub_instances', {
+      sourceGroupId,
+      targetGroupId,
+      instanceIds,
+      copyOnly,
+    });
+    await this.refreshHub();
+    return res;
+  };
+  removeHubGroup = async (groupId: string) => {
+    await invoke('remove_hub_group', { groupId });
+    await this.refreshHub();
+  };
+  startHubGroup = async (groupId: string) => {
+    await invoke('start_hub_group', { groupId });
+    await this.poll();
+  };
+  stopHubGroup = async (groupId: string) => {
+    await invoke('stop_hub_group', { groupId });
+    await this.poll();
+  };
+  stopAllHub = async () => {
+    await invoke('stop_all_hub');
+    await this.poll();
+  };
+  startAllHubGroups = async () => {
+    const count = await invoke<number>('start_all_hub_groups');
+    await this.poll();
+    return count;
+  };
+  toggleHubInstance = async (groupId: string, instanceId: string, enabled: boolean, isolateIfStarting = false) => {
+    await invoke('toggle_hub_instance', { groupId, instanceId, enabled, isolateIfStarting });
+    await this.poll();
+  };
+  batchToggleHubInstances = async (instanceIds: string[], enabled: boolean) => {
+    const count = await invoke<number>('batch_toggle_hub_instances', { instanceIds, enabled });
+    await this.poll();
+    return count;
+  };
+  resetHubInstance = async (groupId: string, instanceId: string) => {
+    await invoke('reset_hub_instance', { groupId, instanceId });
+    await this.poll();
+  };
+  setHubInstanceReferenceXyz = async (
+    groupId: string,
+    instanceId: string,
+    referenceXyz: [number, number, number] | null,
+  ) => {
+    const saved = await invoke<[number, number, number] | null>('set_hub_instance_reference_xyz', {
+      groupId,
+      instanceId,
+      referenceXyz,
+    });
+    await this.poll();
+    return saved;
+  };
+  openHubStreamFolder = (streamId: string) => invoke<OpenHubPathResult>('open_hub_stream_folder', { streamId });
+  openHubInstanceFolder = (groupId: string, instanceId: string) =>
+    invoke<OpenHubPathResult>('open_hub_instance_folder', { groupId, instanceId });
+  toggleHubStreamRecord = async (streamId: string, recordRaw: boolean) => {
+    await invoke('toggle_hub_stream_record', { streamId, recordRaw });
+    await this.refreshHub();
+  };
+  batchToggleHubStreamRecord = async (streamIds: string[], recordRaw: boolean) => {
+    const count = await invoke<number>('batch_toggle_hub_stream_record', { streamIds, recordRaw });
+    await this.refreshHub();
+    return count;
+  };
+  getHubStorageOverview = () => invoke<HubStorageOverview>('hub_storage_overview');
+  maintainHubStorage = async (opts: {
+    compressPastRaw: boolean;
+    cleanExpired: boolean;
+    rawRetentionDays?: number;
+    solRetentionDays?: number;
+  }) => {
+    const res = await invoke<HubStorageMaintenanceResult>('maintain_hub_storage', {
+      compressPastRaw: opts.compressPastRaw,
+      cleanExpired: opts.cleanExpired,
+      rawRetentionDays: opts.rawRetentionDays ?? null,
+      solRetentionDays: opts.solRetentionDays ?? null,
+    });
+    await this.refreshHub();
+    return res;
+  };
+  prepareHubHistoryLogs = (paths: string[], mergeIntoOne: boolean, mergedName?: string) =>
+    invoke<string[]>('prepare_hub_history_logs', {
+      paths,
+      mergeIntoOne,
+      mergedName: mergedName ?? null,
+    });
+  openHubStorageRoot = (kind: 'raw' | 'hub') => invoke<OpenHubPathResult>('open_hub_storage_root', { kind });
+  testHubStreamConnection = (input: HubStreamTestInput) => invoke<string>('test_hub_stream_connection', { input });
+  focusHubInstances = async (instanceIds: string[], selectFirst = true) => {
+    if (!isDesktop()) return instanceIds;
+    const focused = await invoke<string[]>('focus_hub_instances', { instanceIds });
+    if (selectFirst && focused[0]) {
+      this.selectLive(`hub-${focused[0]}`);
+    } else {
+      await this.poll();
+    }
+    return focused;
+  };
+  browseHubInstance = async (instanceId: string) => {
+    if (isDesktop()) await invoke('browse_hub_instance', { instanceId });
+  };
+  fetchHubSourcetable = (casterHost: string, casterPort: number, accountId?: string | null) =>
+    invoke<HubSourcetableResult>('hub_sourcetable', {
+      casterHost,
+      casterPort,
+      accountId: accountId || null,
+    });
+  importLegacyOptToHub = async (path: string, targetGroupId?: string | null) => {
+    const instId = await invoke<string>('import_legacy_opt_to_hub', {
+      path,
+      targetGroupId: targetGroupId || null,
+    });
+    await this.refreshHub();
+    return instId;
+  };
+  exportHubConfig = () => invoke<string>('export_hub_config');
+  importHubConfig = async (jsonText: string, replace: boolean) => {
+    const summary = await invoke<HubImportSummary>('import_hub_config', { jsonText, replace });
+    await this.refreshHub();
+    return summary;
   };
 }
 export const workbenchEngine = new WorkbenchEngine();

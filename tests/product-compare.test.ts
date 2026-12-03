@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ProductComparison, ProductSatellite } from '../contracts';
-import { hourlyOption, satelliteBarOption, seriesOption } from '../src/components/product-charts';
+import { availabilityOption, hourlyOption, satelliteBarOption, seriesOption } from '../src/components/product-charts';
 import { assignStreamFiles, convertLevel, validStartTime } from '../src/components/StreamConverter';
 import { cm, comparisonCsv } from '../src/services/product-compare';
+import { color } from 'echarts/core';
+import { satelliteColor } from '../src/components/chart-theme';
+import { drawProductTrace } from '../src/components/product-series-data';
 
 const moments = (rms: number, mean = 0) => ({ mean, rms, std: rms, max: rms * 2, n: 3 });
 const sat = (id: string, d3: number, extra: Partial<ProductSatellite> = {}): ProductSatellite => ({
@@ -122,6 +125,70 @@ describe('comparison export and charts', () => {
     const option = hourlyOption(results) as { series: { name: string }[] };
     expect(option.series.map((s) => s.name).sort()).toEqual(['GPS', '北斗']);
   });
+  it('uses the same PRN colour in different product panels and preserves whole-product outages', () => {
+    const a = result('A', [sat('G01', 0.03), sat('G02', 0.04)]);
+    const b = result('B', [sat('G02', 0.03)]);
+    a.epochs = [1_000, 301_000, 1_201_000];
+    type Lines = { series: { name: string; itemStyle: { color: string }; data: (number | null)[][] }[] };
+    const first = seriesOption([a], ['G01', 'G02'], 'r') as Lines;
+    const second = seriesOption([b], ['G01', 'G02'], 'r') as Lines;
+    expect(first.series.map((s) => s.name)).toEqual(['G01', 'G02']);
+    expect(second.series.map((s) => s.name)).toEqual(['G02']);
+    expect(first.series[1].itemStyle.color).toBe(second.series[0].itemStyle.color);
+    expect(first.series[0].itemStyle.color).not.toBe(first.series[1].itemStyle.color);
+    expect(first.series[0].data).toEqual([
+      [1000, 1],
+      [301000, null],
+      [601000, null],
+      [1201000, 3],
+    ]);
+  });
+  it('draws missing intervals including a satellite with no samples, without joining valid spans', () => {
+    const option = availabilityOption(
+      {
+        kind: 'orbit',
+        start: 0,
+        end: 900000,
+        stepSeconds: 300,
+        expected: 3,
+        satellites: [
+          {
+            sat: 'G01',
+            available: 2,
+            spans: [
+              [0, 300000],
+              [600000, 900000],
+            ],
+          },
+          { sat: 'G02', available: 0, spans: [] },
+          { sat: 'C01', available: 0, spans: [] },
+        ],
+      },
+      'G',
+    ) as {
+      yAxis: { data: string[] };
+      series: { data: (number | null)[][] }[];
+    };
+    expect(option.yAxis.data).toEqual(['G01  66.7%', 'G02  0.0%']);
+    expect(option.series[1].data).toEqual([
+      [300000, 0],
+      [600000, 0],
+      [600000, null],
+    ]);
+    expect(option.series[2].data).toEqual([]);
+    expect(option.series[3].data).toEqual([
+      [0, 1],
+      [900000, 1],
+      [900000, null],
+    ]);
+  });
+  it('does not invent outages when reference and product cadences differ', () => {
+    const r = result('A', [sat('G01', 0.03)]);
+    r.epochs = [1000, 601000, 1201000];
+    r.availability = [{ kind: 'orbit', stepSeconds: 200, start: 1000, end: 1401000, expected: 7, satellites: [] }];
+    const option = seriesOption([r], 'G01', 'r') as { series: { data: unknown[] }[] };
+    expect(option.series[0].data).toHaveLength(3);
+  });
 });
 
 describe('stream conversion input', () => {
@@ -188,6 +255,12 @@ describe('HAS and B2b recordings', () => {
 });
 
 describe('product chart colours', () => {
+  it('uses colours the canvas chart parser can handle during hover and blur', () => {
+    for (const system of ['G', 'R', 'E', 'C', 'J'])
+      for (let n = 1; n <= 63; n++) {
+        expect(color.parse(satelliteColor(`${system}${String(n).padStart(2, '0')}`))).toHaveLength(4);
+      }
+  });
   it('colours the legend entry of each product like its bars', () => {
     const results = [result('A', [sat('G01', 0.03)]), result('B', [sat('G01', 0.04)])];
     const option = satelliteBarOption(results, 'd3') as {
@@ -195,5 +268,68 @@ describe('product chart colours', () => {
     };
     for (const s of option.series) expect(s.itemStyle.color).toBe(s.data[0].itemStyle.color);
     expect(option.series[0].itemStyle.color).not.toBe(option.series[1].itemStyle.color);
+  });
+});
+
+describe('long product drawings', () => {
+  it('preserves month-scale spikes, null boundaries and time gaps, and draws full detail on zoom', () => {
+    const times = Array.from({ length: 86400 }, (_, i) => i * 30000 + (i >= 50000 ? 90000 : 0));
+    const values: (number | null)[] = times.map((_, i) => Math.sin(i / 100));
+    values[12345] = 99;
+    values[12346] = -88;
+    for (let i = 20000; i < 20010; i++) values[i] = null;
+    const trace = { id: 'G01', times, values, step: 30000 };
+    const auto = drawProductTrace(trace, false);
+    expect(auto.data.length / 2).toBeLessThan(6000);
+    const points = Array.from({ length: auto.data.length / 2 }, (_, i) => [auto.data[i * 2], auto.data[i * 2 + 1]]);
+    expect(points).toContainEqual([times[12345], 9900]);
+    expect(points).toContainEqual([times[12346], -8800]);
+    expect(points).toContainEqual([times[20000], NaN]);
+    expect(points).toContainEqual([times[19999], values[19999]! * 100]);
+    expect(points).toContainEqual([times[20010], values[20010]! * 100]);
+    expect(points).toContainEqual([times[49999] + 30000, NaN]);
+    const full = drawProductTrace(trace, true);
+    expect(full.data.length / 2).toBe(times.length + 1);
+    const zoom = drawProductTrace(trace, false, [times[12340], times[12350]]);
+    expect(zoom.rawCount).toBe(13);
+    expect(zoom.data.length / 2).toBe(13);
+    expect(values[12345]).toBe(99);
+    expect(values[20000]).toBeNull();
+  });
+  it('separates outside-file coverage from actual missing epochs', () => {
+    const coverage = {
+      kind: 'orbit' as const,
+      start: 0,
+      end: 120000,
+      stepSeconds: 30,
+      expected: 4,
+      fileStart: 30000,
+      fileEnd: 90000,
+      satellites: [{ sat: 'G01', available: 1, spans: [[30000, 60000] as [number, number]] }],
+    };
+    const option = availabilityOption(coverage, 'all') as {
+      xAxis: { min: number; max: number };
+      yAxis: { data: string[] };
+      series: { name: string; data: unknown[] }[];
+    };
+    expect(option.xAxis.min).toBe(30000);
+    expect(option.xAxis.max).toBe(90000);
+    expect(option.yAxis.data).toEqual(['G01  50.0%']);
+    expect(option.series[1].data).toEqual([
+      [60000, 0],
+      [90000, 0],
+      [90000, null],
+    ]);
+    expect(option.series[2].data).toEqual([]);
+    const reference = availabilityOption(coverage, 'all', 'reference') as typeof option;
+    expect(reference.yAxis.data).toEqual(['G01  25.0%']);
+    expect(reference.series[2].data).toEqual([
+      [0, 0],
+      [30000, 0],
+      [30000, null],
+      [90000, 0],
+      [120000, 0],
+      [120000, null],
+    ]);
   });
 });

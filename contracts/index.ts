@@ -118,6 +118,8 @@ export interface WorkbenchSnapshot {
   logs: LogEntry[];
   realtime?: RealtimeSnapshot;
   realtimeSessions?: RealtimeSnapshot[];
+  liveComparison?: ResultSet[];
+  streamHub?: import('./stream-hub').StreamHubSnapshot;
 }
 
 export interface OptDocument {
@@ -179,21 +181,24 @@ export interface RuntimePaths {
 /** Arrival timestamps are Unix UTC seconds; product week/tow is GPST. Missing metrics are null. */
 export interface RealtimeStream {
   role: string;
+  endpoint?: string;
   attempts?: number;
   state: number;
   errorCode: number;
   httpStatus: number;
   reconnects: number;
   bytes: number;
+  bps?: number;
   frames: number;
   hasPages: number;
   lastArrival: number;
+  lastError?: string | null;
   queued: number;
   committed: number;
   dropped: number;
 }
 export interface RealtimeProduct {
-  component: 'orbit' | 'clock' | 'code' | 'phase';
+  component: 'orbit' | 'clock' | 'code' | 'phase' | 'iono' | 'trop';
   system: string;
   decoded: number;
   fresh: number;
@@ -209,6 +214,8 @@ export interface RealtimeHeartbeat {
   productUnix?: number | null;
   week: number | null;
   tow: number | null;
+  waitReason?: string | null;
+  ephBankSats?: number;
   streams: RealtimeStream[];
   products: RealtimeProduct[];
 }
@@ -242,7 +249,7 @@ export interface RealtimeSnapshot {
   epochIntervalSeconds?: number | null;
   configName: string;
   productType: string;
-  state: 'idle' | 'starting' | 'running' | 'stopping' | 'stopped' | 'failed';
+  state: 'idle' | 'starting' | 'running' | 'paused' | 'stopping' | 'stopped' | 'failed';
   id: string;
   startedAt: string;
   outputDir: string;
@@ -345,6 +352,25 @@ export interface ProductComparison {
   hints: string[];
   testOnly: string[];
   referenceOnly: string[];
+  /** Raw file availability on each product's nominal cadence, within the reference orbit window. */
+  availability?: ProductAvailability[];
+}
+
+export interface ProductAvailability {
+  kind: 'orbit' | 'clock';
+  start: number;
+  end: number;
+  stepSeconds: number;
+  expected: number;
+  /** Raw file epoch envelope in UTC; outside it is not evidence of a recording outage. */
+  fileStart?: number;
+  fileEnd?: number;
+  satellites: {
+    sat: string;
+    available: number;
+    /** Half-open UTC intervals; missing intervals are the complement inside start/end. */
+    spans: [number, number][];
+  }[];
 }
 
 /** Observable-specific bias comparison (Bias-SINEX), see `bias_compare.rs`. */
@@ -424,3 +450,5 @@ export interface BiasComparison {
   testOnly: string[];
   referenceOnly: string[];
 }
+
+export * from './stream-hub';

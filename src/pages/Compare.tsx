@@ -43,6 +43,10 @@ export default function Compare() {
   const [convertLevel, setConvertLevel] = useState(0);
   const [exclude, setExclude] = useState<string[]>([]);
   const [compared, setCompared] = useState(false);
+  const [catalog, setCatalog] = useState<{ satellites: string[]; classes: Record<string, string> }>({
+    satellites: [],
+    classes: {},
+  });
   useEffect(() => {
     if (isDesktop())
       void workbenchEngine
@@ -62,6 +66,8 @@ export default function Compare() {
     setErrors([]);
     setCompared(false);
     setBusy(false);
+    setCatalog({ satellites: [], classes: {} });
+    setExclude([]);
   }, [inputs]);
   const run = async (quiet = false) => {
     const ticket = ++latest.current;
@@ -95,6 +101,20 @@ export default function Compare() {
     };
     const orbitResults = take(orbitOut, '轨道和钟差');
     const biasResults = take(biasOut, '偏差');
+    // Filtering can leave no successful products; keep the input's satellite inventory recoverable.
+    const returnedSatellites = [
+      ...orbitResults.flatMap((r) => r.candidates),
+      ...biasResults.flatMap((r) => r.satellites),
+    ];
+    setCatalog((previous) => ({
+      satellites: [...new Set([...previous.satellites, ...returnedSatellites])].sort(),
+      classes: Object.assign(
+        {},
+        Object.fromEntries(Object.entries(previous.classes).filter(([sat]) => !returnedSatellites.includes(sat))),
+        ...orbitResults.map((r) => r.orbitClasses),
+        ...biasResults.map((r) => r.orbitClasses),
+      ),
+    }));
     setOrbit(orbitResults);
     setBias(biasResults);
     setFailures(failed);
@@ -133,14 +153,14 @@ export default function Compare() {
     const timer = setTimeout(() => void runLatest.current(true), 500);
     return () => clearTimeout(timer);
   }, [exclude]);
-  const candidates = [...new Set([...orbit.flatMap((r) => r.candidates), ...bias.flatMap((r) => r.satellites)])].sort();
+  const candidates = catalog.satellites;
   const flagged = [
     ...new Set([
       ...orbit.flatMap((r) => r.satellites.filter((s) => s.outlier).map((s) => s.sat)),
       ...bias.flatMap((r) => r.items.filter((i) => i.outlier).map((i) => i.sat)),
     ]),
   ].sort();
-  const classes = Object.assign({}, ...orbit.map((r) => r.orbitClasses), ...bias.map((r) => r.orbitClasses));
+  const classes = catalog.classes;
   const excluded = orbit[0]?.excluded ?? bias[0]?.excluded ?? [];
   const detectedSign = (index: number) => {
     const name = testName(tests[index], index);
@@ -158,7 +178,17 @@ export default function Compare() {
     priority: 1,
   });
   const shown: Section = section === 'orbit' && !orbit.length && bias.length ? 'bias' : section;
-  const empty = (why: string) => <NoData text={busy ? '正在对比…' : why || '选好产品后点击“开始对比”'} />;
+  const empty = (why: string) => (
+    <NoData
+      text={
+        busy
+          ? '正在对比…'
+          : candidates.length > 0 && candidates.every((s) => exclude.includes(s))
+            ? '已剔除全部卫星，请在上方“卫星筛选”中恢复卫星'
+            : why || '选好产品后点击“开始对比”'
+      }
+    />
+  );
   return (
     <div ref={pageRef} className="page product-compare-page bias-compare-page">
       <PageHeading

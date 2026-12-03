@@ -1,4 +1,7 @@
 //! Runs the production adapters without WebView. Inputs and evidence stay in the supplied local root.
+#![allow(dead_code)]
+#[path = "../engine_daemon.rs"]
+mod engine_daemon;
 #[path = "../gnss_log.rs"]
 mod gnss_log;
 #[path = "../library.rs"]

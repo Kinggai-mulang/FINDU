@@ -15,6 +15,7 @@ parser.add_argument('--inputs', type=Path, required=True)
 parser.add_argument('--engine', type=Path, required=True)
 parser.add_argument('--bins', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
+parser.add_argument('--legacy-atx', action='store_true', help='exercise an obsolete non-existent realtime ATX path')
 args = parser.parse_args()
 args.output.mkdir(parents=True, exist_ok=False)
 args.output = args.output.resolve()
@@ -132,6 +133,9 @@ with Server(('127.0.0.1', 0), Handler) as server:
                   'GNSS_BaseSampleTime': '1', 'GNSS_ATXFile': str(args.inputs / 'DATA/COMMON/antenna.atx'),
                   'GNSS_bUsePPPOSB': 'ON', 'GNSS_bRecordRTCM3': 'OFF', 'GNSS_bOutputULog': 'OFF',
                   'PRODUCT_NTRIP_Type': 'SSR'}
+        if args.legacy_atx:
+            values['GNSS_ATXFile'] = str(args.output / 'nonexistent-legacy.atx')
+            values['GNSS_bUsePPPAntenna'] = 'ON'
         for role, mount, kind in [('ROVE', 'obs', 'OBS|EPH'), ('BASE', 'obs', 'OBS|EPH')] if rtk else [('ROVE', 'obs', 'OBS|EPH'), ('PRODUCT', 'products', 'ORB|CLK|CODE_OSB|PHASE_OSB')]:
             values.update({f'{role}_NTRIP_CasterHost': '127.0.0.1', f'{role}_NTRIP_Port': str(server.server_address[1]),
                            f'{role}_NTRIP_Mountpoint': mount, f'{role}_NTRIP_DataType': kind})

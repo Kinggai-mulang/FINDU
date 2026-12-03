@@ -5,6 +5,7 @@ const finite = (value: unknown): value is number => typeof value === 'number' &&
 
 /** Wall-clock receipt time determines freshness; GNSS time may belong to a replay. */
 export function realtimeDisplay(live: RealtimeSnapshot | undefined, nowSeconds: number) {
+  const paused = live?.state === 'paused';
   const active = !!live && ['starting', 'running', 'stopping'].includes(live.state);
   const last = live?.metrics ?? undefined;
   const configured = Number(live?.analysisConfig?.GNSS_RoveSampleTime);
@@ -34,15 +35,15 @@ export function realtimeDisplay(live: RealtimeSnapshot | undefined, nowSeconds: 
   const displayMetrics: RealtimeMetrics | undefined = metrics ? { ...metrics, Ratio: ratio ?? null } : undefined;
   const arState = arOff ? 'AR 关闭' : last && finite(last.AC) ? `AR ${arStates[last.AC] ?? '状态未知'}` : 'AR 未提供';
   const arrival = live?.heartbeat?.arrivalUnix;
-  const statusFresh = active && finite(arrival) && nowSeconds - arrival <= 5;
+  const statusFresh = (active || paused) && finite(arrival) && nowSeconds - arrival <= 5;
   return {
-    active,
+    active: active || paused,
     stale,
     ageSeconds,
     timeoutSeconds,
     statusFresh,
     metrics: displayMetrics,
-    solutionLabel: !active && last ? '末历元解状态' : '当前解状态',
+    solutionLabel: paused && last ? '暂停前解状态' : !active && last ? '末历元解状态' : '当前解状态',
     solution: stale ? '历元停更' : (metrics?.solution ?? '—'),
     arLabel: stale ? '等待新历元' : arState,
     epochDetail: stale

@@ -46,7 +46,7 @@ pub struct Probe {
     pub messages: Vec<ObservedMessage>,
 }
 
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -141,7 +141,7 @@ fn message_ids(details: &str) -> Vec<u32> {
     for token in details.split(',') {
         let numbers = token.split('(').next().unwrap_or_default();
         for part in numbers.split('/') {
-            if let Ok(id) = part.trim().parse::<u32>() {
+            if let Ok(id) = part.trim().split('_').next().unwrap_or_default().parse::<u32>() {
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -156,7 +156,7 @@ fn kinds(ids: &[u32]) -> Vec<&'static str> {
         matches!(id, 1001..=1004 | 1009..=1012) || (1071..=1137).contains(&id) && (1..=7).contains(&(id % 10))
     };
     let eph = |id: u32| matches!(id, 1019 | 1020 | 1041..=1046);
-    let ssr = |id: u32| matches!(id, 1057..=1068 | 1240..=1263 | 4076);
+    let ssr = |id: u32| matches!(id, 1057..=1068 | 1240..=1263 | 1265..=1270 | 4076);
     let mut out = Vec::new();
     if ids.iter().any(|&id| obs(id)) {
         out.push("OBS");
@@ -170,7 +170,7 @@ fn kinds(ids: &[u32]) -> Vec<&'static str> {
     out
 }
 
-fn parse_table(text: &str) -> Vec<Mountpoint> {
+pub(crate) fn parse_table(text: &str) -> Vec<Mountpoint> {
     text.lines()
         .filter_map(|line| {
             let f: Vec<&str> = line.trim().split(';').collect();
@@ -250,7 +250,7 @@ pub fn sourcetable(host: &str, port: u16, user: &str, password: &str) -> Result<
     Ok(table)
 }
 
-fn crc24q(data: &[u8]) -> u32 {
+pub(crate) fn crc24q(data: &[u8]) -> u32 {
     let mut crc = 0u32;
     for &byte in data {
         crc ^= (byte as u32) << 16;

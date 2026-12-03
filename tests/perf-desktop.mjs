@@ -393,13 +393,20 @@ try {
     await page.getByLabel('分析结果路径').fill(logs.join('|'));
     const load = await measure(async () => {
       await page.getByRole('button', { name: '按路径载入' }).click();
+      // A previous selection may already have the same count; wait for decoding of this import to finish.
+      await page.waitForFunction(() => !document.querySelector('[aria-label="按路径载入"]')?.disabled, undefined, {
+        timeout: 600000,
+      });
       // The overview has no chart; the analysed-result count proves the logs were parsed and rendered.
       await page.waitForFunction(
         (count) => document.querySelector('.metric .metric-value')?.textContent?.startsWith(String(count)),
         logs.length,
         { timeout: 600000 },
       );
-      return settle();
+      return {
+        ...(await settle()),
+        windowAfterLoad: await page.locator('[aria-label="分析时间跨度"]').first().innerText(),
+      };
     });
     report.scenarios['analysis-load'] = load;
     const tabs = ['定位与连续性', '观测与质控', '模糊度与固定', '大气与状态耦合', '产品覆盖', '结果总览'];

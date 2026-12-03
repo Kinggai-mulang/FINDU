@@ -1,25 +1,96 @@
-"""Bounded parallel transfers with persistent partials and validated local reuse."""
+"""Bounded parallel transfers with mirror racing, VPN split routing, rate limiting, and Hatanaka unpack."""
 import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
 import uuid
-from datetime import datetime
+import zlib
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from atomic_io import dump as atomic_dump
+from network_router import NetworkRouter, pride_download
 from observations import sha
 import products_io
 from products_io import product_info, frame_name, covers
 
+WHU_WEB = 'http://www.igs.gnsswhu.cn/index.php/igs'
+WHU_WEB_DOWNLOAD = f'{WHU_WEB}/download?'
+WHU_PORTAL_PREFIXES = (
+    'WUM0MGXFIN', 'WUM0MGXRAP', 'WUM0MGXNRT', 'WUM0MGXRTS',
+    'COD0MGXFIN', 'IGS0OPSFIN', 'IGS0OPSRAP', 'IGS0OPSULT',
+)
+
+
+def strip_archive_suffix(name: str) -> str:
+    if name.lower().endswith('.gz'):
+        return name[:-3]
+    if name.endswith('.Z') or name.endswith('.z'):
+        return name[:-2]
+    return name
+
+
+def plain_output_name(name: str) -> str:
+    base = strip_archive_suffix(name)
+    if base.lower().endswith('.crx'):
+        suffix = '.RNX' if base.endswith('.CRX') else '.rnx'
+        return base[:-4] + suffix
+    if re.search(r'\.\d{2}[dD]$', base):
+        return base[:-1] + ('O' if base.endswith('D') else 'o')
+    return base
+
+
+def is_hatanaka_name(name: str) -> bool:
+    base = strip_archive_suffix(name)
+    return base.lower().endswith('.crx') or bool(re.search(r'\.\d{2}[dD]$', base))
+
+
+def unpack_whu_web_gzip(source, target):
+    # The portal appends a ThinkPHP trace after a complete, CRC-checked gzip member.
+    marker = b'<div id="think_page_trace"'
+    decoder = zlib.decompressobj(31)
+    with source.open('rb') as stream, target.open('wb') as out:
+        while not decoder.eof:
+            block = stream.read(65536)
+            if not block:
+                raise EOFError('武大官网返回的 gzip 文件不完整')
+            try:
+                out.write(decoder.decompress(block))
+            except zlib.error as exc:
+                raise ValueError('武大官网返回的 gzip 文件无效') from exc
+        tail = decoder.unused_data + stream.read(max(0, len(marker) - len(decoder.unused_data)))
+        if tail and not tail.startswith(marker):
+            raise ValueError('武大官网返回的 gzip 文件含未知尾部数据')
+
+
+def validate_aux_file(path: Path, kind: str) -> dict:
+    size = path.stat().st_size
+    if size < 64:
+        raise ValueError(f'{kind} 文件过小或为空 ({size} B)')
+    with path.open('rb') as stream:
+        head = stream.read(4096)
+    if head.lstrip().startswith((b'<!DOCTYPE', b'<html', b'<HTML')):
+        raise ValueError('服务器返回了 HTML 错误页而非数据文件')
+    if kind == 'obs':
+        if b'COMPACT RINEX FORMAT' in head:
+            raise ValueError('Hatanaka 压缩观测尚未展开为标准 RINEX O 文件')
+        if b'RINEX VERSION' not in head or b'OBSERVATION' not in head.upper():
+            raise ValueError('观测文件缺少有效 RINEX OBSERVATION 头')
+    elif kind == 'erp':
+        upper = head.upper()
+        if not any(tok in upper for tok in (b'VERSION', b'EOP', b'ERP', b'MJD', b'XPOLE', b'UT1')):
+            raise ValueError('ERP 文件缺少有效极移/世界时表头')
+    return {'kind': kind, 'sha256': sha(path), 'bytes': size}
+
 
 class Transfer:
-    def __init__(self, cache, roots, fast_root, offline=False, timeout=60, attempts=2):
+    def __init__(self, cache, roots, fast_root, offline=False, timeout=60, attempts=2, router=None):
         self.cache = Path(cache).resolve()
         self.cache.mkdir(parents=True, exist_ok=True)
         self.fast_root = Path(fast_root)
@@ -27,9 +98,9 @@ class Transfer:
         self.curl = shutil.which('curl.exe' if os.name == 'nt' else 'curl')
         if not self.curl and not offline:
             raise ValueError('需要 curl；Windows 自带 curl.exe，或安装 curl 后重试')
+        self.router = router or NetworkRouter(self.curl, offline=offline)
         self.index = {}
         self.lock = threading.Lock()
-        self.hosts = {}
         self.results = {}
         # Search names only; never parse unrelated files or scan the whole repository by default.
         for root in dict.fromkeys([self.cache, *map(Path, roots)]):
@@ -38,11 +109,27 @@ class Transfer:
             for directory, dirs, files in os.walk(root):
                 dirs[:] = [d for d in dirs if d not in ('.git', '__pycache__', '.partials', 'eph_cache', 'MYSQL', 'FAST')]
                 for name in files:
-                    if name.lower().endswith(('.sp3', '.clk', '.bia', '.bsx', '.rnx', '.nav', '.atx', '.gz', '.z')):
-                        key = name.lower()
-                        self.index.setdefault(key, []).append(Path(directory) / name)
+                    lower = name.lower()
+                    if lower.endswith(('.sp3', '.clk', '.bia', '.bsx', '.rnx', '.crx', '.nav', '.erp', '.atx', '.gz', '.z')) or re.search(r'\.\d{2}[do]$', lower):
+                        self.index.setdefault(lower, []).append(Path(directory) / name)
+
+    def probe_mirrors(self, timeout: float = 3.0) -> dict:
+        return self.router.probe_mirrors(timeout=timeout)
+
+    def _crx2rnx_executable(self) -> str | None:
+        candidates = [
+            self.fast_root / 'src/fast/bin/crx2rnx.exe',
+            self.fast_root / 'src/win_bin/bin/crx2rnx.exe',
+        ]
+        if os.name == 'nt':
+            found = next((p for p in candidates if p.is_file()), None)
+            if found:
+                return str(found)
+        return shutil.which('crx2rnx') or shutil.which('CRX2RNX')
 
     def metadata(self, path, kind):
+        if kind in ('obs', 'erp'):
+            return validate_aux_file(Path(path), kind)
         digest = sha(path)
         info_path = self.cache / 'checks' / (digest + '.' + kind + '.json')
         if info_path.is_file():
@@ -61,27 +148,67 @@ class Transfer:
                 meta['cacheWarning'] = '校验缓存暂不可写，已使用本次文件实际校验结果：' + str(exc)
         return meta
 
-    def unpack(self, source, name, target):
+    def unpack(self, source, name, target, *, whu_web=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_suffix(target.suffix + '.unpacking')
+        crx_stage = target.with_suffix(target.suffix + '.crx_stage')
         try:
-            if name.lower().endswith('.gz'):
-                with gzip.open(source, 'rb') as f, temporary.open('wb') as out:
+            stage_out = crx_stage if is_hatanaka_name(name) else temporary
+            if whu_web and name.lower().endswith('.gz'):
+                unpack_whu_web_gzip(source, stage_out)
+            elif name.lower().endswith('.gz'):
+                with gzip.open(source, 'rb') as f, stage_out.open('wb') as out:
                     shutil.copyfileobj(f, out)
             elif name.endswith('.Z'):
-                executable = next((p for p in [self.fast_root / 'src/fast/bin/gzip.exe', self.fast_root / 'src/win_bin/bin/gzip.exe'] if os.name == 'nt' and p.is_file()), None)
+                executable = next(
+                    (p for p in [self.fast_root / 'src/fast/bin/gzip.exe', self.fast_root / 'src/win_bin/bin/gzip.exe'] if os.name == 'nt' and p.is_file()),
+                    None,
+                )
                 executable = str(executable) if executable else shutil.which('gzip')
                 if not executable:
                     raise ValueError('缺少 FAST gzip，无法解压 .Z')
-                with temporary.open('wb') as out:
-                    r = subprocess.run([executable, '-dc', str(source)], stdout=out, stderr=subprocess.PIPE, timeout=self.timeout)
+                with stage_out.open('wb') as out:
+                    r = subprocess.run(
+                        [executable, '-dc', str(source)],
+                        stdout=out,
+                        stderr=subprocess.PIPE,
+                        timeout=self.timeout,
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                    )
                 if r.returncode:
                     raise ValueError('.Z 解压失败')
             else:
-                shutil.copy2(source, temporary)
+                shutil.copy2(source, stage_out)
+
+            # Check whether Hatanaka Compact RINEX conversion is needed
+            need_crx = stage_out == crx_stage
+            if not need_crx and stage_out.is_file():
+                with stage_out.open('rb') as probe:
+                    if b'COMPACT RINEX FORMAT' in probe.read(256):
+                        shutil.move(str(stage_out), str(crx_stage))
+                        need_crx = True
+
+            if need_crx:
+                crx_exe = self._crx2rnx_executable()
+                if not crx_exe:
+                    raise ValueError('缺少 crx2rnx 工具，无法将 Hatanaka .crx 转换为标准 RINEX 观测文件')
+                with crx_stage.open('rb') as crx_in, temporary.open('wb') as rnx_out:
+                    r = subprocess.run(
+                        [crx_exe, '-'],
+                        stdin=crx_in,
+                        stdout=rnx_out,
+                        stderr=subprocess.PIPE,
+                        timeout=max(30, self.timeout),
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                    )
+                if r.returncode != 0 or not temporary.is_file() or temporary.stat().st_size < 128:
+                    err = r.stderr.decode('utf-8', errors='replace').strip()
+                    raise ValueError(f'Hatanaka 转换失败：{err or r.returncode}')
+
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
+            crx_stage.unlink(missing_ok=True)
 
     def get(self, task):
         key = task['id']
@@ -109,21 +236,88 @@ class Transfer:
             if not any(covers(meta['antenna_validity'].get(sv, []), start, end) for sv in satellites):
                 raise ValueError('卫星天线标定有效期未覆盖所选观测；需更新 ANTEX，不能用接收机标定代替。')
 
+    def whu_web_downloads(self, task, errors):
+        prefix = task.get('prefix')
+        if prefix not in WHU_PORTAL_PREFIXES or not self.curl:
+            return []
+        gate = self.router.limiter.guard('www.igs.gnsswhu.cn')
+        if gate.degraded:
+            return []
+        names = dict.fromkeys(Path(urlsplit(url).path).name for url in task['urls'])
+        searches = {}
+        for name in names:
+            match = re.match(rf'^({prefix}_([0-9]{{7}})[0-9]{{4}})_', name)
+            if match:
+                searches[match[1]] = match[2]
+        urls = {}
+        endpoint = f'{WHU_WEB}/jmxlList'
+        timeout = min(self.timeout, 8)
+        for filename, day in searches.items():
+            date = datetime.strptime(day, '%Y%j').date()
+            sunday = date - timedelta(days=date.isoweekday() % 7)
+            data = dict(type='jmxl', filename=filename, start_time=str(sunday), end_time=str(sunday + timedelta(days=7)))
+            args = [
+                self.curl, '--silent', '--show-error', '--fail',
+                '--noproxy', '*',
+                '--connect-timeout', '4', '--max-time', str(timeout), '--max-filesize', '262144',
+                '--header', 'Content-Type: application/json',
+                '--data-raw', json.dumps(dict(data=data, start=0, limit=30)),
+                endpoint,
+            ]
+            gate.acquire()
+            try:
+                result = subprocess.run(
+                    args,
+                    capture_output=True,
+                    timeout=timeout + 2,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                )
+                catalog = json.loads(result.stdout) if result.returncode == 0 else None
+                gate.record_outcome(result.returncode == 0, timed_out=(result.returncode == 28))
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                gate.record_outcome(False, timed_out=True)
+                catalog = None
+            finally:
+                gate.release()
+            rows = catalog.get('rows') if isinstance(catalog, dict) and catalog.get('result_code') == 0 else None
+            if not isinstance(rows, list):
+                errors.append(dict(source=endpoint, status='network', message=f'武大官网目录查询失败：{filename}'))
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                name, year, record_id = row.get('filename'), str(row.get('year')), str(row.get('id'))
+                if (
+                    isinstance(name, str)
+                    and name in names
+                    and name.startswith(f'{filename}_')
+                    and re.fullmatch(r'[0-9]{4}', year)
+                    and re.fullmatch(r'[0-9]+', record_id)
+                ):
+                    urls[name] = f'{WHU_WEB_DOWNLOAD}year={year}&id={record_id}'
+            if not any(name.startswith(f'{filename}_') for name in urls):
+                errors.append(dict(source=endpoint, status='missing', message=f'武大官网目录未收录：{filename}'))
+        return [(urls[name], name) for name in names if name in urls]
+
     def _get_file(self, task):
         key = task['id']
         errors = []
-        names = list(dict.fromkeys([*task.get('local_names', []), *[unquote(Path(urlsplit(u).path).name) for u in task['urls']]]))
+        raw_urls = self.router.sort_urls(task['urls'])
+        names = list(dict.fromkeys([*task.get('local_names', []), *[unquote(Path(urlsplit(u).path).name) for u in raw_urls]]))
         if task.get('_skip_local'):
             names = []
         for name in names:
-            plain = name[:-3] if name.lower().endswith('.gz') else (name[:-2] if name.endswith('.Z') else name)
-            for candidate in self.index.get(plain.lower(), []) + self.index.get(name.lower(), []):
+            plain = plain_output_name(name)
+            stripped = strip_archive_suffix(name)
+            search_keys = list(dict.fromkeys([plain.lower(), stripped.lower(), name.lower()]))
+            candidates = [c for k in search_keys for c in self.index.get(k, [])]
+            for candidate in dict.fromkeys(candidates):
                 try:
-                    if candidate.suffix.lower() in ('.gz', '.z'):
+                    if candidate.suffix.lower() in ('.gz', '.z', '.crx') or is_hatanaka_name(candidate.name):
                         identity = sha(candidate) if task['kind'] == 'atx' else str(candidate)
                         target = self.cache / 'products' / hashlib.sha256(identity.encode()).hexdigest()[:16] / plain
                         if not target.is_file():
-                            self.unpack(candidate, name, target)
+                            self.unpack(candidate, candidate.name, target)
                         meta = self.metadata(target, task['kind'])
                         path = target
                     else:
@@ -135,20 +329,32 @@ class Transfer:
                     errors.append(dict(status='invalid', source=str(candidate), message=str(exc)))
         if self.offline or task.get('_local_only'):
             return dict(id=key, status='offline_miss', errors=errors)
+
         statuses = []
-        for url in task['urls']:
+        pride_first = [u for u in raw_urls if urlsplit(u).hostname == 'bdspride.com']
+        other_urls = [u for u in raw_urls if urlsplit(u).hostname != 'bdspride.com']
+
+        def candidate_stream():
+            for u in pride_first:
+                yield u, unquote(Path(urlsplit(u).path).name)
+            for u, n in self.whu_web_downloads(task, errors):
+                yield u, n
+            for u in other_urls:
+                yield u, unquote(Path(urlsplit(u).path).name)
+
+        for url, name in candidate_stream():
             parsed = urlsplit(url)
-            name = unquote(Path(parsed.path).name)
+            host = (parsed.hostname or '').lower()
+            whu_web = url.startswith(WHU_WEB_DOWNLOAD)
             if not name or name != Path(name).name or parsed.scheme not in ('http', 'https', 'ftp', 'ftps'):
                 raise ValueError('下载地址或文件名无效')
-            plain = name[:-3] if name.lower().endswith('.gz') else (name[:-2] if name.endswith('.Z') else name)
+            plain = plain_output_name(name)
             digest = hashlib.sha256(url.encode()).hexdigest()[:24]
             folder = self.cache / '.partials' / digest
             folder.mkdir(parents=True, exist_ok=True)
             partial = folder / 'payload.part'
             target = self.cache / 'products' / digest / plain
             if task.get('_refresh'):
-                # Immutable ANTEX snapshots: a newer version never changes an older OPT's input.
                 target = self.cache / 'products' / digest / uuid.uuid4().hex[:12] / plain
             if target.is_file():
                 try:
@@ -156,44 +362,88 @@ class Transfer:
                     self.validate_task(meta, task)
                     return dict(id=key, status='ok', origin='cache', source=url, path=str(target), metadata=meta, errors=errors)
                 except (OSError, ValueError):
-                    # Keep suspect cached content for diagnosis, never overwrite a validated file.
                     target = target.with_name('retry_' + plain)
-            with self.lock:
-                semaphore = self.hosts.setdefault(parsed.hostname, threading.Semaphore(2))
-            for attempt in range(self.attempts):
-                args = [self.curl, '--silent', '--show-error', '--location', '--fail', '--netrc-optional',
-                        '--connect-timeout', str(min(10, self.timeout)), '--max-time', str(self.timeout),
-                        '--continue-at', '-', '--output', str(partial), '--write-out', '%{http_code}']
-                actual_url = url
-                if parsed.scheme == 'ftps':
-                    # FAST uses explicit FTP-over-TLS, not implicit port 990.
-                    actual_url = 'ftp' + url[4:]
-                    args.append('--ssl-reqd')
-                if parsed.scheme in ('ftp', 'ftps') and attempt == 0:
-                    # HTTP proxies commonly reject FTP; try the archive directly first.
-                    args.extend(['--noproxy', parsed.hostname or ''])
-                previous = task.get('_previous', {})
+
+            gate = self.router.limiter.guard(host)
+            with self.router.lock:
+                host_route = self.router.routes.get(host)
+            host_dead = bool(host_route and not host_route.get('ok', True))
+            if host_dead and ('missing' in statuses or any(e.get('status') == 'missing' for e in errors)):
+                continue
+            max_attempts = 1 if (host_dead or gate.degraded) else self.attempts
+            for attempt in range(max_attempts):
+                if attempt > 0:
+                    time.sleep(min(4.0, 0.7 * attempt))
                 headers = folder / 'response.headers'
-                if task['kind'] == 'atx':
-                    args.extend(['--dump-header', str(headers)])
-                    if previous.get('source') == url:
-                        for field, name in [('etag', 'If-None-Match'), ('last_modified', 'If-Modified-Since')]:
-                            value = previous.get(field)
-                            if value and '\r' not in value and '\n' not in value:
-                                args.extend(['--header', name + ': ' + value])
-                args.append(actual_url)
-                for resume_round in range(2):
-                    with semaphore:
+                previous = task.get('_previous', {})
+
+                # Path A: Native OpenSSL implicit FTPS with pinned cert for bdspride.com
+                if host == 'bdspride.com' and parsed.scheme == 'ftps':
+                    gate.acquire()
+                    try:
+                        ok, code, err_detail = pride_download(url, partial, timeout=self.timeout)
+                        gate.record_outcome(ok, code=code, timed_out=(code == '000'))
+                    finally:
+                        gate.release()
+                    r_ok = ok
+                    r_rc = 0 if ok else (78 if code == '550' else 28)
+                else:
+                    # Path B: curl with smart direct/proxy routing & anti-ban rate limiting
+                    conn_to = self.router.host_Connect_timeout(host, self.timeout)
+                    eff_max_time = min(6, self.timeout) if host_dead else (min(12, self.timeout) if gate.degraded else self.timeout)
+                    args = [
+                        self.curl, '--silent', '--show-error', '--location', '--fail',
+                        '--connect-timeout', f'{conn_to:.1f}', '--max-time', str(eff_max_time),
+                        '--continue-at', '-', '--output', str(partial), '--write-out', '%{http_code}',
+                        *self.router.route_args(url, attempt),
+                    ]
+                    if not whu_web:
+                        args.append('--netrc-optional')
+                    actual_url = url
+                    if parsed.scheme == 'ftps' and host != 'bdspride.com':
+                        actual_url = 'ftp' + url[4:]
+                        args.append('--ssl-reqd')
+                    if task['kind'] == 'atx':
+                        args.extend(['--dump-header', str(headers)])
+                        if previous.get('source') == url:
+                            for field, hname in [('etag', 'If-None-Match'), ('last_modified', 'If-Modified-Since')]:
+                                value = previous.get(field)
+                                if value and '\r' not in value and '\n' not in value:
+                                    args.extend(['--header', hname + ': ' + value])
+                    args.append(actual_url)
+                    r = None
+                    code = ''
+                    err_detail = ''
+                    for resume_round in range(2):
+                        gate.acquire()
                         try:
-                            r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=self.timeout + 5)
+                            r = subprocess.run(
+                                args,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                timeout=eff_max_time + 5,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                            )
                             code = r.stdout.decode('ascii', errors='ignore').strip()[-3:]
+                            err_detail = r.stderr.decode('utf-8', errors='replace').strip()
+                            gate.record_outcome(
+                                r.returncode == 0,
+                                code=code,
+                                timed_out=(r.returncode == 28),
+                            )
                         except subprocess.TimeoutExpired:
-                            r, code = None, ''
-                    if r is not None and (r.returncode == 33 or code == '416') and resume_round == 0:
-                        partial.unlink(missing_ok=True)
-                        continue
-                    break
-                if r is not None and r.returncode == 0:
+                            r, code, err_detail = None, '000', '传输超时'
+                            gate.record_outcome(False, code='000', timed_out=True)
+                        finally:
+                            gate.release()
+                        if r is not None and (r.returncode == 33 or code == '416') and resume_round == 0:
+                            partial.unlink(missing_ok=True)
+                            continue
+                        break
+                    r_ok = r is not None and r.returncode == 0
+                    r_rc = r.returncode if r is not None else 28
+
+                if r_ok:
                     try:
                         response = {}
                         if task['kind'] == 'atx' and headers.is_file():
@@ -213,16 +463,35 @@ class Transfer:
                             if meta['sha256'] != previous['sha256']:
                                 raise ValueError('天线缓存内容已改变，不能接受 304')
                             partial.unlink(missing_ok=True)
-                            return dict(id=key, status='ok', origin='cache', source=url, path=str(old), metadata=meta,
-                                        response={**{k: previous[k] for k in ('etag', 'last_modified') if k in previous}, **response},
-                                        revalidated=True, errors=errors)
+                            return dict(
+                                id=key,
+                                status='ok',
+                                origin='cache',
+                                source=url,
+                                path=str(old),
+                                metadata=meta,
+                                response={**{k: previous[k] for k in ('etag', 'last_modified') if k in previous}, **response},
+                                revalidated=True,
+                                errors=errors,
+                            )
                         if not partial.is_file() or not partial.stat().st_size:
                             raise ValueError('服务器返回空文件')
-                        self.unpack(partial, name, target)
+                        self.unpack(partial, name, target, whu_web=whu_web)
                         meta = self.metadata(target, task['kind'])
                         self.validate_task(meta, task)
                         partial.unlink(missing_ok=True)
-                        return dict(id=key, status='ok', origin='download', source=url, path=str(target), metadata=meta, errors=errors, **({'response': response} if task['kind'] == 'atx' else {}))
+                        with self.lock:
+                            self.index.setdefault(plain.lower(), []).append(target)
+                        return dict(
+                            id=key,
+                            status='ok',
+                            origin='download',
+                            source=url,
+                            path=str(target),
+                            metadata=meta,
+                            errors=errors,
+                            **({'response': response} if task['kind'] == 'atx' else {}),
+                        )
                     except (OSError, ValueError, EOFError, subprocess.SubprocessError) as exc:
                         statuses.append('invalid')
                         errors.append(dict(source=url, status='invalid', message=str(exc)))
@@ -233,33 +502,38 @@ class Transfer:
                             os.replace(target, rejected)
                             errors[-1]['retained'] = str(rejected)
                         break
+
                 status = 'network'
-                if code in ('404', '410', '550') or (r is not None and r.returncode == 78):
+                if code in ('404', '410', '550') or r_rc == 78:
                     status = 'missing'
-                elif code in ('401', '403', '530') or (r is not None and r.returncode == 67):
+                elif code in ('401', '403', '530') or r_rc == 67:
                     status = 'authentication'
-                # A server without Range support must be retried once from zero.
-                if r is not None and (r.returncode == 33 or code == '416'):
+                elif code in ('421', '429', '503'):
+                    status = 'rate_limited'
+                if r_rc == 33 or code == '416':
                     partial.unlink(missing_ok=True)
-                errors.append(dict(source=url, status=status, http_or_ftp=code, attempt=attempt + 1,
-                                   message='认证失败：检查已有 netrc 配置' if status == 'authentication' else '未找到文件' if status == 'missing' else '连接/传输失败，可重新运行补下'))
+                msg = (
+                    '源端需认证，已自动跳过切换免登录镜像'
+                    if status == 'authentication'
+                    else '该镜像尚未发布此文件'
+                    if status == 'missing'
+                    else f'站点繁忙限流 ({code})，已自动退避并切换镜像'
+                    if status == 'rate_limited'
+                    else f'连接或传输异常 ({code or r_rc})，自动重试或切换备用源'
+                )
+                errors.append(dict(source=url, status=status, http_or_ftp=code, attempt=attempt + 1, message=msg, detail=err_detail[:120] if err_detail else ''))
                 statuses.append(status)
-                if status != 'network':
+                if status in ('missing', 'authentication', 'rate_limited'):
+                    # Do not hammer the same mirror on 404/401/421; fail over to next mirror immediately!
                     break
-                if attempt + 1 < self.attempts:
-                    time.sleep(min(2 ** attempt, 4))
-        # An authoritative host can establish absence even when an optional mirror is offline.
-        # Every filename variant offered by that primary host must have a definitive absence reply.
-        primary = {}
-        for u in task['urls']:
-            host = urlsplit(u).hostname
-            if host in task.get('primary_hosts', []):
-                names = primary.setdefault(host, {})
-                names.setdefault(Path(urlsplit(u).path).name, []).extend(e['status'] for e in errors if e.get('source') == u)
-        confirmed = any(names and all(v and all(s == 'missing' for s in v) for v in names.values()) for names in primary.values())
-        absent = bool(statuses) and all(s == 'missing' for s in statuses)
-        if 'authentication' not in statuses and 'invalid' not in statuses and (confirmed or absent):
-            status = 'missing'
-        else:
-            status = next((s for s in ('authentication', 'invalid', 'network') if s in statuses), 'unsupported')
-        return dict(id=key, status=status, primary_absence_confirmed=confirmed, errors=errors)
+
+        status = (
+            'authentication'
+            if statuses and set(statuses) == {'authentication'}
+            else 'missing'
+            if statuses and set(statuses) <= {'missing', 'authentication'}
+            else 'invalid'
+            if 'invalid' in statuses and 'network' not in statuses
+            else 'network'
+        )
+        return dict(id=key, status=status, errors=errors)

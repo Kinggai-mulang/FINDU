@@ -5,6 +5,7 @@ import {
   parseSatellites,
   setExcluded,
   toggleExcluded,
+  matchesSatelliteGroup,
 } from '../src/services/satellite-select';
 
 const all = [
@@ -48,6 +49,14 @@ describe('satellite groups by orbit type', () => {
     J07: 'GEO',
   };
   const sats = Object.keys(classes).concat('C20');
+  it('filters multi-satellite displays by constellation and measured BeiDou orbit type', () => {
+    expect(sats.filter((s) => matchesSatelliteGroup(s, 'C:IGSO', classes))).toEqual(['C06', 'C07']);
+    expect(sats.filter((s) => matchesSatelliteGroup(s, 'C:unknown', classes))).toEqual(['C20']);
+    expect(matchesSatelliteGroup('G01', 'C:MEO', classes)).toBe(false);
+    expect(matchesSatelliteGroup('C59', 'C:GEO', {})).toBe(false);
+    expect(matchesSatelliteGroup('C20', 'C', classes)).toBe(true);
+    expect(matchesSatelliteGroup('G01', 'all', classes)).toBe(true);
+  });
   it('uses the measured class and not the number', () => {
     const groups = classGroups('C', classes, sats);
     expect(groups.map((g) => g.key)).toEqual(['GEO', 'IGSO', 'MEO']);

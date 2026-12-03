@@ -1,27 +1,42 @@
 use crate::{
+    engine_daemon::EngineDaemon,
     realtime::{DeltaRequest, LiveDelta, LiveRequest, LiveSnapshot, RealtimeRuntime},
     results::RealResult,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+#[derive(Clone)]
 pub struct LiveHub {
-    sessions: Mutex<BTreeMap<String, RealtimeRuntime>>,
-    latest: Mutex<Option<String>>,
+    sessions: Arc<Mutex<BTreeMap<String, RealtimeRuntime>>>,
+    latest: Arc<Mutex<Option<String>>>,
     engine: PathBuf,
     root: PathBuf,
-    library: Option<std::sync::Arc<crate::library::Library>>,
+    daemon: Arc<EngineDaemon>,
+    library: Option<Arc<crate::library::Library>>,
 }
 pub fn active(state: &str) -> bool {
-    matches!(state, "starting" | "running" | "stopping")
+    matches!(state, "starting" | "running" | "paused" | "stopping")
 }
 impl LiveHub {
     pub fn new(engine: PathBuf, root: PathBuf) -> Self {
-        Self { sessions: Mutex::new(BTreeMap::new()), latest: Mutex::new(None), engine, root, library: None }
+        let daemon = Arc::new(EngineDaemon::new(engine.clone(), root.clone()));
+        Self {
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            latest: Arc::new(Mutex::new(None)),
+            engine,
+            root,
+            daemon,
+            library: None,
+        }
     }
-    pub fn with_library(mut self, library: std::sync::Arc<crate::library::Library>) -> Self {
+    pub fn with_daemon(mut self, daemon: Arc<EngineDaemon>) -> Self {
+        self.daemon = daemon;
+        self
+    }
+    pub fn with_library(mut self, library: Arc<crate::library::Library>) -> Self {
         self.library = Some(library);
         self
     }
@@ -32,18 +47,50 @@ impl LiveHub {
         }
         let mut sessions = self.sessions.lock().unwrap();
         crate::native::capacity::live_admission(
-            sessions.values().filter(|r| active(&r.summary().state)).count(),
-            sessions.len(),
+            sessions.iter().filter(|(k, r)| !k.starts_with("hub-") && active(&r.summary().state)).count(),
+            sessions.keys().filter(|k| !k.starts_with("hub-")).count(),
             !sessions.contains_key(&key),
         )?;
         let runtime = sessions.get(&key).cloned().unwrap_or_else(|| {
-            RealtimeRuntime::new(self.engine.clone(), self.root.clone()).with_library(self.library.clone())
+            RealtimeRuntime::new(self.engine.clone(), self.root.clone())
+                .with_daemon(self.daemon.clone())
+                .with_library(self.library.clone())
         });
+        runtime.set_key(&key);
         runtime.start(request)?;
         runtime.set_key(&key);
         sessions.insert(key.clone(), runtime);
         *self.latest.lock().unwrap() = Some(key.clone());
         Ok(key)
+    }
+    pub fn engine_dir(&self) -> PathBuf {
+        self.engine.clone()
+    }
+    pub fn root_dir(&self) -> PathBuf {
+        self.root.clone()
+    }
+    pub fn upsert_cluster_watcher(&self, key: String, runtime: RealtimeRuntime, select: bool) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(prev) = sessions.insert(key.clone(), runtime) {
+            prev.stop_watcher_only();
+        }
+        if select {
+            *self.latest.lock().unwrap() = Some(key);
+        }
+    }
+    pub fn prune_cluster_watchers(&self, keep_keys: &HashSet<String>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let stale: Vec<String> =
+            sessions.keys().filter(|k| k.starts_with("hub-") && !keep_keys.contains(*k)).cloned().collect();
+        for key in stale {
+            if let Some(rt) = sessions.remove(&key) {
+                rt.stop_watcher_only();
+            }
+        }
+        let mut latest = self.latest.lock().unwrap();
+        if latest.as_ref().is_some_and(|k| !sessions.contains_key(k)) {
+            *latest = sessions.keys().next_back().cloned();
+        }
     }
     pub(crate) fn runtime(&self, key: Option<&str>) -> Result<RealtimeRuntime, String> {
         let selected = key
@@ -67,6 +114,11 @@ impl LiveHub {
         if requests.len() > limit {
             return Err(format!("一次最多读取 {limit} 路实时缓冲"));
         }
+        let focus_ids: HashSet<String> = requests
+            .iter()
+            .map(|r| r.session_id.strip_prefix("hub-").unwrap_or(&r.session_id).to_string())
+            .collect();
+        self.daemon.set_delta_focus(&focus_ids);
         let sessions = self.sessions.lock().unwrap();
         Ok(requests
             .iter()
@@ -77,9 +129,25 @@ impl LiveHub {
         self.runtime(key)?.stop();
         Ok(())
     }
+    pub fn pause(&self, key: Option<&str>) -> Result<(), String> {
+        self.runtime(key)?.pause()
+    }
+    pub fn resume(&self, key: Option<&str>) -> Result<(), String> {
+        self.runtime(key)?.resume()
+    }
+    pub fn reset(&self, key: Option<&str>) -> Result<(), String> {
+        self.runtime(key)?.reset()
+    }
     pub fn stop_all(&self) {
         for rt in self.sessions.lock().unwrap().values() {
             rt.stop();
+        }
+    }
+    pub fn stop_all_independent(&self) {
+        for (key, rt) in self.sessions.lock().unwrap().iter() {
+            if !key.starts_with("hub-") {
+                rt.stop();
+            }
         }
     }
     pub fn remove(&self, key: &str) -> Result<(), String> {
@@ -88,6 +156,9 @@ impl LiveHub {
             return Err("请先停止此会话，再移除记录".into());
         }
         sessions.remove(key);
+        if !key.starts_with("hub-") {
+            let _ = self.daemon.remove_app(key);
+        }
         let mut latest = self.latest.lock().unwrap();
         if latest.as_deref() == Some(key) {
             *latest = sessions.keys().next_back().cloned();
@@ -159,6 +230,21 @@ mod tests {
         assert!(hub.results(&vec![String::new(); 7]).is_err());
         hub.stop_all();
         assert!(hub.overview().is_empty());
+    }
+    #[test]
+    fn stop_all_independent_leaves_hub_watchers_untouched() {
+        let hub = LiveHub::new(PathBuf::new(), PathBuf::new());
+        let ind = RealtimeRuntime::new(PathBuf::new(), PathBuf::new());
+        ind.set_key("plan-1");
+        let cluster = RealtimeRuntime::new(PathBuf::new(), PathBuf::new());
+        cluster.set_key("hub-inst-1");
+        {
+            let mut sessions = hub.sessions.lock().unwrap();
+            sessions.insert("plan-1".into(), ind);
+            sessions.insert("hub-inst-1".into(), cluster);
+        }
+        hub.stop_all_independent();
+        assert_eq!(hub.sessions.lock().unwrap().len(), 2);
     }
 }
 

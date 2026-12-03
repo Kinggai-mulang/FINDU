@@ -7,6 +7,9 @@ pub struct Capacity {
     pub realtime_records: usize,
     pub comparison_results: usize,
     pub postprocess_runs: usize,
+    pub hub_groups: usize,
+    pub hub_group_instances: usize,
+    pub hub_total_instances: usize,
 }
 pub static LIMITS: LazyLock<Capacity> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../contracts/capacity.json"))
@@ -25,10 +28,13 @@ pub fn live_admission(running: usize, retained: usize, is_new: bool) -> Result<(
 mod tests {
     use super::*;
     #[test]
-    fn live_boundaries_allow_sixteen_and_reject_seventeen() {
-        assert!(live_admission(15, 15, true).is_ok());
-        assert!(live_admission(16, 16, true).unwrap_err().contains("16"));
-        assert!(live_admission(0, 16, false).is_ok());
-        assert!(live_admission(0, 16, true).is_err());
+    fn live_boundaries_enforce_configured_engine_limits() {
+        let max = LIMITS.realtime_runs;
+        let rec = LIMITS.realtime_records;
+        assert_eq!(max, 512);
+        assert!(live_admission(max - 1, rec - 1, true).is_ok());
+        assert!(live_admission(max, rec, true).unwrap_err().contains(&max.to_string()));
+        assert!(live_admission(0, rec, false).is_ok());
+        assert!(live_admission(0, rec, true).is_err());
     }
 }

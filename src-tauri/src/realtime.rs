@@ -1,6 +1,9 @@
 use crate::{
+    engine_daemon::{
+        build_app_heartbeat, build_record_heartbeat, canonical_endpoint, extract_opt_stream_roles,
+        safe_engine_token, EngineAppUpsert, EngineDaemon, EngineStreamUpsert,
+    },
     live_log::{LineTail, LiveLog},
-    native::Job,
     options,
     results::{self, RealEpoch},
 };
@@ -11,7 +14,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -30,12 +32,15 @@ const KEYS: &[&str] = &[
     "GNSS_DCBMaxHoldDays",
     "GNSS_ShareEPHPath",
     "GNSS_bUsePPPAntenna",
+    "GNSS_bUsePPPRTKIono",
+    "GNSS_bUsePPPRTKTrop",
     "GNSS_bSSRCodeOSB",
     "GNSS_bRecordRTCM3",
     "GNSS_bOutputNMEA",
     "GNSS_bOutputLOG",
     "IPSClient_bStatusLog",
     "GNSS_BasePoss",
+    "GNSS_BaseXYZ",
     "GNSS_BaseSampleTime",
     "GNSS_bOutputULog",
     "GNSS_ULogLevel",
@@ -52,9 +57,30 @@ const KEYS: &[&str] = &[
 ];
 const ROLES: &[&str] = &["ROVE", "BASE", "PRODUCT", "BIAS", "ATMO"];
 const SUFFIXES: &[&str] = &["CasterHost", "Mountpoint", "Port", "UserID", "Password", "DataType"];
+
+fn realtime_atx(
+    values: &BTreeMap<String, String>,
+    repo: &Path,
+    builtin: bool,
+) -> Result<Option<String>, String> {
+    let Some(atx) = values.get("GNSS_ATXFile").filter(|s| {
+        !s.is_empty()
+            && matches!(values.get("GNSS_PMode").map(String::as_str), Some("2" | "3"))
+            && values.get("GNSS_bUsePPPAntenna").is_none_or(|v| v.eq_ignore_ascii_case("ON") || v == "1")
+    }) else {
+        return Ok(None);
+    };
+    let path = options::absolute(repo, atx);
+    if !path.is_file() {
+        return if builtin { Ok(None) } else { Err("ANTEX 文件不存在".into()) };
+    }
+    Ok(Some(options::engine_path(&path)?))
+}
+
 fn allowed(key: &str) -> bool {
     KEYS.contains(&key) || ROLES.iter().any(|r| SUFFIXES.iter().any(|s| key == format!("{r}_NTRIP_{s}")))
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveDocument {
@@ -62,6 +88,7 @@ pub struct LiveDocument {
     pub name: String,
     pub values: BTreeMap<String, String>,
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveRequest {
@@ -71,6 +98,7 @@ pub struct LiveRequest {
     pub label: Option<String>,
     pub station: Option<String>,
 }
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingFile {
@@ -79,6 +107,7 @@ pub struct RecordingFile {
     pub role: String,
     pub bytes: u64,
 }
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveSnapshot {
@@ -241,6 +270,66 @@ fn recent_epoch_interval(history: &[Value]) -> Option<f64> {
 #[cfg(test)]
 mod delta_tests {
     use super::*;
+    #[test]
+    fn builtin_antenna_ignores_legacy_path_but_older_engines_validate_it() {
+        let dir = std::env::temp_dir().join(format!("antenna-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let values = BTreeMap::from([
+            ("GNSS_PMode".into(), "2".into()),
+            ("GNSS_bUsePPPAntenna".into(), "ON".into()),
+            ("GNSS_ATXFile".into(), "old.atx".into()),
+        ]);
+        assert_eq!(realtime_atx(&values, &dir, true).unwrap(), None);
+        assert!(realtime_atx(&values, &dir, false).is_err());
+        fs::write(dir.join("old.atx"), "atx").unwrap();
+        assert!(realtime_atx(&values, &dir, false).unwrap().is_some());
+        assert!(realtime_atx(&values, &dir, true).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn cluster_meta_update_reprojects_buffered_enu_and_bumps_generation() {
+        let rt = RealtimeRuntime::new(PathBuf::new(), PathBuf::new());
+        {
+            let mut d = rt.data.lock().unwrap();
+            d.id = "cluster-run".into();
+            d.session_key = "hub-inst-1".into();
+            d.state = "running".into();
+            d.epochs.push(RealEpoch {
+                time: "2026-10-01T00:00:00Z".into(),
+                e: 0.0,
+                n: 0.0,
+                u: 0.0,
+                x: 6_378_138.0,
+                y: 2.0,
+                z: 3.0,
+                satellites: 18,
+                solution: "FIX".into(),
+                raw_quality: 7,
+                gps_week: 2438,
+                tow: 1.0,
+            });
+            d.ends.epochs = 1;
+            d.reference_xyz = Some([6_378_138.0, 2.0, 3.0]);
+        }
+        let before = rt.delta(None, false);
+        assert_eq!(before.generation, 0);
+        rt.update_cluster_meta(
+            "STA1",
+            "STA1 · 新标签",
+            "PPP",
+            "SSR",
+            Path::new(""),
+            Some([6_378_137.0, 0.0, 0.0]),
+        );
+        let after = rt.delta(Some(&cursor(&before, "cluster-run")), false);
+        assert_eq!(after.summary.label, "STA1 · 新标签");
+        assert_eq!(after.generation, 1);
+        assert_eq!(after.epochs.items.len(), 1);
+        assert_eq!(
+            [after.epochs.items[0].e, after.epochs.items[0].n, after.epochs.items[0].u],
+            [2.0, 3.0, 1.0]
+        );
+    }
     fn push(rt: &RealtimeRuntime, n: u64) {
         let mut d = rt.data.lock().unwrap();
         for _ in 0..n {
@@ -263,6 +352,36 @@ mod delta_tests {
                 logs: delta.logs.end,
             },
         }
+    }
+    #[test]
+    fn renaming_preserves_the_run_and_incremental_cursor() {
+        let rt = RealtimeRuntime::new(PathBuf::new(), PathBuf::new());
+        {
+            let mut d = rt.data.lock().unwrap();
+            d.id = "run".into();
+            d.session_key = "plan".into();
+            d.state = "running".into();
+            d.output_dir = "existing-output".into();
+        }
+        push(&rt, 3600);
+        let full = rt.delta(None, false);
+        let mut expected = serde_json::to_value(rt.snapshot()).unwrap();
+        rt.rename("  CHC · 连续 AR  ").unwrap();
+        expected["label"] = json!("CHC · 连续 AR");
+        assert_eq!(serde_json::to_value(rt.snapshot()).unwrap(), expected);
+        let next = rt.delta(Some(&cursor(&full, "run")), false);
+        assert_eq!(next.summary.label, "CHC · 连续 AR");
+        assert_eq!(next.generation, full.generation);
+        assert_eq!(next.history.items.len(), 1);
+        assert_eq!(next.history.from, 3599);
+        assert!(!rt.stop.load(Ordering::Relaxed));
+        for invalid in [" ".to_string(), "a\nb".into(), "a\rb".into(), "名".repeat(513)] {
+            assert!(rt.rename(&invalid).is_err());
+            assert_eq!(serde_json::to_value(rt.snapshot()).unwrap(), expected);
+        }
+        rt.data.lock().unwrap().state = "stopped".into();
+        rt.rename("已停止方案").unwrap();
+        assert_eq!(rt.summary().label, "已停止方案");
     }
     #[test]
     fn first_read_is_full_then_only_new_rows_plus_the_last_held_one() {
@@ -334,11 +453,14 @@ mod cadence_tests {
 #[derive(Clone)]
 pub struct RealtimeRuntime {
     data: Arc<Mutex<LiveSnapshot>>,
+    cluster_origin: Arc<Mutex<Option<[f64; 3]>>>,
     stop: Arc<AtomicBool>,
     engine_dir: PathBuf,
     root: PathBuf,
+    daemon: Option<Arc<EngineDaemon>>,
     library: Option<Arc<crate::library::Library>>,
 }
+
 fn read_opt(path: &str) -> Result<String, String> {
     let p = Path::new(path);
     if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("opt")) {
@@ -349,6 +471,7 @@ fn read_opt(path: &str) -> Result<String, String> {
     }
     fs::read_to_string(p).map_err(|e| e.to_string())
 }
+
 fn imported_values(text: &str) -> BTreeMap<String, String> {
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     for line in text.trim_start_matches('\u{feff}').lines() {
@@ -404,6 +527,7 @@ fn imported_values(text: &str) -> BTreeMap<String, String> {
     }
     values
 }
+
 pub fn import(path: String) -> Result<LiveDocument, String> {
     let text = read_opt(&path)?;
     let values = imported_values(&text);
@@ -413,37 +537,88 @@ pub fn import(path: String) -> Result<LiveDocument, String> {
         values,
     })
 }
+
+pub(crate) fn parse_live_request_values(request: &LiveRequest) -> Result<BTreeMap<String, String>, String> {
+    let text = read_opt(&request.source_path)?;
+    let mut values = options::parse(&text);
+    values.extend(imported_values(&text));
+    for (k, v) in &request.values {
+        if !allowed(k) || v.contains([';', '\r', '\n']) || v.len() > 1024 {
+            return Err("实时配置字段或值无效".into());
+        }
+        values.insert(k.clone(), v.clone());
+    }
+    validate(&values)?;
+    Ok(values)
+}
+
 impl RealtimeRuntime {
     pub fn new(engine_dir: PathBuf, root: PathBuf) -> Self {
         Self {
             data: Arc::new(Mutex::new(LiveSnapshot { state: "idle".into(), ..Default::default() })),
+            cluster_origin: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
             engine_dir,
             root,
+            daemon: None,
             library: None,
         }
     }
+
+    pub fn with_daemon(mut self, daemon: Arc<EngineDaemon>) -> Self {
+        self.daemon = Some(daemon);
+        self
+    }
+
     pub fn with_library(mut self, library: Option<Arc<crate::library::Library>>) -> Self {
         self.library = library;
         self
     }
+
+    fn effective_daemon(&self) -> Arc<EngineDaemon> {
+        self.daemon
+            .clone()
+            .unwrap_or_else(|| Arc::new(EngineDaemon::new(self.engine_dir.clone(), self.root.clone())))
+    }
+
     pub fn snapshot(&self) -> LiveSnapshot {
         let mut s = self.data.lock().unwrap().clone();
         s.buffered_epochs = s.epochs.len();
         s.epoch_interval_seconds = recent_epoch_interval(&s.history);
         s
     }
+
     pub fn set_key(&self, key: &str) {
         let mut d = self.data.lock().unwrap();
         d.session_key = key.into();
-        if d.label.is_empty() {
+        if d.label.is_empty() && !d.config_name.is_empty() {
             d.label = format!("{} · {}", d.config_name, &key[..key.len().min(6)]);
         }
     }
+
+    pub fn rename(&self, label: &str) -> Result<(), String> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() || label.chars().count() > 512 || label.contains(['\r', '\n']) {
+            return Err("方案名称不能为空、不能换行，最多 512 个字符".into());
+        }
+        let app_id = {
+            let mut d = self.data.lock().unwrap();
+            d.label = trimmed.into();
+            d.session_key.strip_prefix("hub-").unwrap_or(&d.session_key).to_string()
+        };
+        if let Some(daemon) = &self.daemon {
+            if !app_id.is_empty() && daemon.is_running() {
+                let _ = daemon.set_app_options(&app_id, &[("Label", trimmed)]);
+            }
+        }
+        Ok(())
+    }
+
     /// Overview never copies histories; four live sessions need only one full detail poll.
     pub fn summary(&self) -> LiveSnapshot {
         summary_of(&self.data.lock().unwrap())
     }
+
     /// Only the items the client lacks, so a 1 s poll costs the same after one hour as after one minute.
     pub fn delta(&self, cursor: Option<&LiveCursor>, with_logs: bool) -> LiveDelta {
         let d = self.data.lock().unwrap();
@@ -462,13 +637,388 @@ impl RealtimeRuntime {
             logs,
         }
     }
+
+    /// Stop only the file-tailing watcher thread without stopping the underlying `GNSSApp` in `SolverPool`.
+    pub fn stop_watcher_only(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop this `GNSSApp` solver session while leaving all `StreamPool` connections untouched.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let mut d = self.data.lock().unwrap();
-        if matches!(d.state.as_str(), "starting" | "running") {
-            d.state = "stopping".into();
+        let (key, mode) = {
+            let mut d = self.data.lock().unwrap();
+            if matches!(d.state.as_str(), "starting" | "running" | "paused") {
+                d.state = "stopping".into();
+            }
+            (d.session_key.clone(), d.solution_mode.clone())
+        };
+        if !key.is_empty() && !key.starts_with("hub-") && mode != "RECORD" {
+            if let Some(daemon) = &self.daemon {
+                let _ = daemon.stop_app(&key);
+            }
         }
     }
+
+    pub fn pause(&self) -> Result<(), String> {
+        let (app_id, mode, state) = {
+            let d = self.data.lock().unwrap();
+            let id = d.session_key.strip_prefix("hub-").unwrap_or(&d.session_key).to_string();
+            (id, d.solution_mode.clone(), d.state.clone())
+        };
+        if mode == "RECORD" {
+            return Err("仅录制会话不支持滤波器暂停".into());
+        }
+        if state != "running" {
+            return Err("当前解算会话未处于运行状态".into());
+        }
+        self.effective_daemon().pause_app(&app_id)?;
+        self.data.lock().unwrap().state = "paused".into();
+        self.log("已暂停 GNSSApp 解算，卡尔曼滤波器保留热态，底层数据流保持不断连。".into());
+        Ok(())
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        let (app_id, state) = {
+            let d = self.data.lock().unwrap();
+            let id = d.session_key.strip_prefix("hub-").unwrap_or(&d.session_key).to_string();
+            (id, d.state.clone())
+        };
+        if state != "paused" {
+            return Err("当前解算会话未处于暂停状态".into());
+        }
+        self.effective_daemon().resume_app(&app_id)?;
+        self.data.lock().unwrap().state = "running".into();
+        self.log("已从流池最新观测历元恢复 GNSSApp 解算。".into());
+        Ok(())
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        let (app_id, mode, state) = {
+            let d = self.data.lock().unwrap();
+            let id = d.session_key.strip_prefix("hub-").unwrap_or(&d.session_key).to_string();
+            (id, d.solution_mode.clone(), d.state.clone())
+        };
+        if mode == "RECORD" {
+            return Err("仅录制会话无滤波器可重置".into());
+        }
+        if !matches!(state.as_str(), "running" | "paused") {
+            return Err("当前解算会话尚未运行".into());
+        }
+        self.effective_daemon().reset_app(&app_id)?;
+        self.log("已重置当前 GNSSApp 卡尔曼滤波器，所有接入数据流保持不断连。".into());
+        Ok(())
+    }
+
+    /// Hot-update station metadata and re-project buffered ENU epochs when referenceXyz changes.
+    pub fn update_cluster_meta(
+        &self,
+        station: &str,
+        label: &str,
+        solution_mode: &str,
+        product_type: &str,
+        opt_path: &Path,
+        reference: Option<[f64; 3]>,
+    ) {
+        let prev_configured = {
+            let mut co = self.cluster_origin.lock().unwrap();
+            let prev = *co;
+            *co = reference;
+            prev
+        };
+        let opt_cfg = fs::read_to_string(opt_path).ok().map(|t| results::config_summary(&t));
+        let mut d = self.data.lock().unwrap();
+        d.station = station.into();
+        d.label = label.into();
+        d.solution_mode = solution_mode.into();
+        d.product_type = product_type.into();
+        if let Some(cfg) = opt_cfg {
+            d.analysis_config = cfg;
+        }
+        if prev_configured != reference {
+            let next_origin = reference.or_else(|| d.epochs.first().map(|e| [e.x, e.y, e.z]));
+            if d.reference_xyz != next_origin {
+                if let Some(origin) = next_origin {
+                    for ep in &mut d.epochs {
+                        let [e, n, u] = results::enu([ep.x, ep.y, ep.z], origin);
+                        ep.e = e;
+                        ep.n = n;
+                        ep.u = u;
+                    }
+                }
+                d.reference_xyz = next_origin;
+                d.generation += 1;
+            }
+        }
+    }
+
+    /// Attach a lightweight file-tailing + snapshot watcher to a running `SolverPool` instance directory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_cluster_dir(
+        &self,
+        session_key: &str,
+        station: &str,
+        label: &str,
+        solution_mode: &str,
+        product_type: &str,
+        instance_dir: PathBuf,
+        opt_path: PathBuf,
+        process_id: Option<u32>,
+        reference: Option<[f64; 3]>,
+        initial_sol: Option<(PathBuf, u64)>,
+        group_alive: Arc<AtomicBool>,
+    ) -> Result<String, String> {
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(self.engine_dir.join("manifest.json")).map_err(|e| e.to_string())?,
+        )
+        .unwrap_or_else(|_| json!({}));
+        let opt_text = fs::read_to_string(&opt_path).unwrap_or_default();
+        let run_id = format!("engine-{session_key}-{}", uuid::Uuid::new_v4());
+        self.stop.store(false, Ordering::SeqCst);
+        *self.cluster_origin.lock().unwrap() = reference;
+        {
+            let mut d = self.data.lock().unwrap();
+            *d = LiveSnapshot {
+                session_key: session_key.into(),
+                label: label.into(),
+                station: station.into(),
+                source_path: options::display_path(&opt_path),
+                analysis_config: results::config_summary(&opt_text),
+                state: "running".into(),
+                solution_mode: solution_mode.into(),
+                log_version: 5,
+                engine_build_id: manifest["build_id"].as_str().unwrap_or_default().into(),
+                config_name: opt_path.file_name().unwrap_or_default().to_string_lossy().into(),
+                product_type: product_type.into(),
+                id: run_id.clone(),
+                started_at: Utc::now().to_rfc3339(),
+                output_dir: options::display_path(&instance_dir),
+                process_id,
+                engine_commit: manifest["commit"].as_str().unwrap_or_default().into(),
+                reference_xyz: reference,
+                ..Default::default()
+            };
+        }
+        let inst_id = session_key.strip_prefix("hub-").unwrap_or(session_key).to_string();
+        let rt = self.clone();
+        thread::spawn(move || {
+            rt.watch_engine_app(inst_id, instance_dir, initial_sol, Some(group_alive), false);
+        });
+        Ok(run_id)
+    }
+
+    fn watch_engine_app(
+        &self,
+        app_id: String,
+        run_dir: PathBuf,
+        mut initial_sol: Option<(PathBuf, u64)>,
+        group_alive: Option<Arc<AtomicBool>>,
+        archive_on_stop: bool,
+    ) {
+        let daemon = self.effective_daemon();
+        self.log(
+            if group_alive.is_some() {
+                "已接入共享流解算池测站实例；诊断时序与天空图按焦点实时推送。"
+            } else {
+                "已注册至 IPSClient 实时解算池；流池与解算池解耦运行。"
+            }
+            .into(),
+        );
+
+        let ulog_file = run_dir.join("app.ulog");
+        let mut ulog_tail = LineTail::default();
+        if ulog_file.is_file() && group_alive.is_some() {
+            ulog_tail.seek_tail(&ulog_file, 16384);
+        }
+
+        let mut solution_tail = LineTail::default();
+        let mut applied_cfg_origin = *self.cluster_origin.lock().unwrap();
+        let mut parser = LiveLog::default();
+        parser.origin = applied_cfg_origin;
+        let mut log_path: Option<PathBuf> = None;
+        let mut last_scan = Instant::now() - Duration::from_secs(10);
+
+        let terminal = loop {
+            let external_stopped = group_alive.as_ref().is_some_and(|a| !a.load(Ordering::SeqCst));
+            let stopping = self.stop.load(Ordering::SeqCst) || external_stopped;
+
+            let latest_cfg_origin = *self.cluster_origin.lock().unwrap();
+            if latest_cfg_origin != applied_cfg_origin {
+                applied_cfg_origin = latest_cfg_origin;
+                parser.origin = latest_cfg_origin.or_else(|| self.data.lock().unwrap().reference_xyz);
+            }
+
+            if last_scan.elapsed() >= Duration::from_secs(1) || log_path.is_none() {
+                last_scan = Instant::now();
+                let newest_sol = results::find_latest_solution_log(&run_dir);
+                if newest_sol.is_some() && newest_sol != log_path {
+                    let prev_origin = applied_cfg_origin.or_else(|| self.data.lock().unwrap().reference_xyz);
+                    log_path = newest_sol;
+                    solution_tail = LineTail::default();
+                    parser = LiveLog::default();
+                    parser.origin = prev_origin;
+                    if let Some(p) = &log_path {
+                        self.data.lock().unwrap().log_path = Some(options::display_path(p));
+                        if let Some((seed_path, seed_offset)) = initial_sol.take() {
+                            if seed_offset > 0 && p == &seed_path {
+                                if let Ok(headers) = solution_tail.seed_at(p, seed_offset) {
+                                    for h in headers {
+                                        let _ = parser.line(&h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut fatal_app_err: Option<String> = None;
+            if let Some(snap) = daemon.snapshot_if_running(Duration::from_millis(450)) {
+                let pid = daemon.process_id();
+                if let Some(app) = snap.apps.iter().find(|a| a.id.eq_ignore_ascii_case(&app_id)) {
+                    let hb = build_app_heartbeat(&snap, app);
+                    self.product_metric(&hb);
+                    let mut d = self.data.lock().unwrap();
+                    d.process_id = pid;
+                    d.heartbeat = hb;
+                    if !stopping {
+                        match app.state.as_str() {
+                            "PAUSED" => d.state = "paused".into(),
+                            "RUNNING" | "WAITING_STREAM" => d.state = "running".into(),
+                            "FAULT" => {
+                                fatal_app_err = Some(if app.last_error.is_empty() {
+                                    "解算实例进入故障状态".into()
+                                } else {
+                                    app.last_error.clone()
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if !stopping && archive_on_stop && !daemon.is_running() {
+                fatal_app_err = Some("IPSClient --engine 守护进程已异常退出".into());
+            }
+
+            if let Some(path) = &log_path {
+                if path.is_file() {
+                    if let Ok((reset, lines)) = solution_tail.read(path) {
+                        if reset {
+                            let prev_origin =
+                                applied_cfg_origin.or_else(|| self.data.lock().unwrap().reference_xyz);
+                            parser = LiveLog::default();
+                            parser.origin = prev_origin;
+                        }
+                        for line in lines {
+                            match parser.line(&line) {
+                                Ok(Some((epoch, metrics))) => {
+                                    let mut d = self.data.lock().unwrap();
+                                    d.log_version = parser.header.version.unwrap_or(5);
+                                    d.metrics = metrics.clone();
+                                    d.parse_error = None;
+                                    d.log_updated_at = Some(Utc::now().to_rfc3339());
+                                    d.history.push(metrics);
+                                    d.ends.history += 1;
+                                    d.received_epochs += 1;
+                                    if d.history.len() > 3600 {
+                                        d.history.remove(0);
+                                    }
+                                    if let Some(e) = epoch {
+                                        d.epochs.push(e);
+                                        d.ends.epochs += 1;
+                                        if d.epochs.len() > 3600 {
+                                            d.epochs.remove(0);
+                                        }
+                                    }
+                                    d.reference_xyz = parser.origin;
+                                }
+                                Err(e) => {
+                                    self.data.lock().unwrap().parse_error = Some(e.clone());
+                                    self.log(e);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ulog_file.is_file() {
+                if let Ok((_, lines)) = ulog_tail.read(&ulog_file) {
+                    for line in lines {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            self.log(format!("[ULog] {}", trimmed.chars().take(2000).collect::<String>()));
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = fatal_app_err {
+                let mut snap_out = self.snapshot();
+                snap_out.state = "failed".into();
+                snap_out.error = Some(err);
+                break snap_out;
+            }
+
+            if stopping {
+                if archive_on_stop {
+                    let _ = daemon.stop_app(&app_id);
+                    // Drain any final flushed solution lines after stopping the GNSSApp.
+                    if let Some(path) = &log_path {
+                        if let Ok((_, lines)) = solution_tail.read(path) {
+                            for line in lines {
+                                if let Ok(Some((epoch, metrics))) = parser.line(&line) {
+                                    let mut d = self.data.lock().unwrap();
+                                    d.log_version = parser.header.version.unwrap_or(5);
+                                    d.metrics = metrics.clone();
+                                    d.history.push(metrics);
+                                    d.ends.history += 1;
+                                    d.received_epochs += 1;
+                                    if d.history.len() > 3600 {
+                                        d.history.remove(0);
+                                    }
+                                    if let Some(e) = epoch {
+                                        d.epochs.push(e);
+                                        d.ends.epochs += 1;
+                                        if d.epochs.len() > 3600 {
+                                            d.epochs.remove(0);
+                                        }
+                                    }
+                                    d.reference_xyz = parser.origin;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut snap_out = self.snapshot();
+                snap_out.state = "stopped".into();
+                break snap_out;
+            }
+
+            thread::sleep(Duration::from_millis(500));
+        };
+
+        if archive_on_stop {
+            let _ = fs::write(
+                run_dir.join("session-summary.json"),
+                serde_json::to_vec_pretty(&terminal).unwrap_or_default(),
+            );
+            if let Some(lib) = &self.library {
+                if terminal.buffered_epochs > 0 {
+                    if let Err(e) = lib.import(vec![options::display_path(&run_dir)]) {
+                        self.log(format!("结果文件已保留，历史索引未写入：{e}"));
+                    }
+                }
+            }
+        }
+        let mut d = self.data.lock().unwrap();
+        d.state = terminal.state;
+        if terminal.error.is_some() {
+            d.error = terminal.error;
+        }
+    }
+
     fn log(&self, line: String) {
         let mut d = self.data.lock().unwrap();
         d.logs.push(json!({"time":Utc::now().to_rfc3339(),"line":line}));
@@ -477,21 +1027,17 @@ impl RealtimeRuntime {
             d.logs.remove(0);
         }
     }
+
     pub fn start(&self, request: LiveRequest) -> Result<String, String> {
-        let mut d = self.data.lock().unwrap();
-        if matches!(d.state.as_str(), "starting" | "running" | "stopping") {
-            return Err("已有实时会话，请先停止".into());
-        }
-        let text = read_opt(&request.source_path)?;
-        let mut values = options::parse(&text);
-        values.extend(imported_values(&text));
-        for (k, v) in &request.values {
-            if !allowed(k) || v.contains([';', '\r', '\n']) || v.len() > 1024 {
-                return Err("实时配置字段或值无效".into());
+        let prev_key = {
+            let d = self.data.lock().unwrap();
+            if matches!(d.state.as_str(), "starting" | "running" | "paused" | "stopping") {
+                return Err("已有实时会话，请先停止".into());
             }
-            values.insert(k.clone(), v.clone());
-        }
-        validate(&values)?;
+            d.session_key.clone()
+        };
+        let text = read_opt(&request.source_path)?;
+        let values = parse_live_request_values(&request)?;
         let record_only = values.get("GNSS_PMode").is_some_and(|v| v == "0");
         if request.label.as_ref().is_some_and(|v| v.chars().count() > 512 || v.contains(['\r', '\n']))
             || request.station.as_ref().is_some_and(|v| v.chars().count() > 80 || v.contains(['\r', '\n']))
@@ -499,16 +1045,10 @@ impl RealtimeRuntime {
             return Err("方案名须为 512 字以内、测站分组为 80 字以内的单行文字".into());
         }
         let reference = if record_only { None } else { reference(&values)? };
-        let manifest: Value = serde_json::from_slice(
-            &fs::read(self.engine_dir.join("manifest.json")).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        if manifest["client_sha256"].as_str()
-            != Some(options::hash(&self.engine_dir.join(crate::native::platform::CLIENT))?.as_str())
-        {
-            return Err("IPSClient 与引擎构建记录不一致".into());
-        }
-        options::check_protocol(&manifest)?;
+        let daemon = self.effective_daemon();
+        let manifest = daemon.manifest()?;
+        let builtin_antenna = manifest["capabilities"]["realtime_builtin_satellite_antenna"] == 1;
+
         let root = if request.output_dir.trim().is_empty() {
             self.root.clone()
         } else {
@@ -519,23 +1059,36 @@ impl RealtimeRuntime {
             p
         };
         let id = uuid::Uuid::new_v4().to_string();
+        let app_id = if prev_key.is_empty() { id.clone() } else { prev_key.clone() };
         let run = root.join(format!("live-{}-{id}", Utc::now().format("%Y%m%dT%H%M%S")));
         fs::create_dir_all(&run).map_err(|e| e.to_string())?;
-        let stop_path = run.join("stop.request");
+
+        // Strip passwords and legacy process-only keys before writing live.opt on disk.
         let mut run_text = String::new();
         for line in text.lines() {
-            let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
-            if key.starts_with("RTIE_") || key.starts_with("UPLOAD_") || key.starts_with("IPSCLIENT_") {
+            let key =
+                line.split_once('=').or_else(|| line.split_once(':')).map(|(k, _)| k.trim()).unwrap_or("");
+            if key.starts_with("RTIE_")
+                || key.starts_with("UPLOAD_")
+                || key.starts_with("IPSCLIENT_")
+                || key.to_ascii_lowercase().ends_with("password")
+                || (builtin_antenna && key.eq_ignore_ascii_case("GNSS_ATXFile"))
+            {
                 continue;
             }
             run_text.push_str(line);
             run_text.push('\n');
         }
-        run_text.push_str("\n# FINDYOU session overrides; source configuration remains unchanged.\n");
+        run_text.push_str("\n# FINDYOU session overrides; credentials stay strictly in StreamPool memory.\n");
         for (k, v) in &request.values {
-            run_text.push_str(&format!("{k} = {v};\n"));
+            if k.to_ascii_lowercase().ends_with("password") {
+                continue;
+            }
+            if !builtin_antenna || !k.eq_ignore_ascii_case("GNSS_ATXFile") {
+                run_text.push_str(&format!("{k} = {v};\n"));
+            }
         }
-        // Side effects stay inside this session; never share mutable ephemeris caches.
+
         let config_path = Path::new(&request.source_path);
         let parent = config_path.parent().unwrap_or(Path::new("."));
         let repo = if parent.file_name().is_some_and(|n| n == "opt" || n == "Data") {
@@ -550,88 +1103,171 @@ impl RealtimeRuntime {
         for warning in warnings {
             run_text.push_str(&format!("# {warning}\n"));
         }
-        let cache = run.join("eph_cache");
-        fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-        if let Some(old) = values.get("GNSS_ShareEPHPath").filter(|s| !s.is_empty() && !record_only) {
-            let old = options::absolute(repo, old);
-            copy_cache(&old, &cache)?;
+        if let Some(atx) = realtime_atx(&values, repo, builtin_antenna)? {
+            run_text.push_str(&format!("GNSS_ATXFile = {atx};\n"));
         }
-        if let Some(atx) = values.get("GNSS_ATXFile").filter(|s| {
-            !s.is_empty()
-                && matches!(values.get("GNSS_PMode").map(String::as_str), Some("2" | "3"))
-                && values.get("GNSS_bUsePPPAntenna").is_none_or(|v| v.eq_ignore_ascii_case("ON") || v == "1")
-        }) {
-            let p = options::absolute(repo, atx);
-            if !p.is_file() {
-                return Err("ANTEX 文件不存在".into());
-            }
-            run_text.push_str(&format!("GNSS_ATXFile = {};\n", options::engine_path(&p)?));
-        }
-        run_text.push_str(&format!("GNSS_ShareEPHPath = {};\nGNSS_bOutputLOG = ON;\nIPSClient_bStatusLog = ON;\nIPSClient_StopFile = {};\nRTIE_bSendSolDB = OFF;\nRTIE_bSiteInfoFromDB = OFF;\n",options::engine_path(&cache)?,options::engine_path(&stop_path)?));
-        // Satellite details are an ordinary IPSClient output; older engines ignore the unknown key.
-        if !record_only && manifest["capabilities"]["satellite_snapshot"] == SATELLITE_SNAPSHOT {
-            run_text.push_str(&format!(
-                "IPSClient_SatelliteFile = {};\n",
-                options::engine_path(&run.join("satellites.json"))?
-            ));
-        }
+        run_text.push_str("GNSS_bOutputLOG = ON;\nRTIE_bSendSolDB = OFF;\nRTIE_bSiteInfoFromDB = OFF;\n");
         if record_only {
-            run_text.push_str("GNSS_bRecordRTCM3 = ON;\nGNSS_bOutputLOG = OFF;\nGNSS_bOutputNMEA = OFF;\nGNSS_bOutputAccuracy = OFF;\n");
+            run_text.push_str("GNSS_bRecordRTCM3 = ON;\nGNSS_bOutputLOG = OFF;\nGNSS_bOutputNMEA = OFF;\n");
         }
         let run_opt = run.join("live.opt");
         fs::write(&run_opt, &run_text).map_err(|e| e.to_string())?;
-        // The manifest intentionally omits OPT contents, user names, passwords and gateway fields.
-        fs::write(run.join("manifest.json"),serde_json::to_vec_pretty(&json!({"schemaVersion":2,"id":id,"engineBuildId":manifest["build_id"],"protocols":manifest["protocols"],"sourceOptSha256":options::hash(config_path)?,"engineCommit":manifest["commit"],"clientSha256":manifest["client_sha256"],"productType":values.get("PRODUCT_NTRIP_Type"),"gatewayEnabled":false,"startedAt":Utc::now().to_rfc3339()})).unwrap()).map_err(|e|e.to_string())?;
-        let secrets: Vec<_> = values
-            .iter()
-            .filter(|(k, v)| {
-                (k.contains("Password") || k.contains("UserID") || k.contains("Token")) && !v.is_empty()
-            })
-            .map(|(_, v)| v.clone())
-            .collect();
-        self.stop.store(false, Ordering::SeqCst);
-        *d = LiveSnapshot {
-            label: request.label.unwrap_or_default(),
-            station: request.station.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
-                values.get("ROVE_NTRIP_Mountpoint").cloned().unwrap_or_else(|| "未指定测站".into())
-            }),
-            source_path: options::display_path(config_path),
-            analysis_config: results::config_summary(&run_text),
-            state: "starting".into(),
-            solution_mode: if record_only {
-                "RECORD".into()
-            } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8")) {
-                "RTK".into()
-            } else {
-                "PPP".into()
-            },
-            log_version: 4,
-            engine_build_id: manifest["build_id"].as_str().unwrap_or_default().into(),
-            config_name: config_path.file_name().unwrap_or_default().to_string_lossy().into(),
-            product_type: if record_only {
-                "RECORD".into()
-            } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8")) {
-                "RTK".into()
-            } else {
-                values.get("PRODUCT_NTRIP_Type").cloned().unwrap_or_else(|| "SSR".into())
-            },
-            id: id.clone(),
-            started_at: Utc::now().to_rfc3339(),
-            output_dir: options::display_path(&run),
-            engine_commit: manifest["commit"].as_str().unwrap_or("").into(),
-            ..Default::default()
-        };
-        drop(d);
-        let rt = self.clone();
-        thread::spawn(move || {
-            if let Err(e) = rt.run(run, run_opt, stop_path, secrets, reference) {
-                let mut d = rt.data.lock().unwrap();
-                d.state = "failed".into();
-                d.error = Some(e);
-            }
+        fs::write(
+            run.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schemaVersion": 2,
+                "id": id,
+                "engineBuildId": manifest["build_id"],
+                "protocols": manifest["protocols"],
+                "sourceOptSha256": options::hash(config_path)?,
+                "engineCommit": manifest["commit"],
+                "clientSha256": manifest["client_sha256"],
+                "productType": values.get("PRODUCT_NTRIP_Type"),
+                "gatewayEnabled": false,
+                "startedAt": Utc::now().to_rfc3339()
+            }))
+            .unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Ensure all referenced streams exist in StreamPool (preserving running state; new ones stay STOPPED).
+        let want_record_raw = record_only
+            || values.get("GNSS_bRecordRTCM3").is_some_and(|v| v.eq_ignore_ascii_case("ON") || v == "1");
+        let extracted_roles = extract_opt_stream_roles(&values);
+        let mut role_endpoints: Vec<(String, String)> = Vec::new();
+        for (role, host, port, mount, user, pass, dt, fmt, req_mode) in &extracted_roles {
+            let ep = canonical_endpoint(host, *port, mount);
+            let _ = daemon.upsert_stream(&EngineStreamUpsert {
+                id: String::new(),
+                host: host.clone(),
+                port: *port,
+                mount: mount.clone(),
+                account_id: None,
+                user: (!user.is_empty()).then(|| user.clone()),
+                pass: (!pass.is_empty()).then(|| pass.clone()),
+                mask: if record_only { None } else { Some(dt.clone()) },
+                format: Some(fmt.clone()),
+                request_mode: req_mode.clone(),
+                send_gga: None,
+                lat: None,
+                lon: None,
+                record_raw: want_record_raw.then_some(true),
+                autostart: false,
+            })?;
+            role_endpoints.push((role.clone(), ep));
+        }
+
+        let station = request.station.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+            values.get("ROVE_NTRIP_Mountpoint").cloned().unwrap_or_else(|| "未指定测站".into())
         });
+        let config_name: String = config_path.file_name().unwrap_or_default().to_string_lossy().into();
+        let label = request
+            .label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{} · {}", config_name, &app_id[..app_id.len().min(6)]));
+
+        if !record_only {
+            let find_role_ep =
+                |r: &str| role_endpoints.iter().find(|(role, _)| role == r).map(|(_, ep)| ep.clone());
+            daemon.upsert_app(&EngineAppUpsert {
+                id: app_id.clone(),
+                station: station.clone(),
+                label: label.clone(),
+                opt_file: Some(run_opt),
+                output_dir: run.clone(),
+                rove: find_role_ep("ROVE"),
+                base: find_role_ep("BASE"),
+                product: find_role_ep("PRODUCT"),
+                bias: find_role_ep("BIAS"),
+                atmo: find_role_ep("ATMO"),
+                storage_level: Some(1),
+                focused: Some(true),
+                autostart: true,
+                overrides: Vec::new(),
+            })?;
+        }
+
+        self.stop.store(false, Ordering::SeqCst);
+        *self.cluster_origin.lock().unwrap() = reference;
+        {
+            let mut d = self.data.lock().unwrap();
+            *d = LiveSnapshot {
+                session_key: prev_key,
+                label,
+                station,
+                source_path: options::display_path(config_path),
+                analysis_config: results::config_summary(&run_text),
+                state: "running".into(),
+                solution_mode: if record_only {
+                    "RECORD".into()
+                } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8")) {
+                    "RTK".into()
+                } else if values.get("GNSS_PMode").map(String::as_str) == Some("1") {
+                    "SPP".into()
+                } else {
+                    "PPP".into()
+                },
+                log_version: 5,
+                engine_build_id: manifest["build_id"].as_str().unwrap_or_default().into(),
+                config_name,
+                product_type: if record_only {
+                    "RECORD".into()
+                } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8")) {
+                    "RTK".into()
+                } else {
+                    values.get("PRODUCT_NTRIP_Type").cloned().unwrap_or_else(|| "SSR".into())
+                },
+                id: id.clone(),
+                started_at: Utc::now().to_rfc3339(),
+                output_dir: options::display_path(&run),
+                process_id: daemon.process_id(),
+                engine_commit: manifest["commit"].as_str().unwrap_or("").into(),
+                reference_xyz: reference,
+                ..Default::default()
+            };
+        }
+
+        let rt = self.clone();
+        if record_only {
+            thread::spawn(move || {
+                rt.watch_record_session(run, role_endpoints);
+            });
+        } else {
+            thread::spawn(move || {
+                rt.watch_engine_app(app_id, run, None, None, true);
+            });
+        }
         Ok(id)
     }
+
+    fn watch_record_session(&self, run_dir: PathBuf, role_endpoints: Vec<(String, String)>) {
+        let daemon = self.effective_daemon();
+        self.log("原始流录制会话已就绪（模式 0，不执行定位解算；关闭录制不会中断共享流）。".into());
+        let raw_dir = daemon.raw_record_dir();
+        loop {
+            let stopping = self.stop.load(Ordering::SeqCst);
+            if let Some(snap) = daemon.snapshot_if_running(Duration::from_millis(450)) {
+                let hb = build_record_heartbeat(&snap, &role_endpoints);
+                let files = collect_recording_files(&run_dir, &raw_dir, &role_endpoints);
+                let mut d = self.data.lock().unwrap();
+                d.process_id = daemon.process_id();
+                d.heartbeat = hb;
+                d.recording_files = files;
+            }
+            if stopping {
+                let mut terminal = self.snapshot();
+                terminal.state = "stopped".into();
+                let _ = fs::write(
+                    run_dir.join("session-summary.json"),
+                    serde_json::to_vec_pretty(&terminal).unwrap_or_default(),
+                );
+                self.data.lock().unwrap().state = "stopped".into();
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     fn product_metric(&self, snapshot: &Value) {
         if let Some(metric) = results::product_metric(snapshot) {
             let mut d = self.data.lock().unwrap();
@@ -647,249 +1283,21 @@ impl RealtimeRuntime {
             }
         }
     }
-    fn run(
-        &self,
-        run: PathBuf,
-        opt: PathBuf,
-        stop: PathBuf,
-        secrets: Vec<String>,
-        reference: Option<[f64; 3]>,
-    ) -> Result<(), String> {
-        let console = run.join("console.log");
-        let stdout = fs::File::create(&console).map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(self.engine_dir.join(crate::native::platform::CLIENT));
-        cmd.arg(options::engine_path(&opt)?)
-            .current_dir(&run)
-            .stdout(Stdio::from(stdout.try_clone().map_err(|e| e.to_string())?))
-            .stderr(Stdio::from(stdout));
-        crate::native::platform::prepare(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("IPSClient 启动失败：{e}"))?;
-        let job = match Job::attach(&child) {
-            Ok(j) => j,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-        {
-            let mut d = self.data.lock().unwrap();
-            d.process_id = Some(child.id());
-            d.state = "running".into();
-        }
-        let record_only = self.data.lock().unwrap().solution_mode == "RECORD";
-        self.log(
-            if record_only {
-                "IPSClient 原始流录制已启动；模式 0，不执行定位解算。"
-            } else {
-                "IPSClient 真实实时会话已启动；产品与观测由本机 NTRIP 接收。"
-            }
-            .into(),
-        );
-        let mut solution_tail = LineTail::default();
-        let mut console_tail = LineTail::default();
-        let mut ntrip_tail = LineTail::default();
-        let mut product_tail = LineTail::default();
-        let mut ntrip = crate::status_log::Parser::new("NTRIP");
-        let mut product = crate::status_log::Parser::new("PRODUCT");
-        let mut ntrip_path = None;
-        let mut product_path = None;
-        let mut parser = LiveLog::default();
-        parser.origin = reference;
-        let mut log_path = None;
-        let mut ulog_path = None;
-        let mut ulog_tail = LineTail::default();
-        let mut stopped = None;
-        let terminal = loop {
-            // Check exit before draining files so the final flushed records cannot be missed.
-            let exit_status = child.try_wait().map_err(|e| e.to_string())?;
-            if self.stop.load(Ordering::SeqCst) && stopped.is_none() {
-                fs::write(&stop, b"stop").map_err(|e| e.to_string())?;
-                stopped = Some(Instant::now());
-            }
-            if ntrip_path.is_none() {
-                ntrip_path = crate::status_log::find(&run, "NTRIP");
-            }
-            if product_path.is_none() {
-                product_path = crate::status_log::find(&run, "PRODUCT");
-            }
-            let status_read = (|| -> Result<(), String> {
-                if let Some(path) = &ntrip_path {
-                    let (reset, lines) = ntrip_tail.read(path)?;
-                    if reset {
-                        ntrip = crate::status_log::Parser::new("NTRIP");
-                    }
-                    for line in lines {
-                        ntrip.line(&line)?;
-                    }
-                }
-                if let Some(path) = &product_path {
-                    let (reset, lines) = product_tail.read(path)?;
-                    if reset {
-                        product = crate::status_log::Parser::new("PRODUCT");
-                        let mut d = self.data.lock().unwrap();
-                        d.product_history.clear();
-                        d.ends.products = 0;
-                        d.generation += 1;
-                    }
-                    for line in lines {
-                        if let Some(previous) = product.line(&line)? {
-                            self.product_metric(&previous);
-                        }
-                    }
-                    if let Some(current) = product.snapshot() {
-                        self.product_metric(&current);
-                    }
-                }
-                Ok(())
-            })();
-            {
-                let mut d = self.data.lock().unwrap();
-                if d.solution_mode == "RECORD" {
-                    d.recording_files = recording_files(&run);
-                }
-                d.ntrip_log_path = ntrip_path.as_deref().map(options::display_path);
-                d.product_log_path = product_path.as_deref().map(options::display_path);
-                d.heartbeat = crate::status_log::heartbeat(&ntrip, &product);
-                d.status_error = status_read.err();
-            }
-            if log_path.is_none() && self.data.lock().unwrap().solution_mode != "RECORD" {
-                log_path = results::find_solution_log(&run);
-                if let Some(path) = &log_path {
-                    self.data.lock().unwrap().log_path = Some(options::display_path(path));
-                }
-            }
-            if let Some(path) = &log_path {
-                let (reset, lines) = solution_tail.read(path)?;
-                if reset {
-                    parser = LiveLog::default();
-                    parser.origin = reference;
-                    let mut d = self.data.lock().unwrap();
-                    d.epochs.clear();
-                    d.history.clear();
-                    d.ends.epochs = 0;
-                    d.ends.history = 0;
-                    d.generation += 1;
-                    d.reference_xyz = None;
-                    d.received_epochs = 0;
-                    d.metrics = Value::Null;
-                    d.parse_error = None;
-                    d.log_updated_at = None;
-                }
-                for line in lines {
-                    match parser.line(&line) {
-                        Ok(Some((epoch, metrics))) => {
-                            let mut d = self.data.lock().unwrap();
-                            d.metrics = metrics.clone();
-                            d.parse_error = None;
-                            d.log_updated_at = Some(Utc::now().to_rfc3339());
-                            d.history.push(metrics);
-                            d.ends.history += 1;
-                            d.received_epochs += 1;
-                            if d.history.len() > 3600 {
-                                d.history.remove(0);
-                            }
-                            if let Some(e) = epoch {
-                                d.epochs.push(e);
-                                d.ends.epochs += 1;
-                                if d.epochs.len() > 3600 {
-                                    d.epochs.remove(0);
-                                }
-                            }
-                            d.reference_xyz = parser.origin;
-                        }
-                        Err(e) => {
-                            self.data.lock().unwrap().parse_error = Some(e.clone());
-                            self.log(e);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if ulog_path.is_none() {
-                ulog_path = find_ulog(&run);
-            }
-            if let Some(path) = &ulog_path {
-                let (_, lines) = ulog_tail.read(path)?;
-                for line in lines {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let safe = if secrets.iter().any(|s| line.contains(s)) {
-                        "[已隐藏含连接凭据的日志行]".into()
-                    } else {
-                        format!("[ULog] {}", line.chars().take(2000).collect::<String>())
-                    };
-                    self.log(safe);
-                }
-            }
-            if console.is_file() {
-                let (_, lines) = console_tail.read(&console)?;
-                for line in lines {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let safe = if secrets.iter().any(|s| line.contains(s)) {
-                        "[已隐藏含连接凭据的日志行]".into()
-                    } else {
-                        line.chars().take(2000).collect()
-                    };
-                    self.log(safe);
-                }
-            }
-            if let Some(status) = exit_status {
-                let mut d = self.snapshot();
-                d.state = if stopped.is_some() { "stopped" } else { "failed" }.into();
-                if stopped.is_none() {
-                    d.error = Some(format!(
-                        "IPSClient 已退出（{}）；请检查连接及配置日志",
-                        status.code().unwrap_or(-1)
-                    ));
-                }
-                break d;
-            }
-            if stopped.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) {
-                let _ = child.kill();
-                let _ = child.wait();
-                self.log("连接尚未返回，已结束会话进程；逐历元日志已保留。".into());
-                continue; // Drain the flushed tail once more after process termination.
-            }
-            thread::sleep(Duration::from_millis(500));
-        };
-        drop(job);
-        fs::write(
-            run.join("session-summary.json"),
-            serde_json::to_vec_pretty(&terminal).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        if let Some(lib) = &self.library {
-            if terminal.buffered_epochs > 0 {
-                if let Err(e) = lib.import(vec![options::display_path(&run)]) {
-                    self.log(format!("结果文件已保留，历史索引未写入：{e}"));
-                }
-            }
-        }
-        // Keep start() blocked until this run has finished all file/index work.
-        // Publishing a terminal state earlier lets an immediate restart replace its metadata.
-        let mut d = self.data.lock().unwrap();
-        d.state = terminal.state;
-        d.error = terminal.error;
-        Ok(())
-    }
 }
+
 fn validate(v: &BTreeMap<String, String>) -> Result<(), String> {
     options::check_solver_options(v)?;
     let mode = v.get("GNSS_PMode").map(String::as_str).unwrap_or("");
     let record_only = mode == "0";
     let rtk = matches!(mode, "6" | "7" | "8");
-    if !record_only && !rtk && !matches!(mode, "2" | "3") {
-        return Err("实时支持仅录制(0)、PPP(2/3)及 RTK(6/7/8)".into());
+    if !record_only && !rtk && !matches!(mode, "1" | "2" | "3") {
+        return Err("实时支持仅录制(0)、SPP(1)、PPP(2/3)及 RTK(6/7/8)".into());
     }
     let kind = v.get("PRODUCT_NTRIP_Type").map(String::as_str).unwrap_or("SSR");
-    if !record_only && !rtk && !matches!(kind, "SSR" | "HAS" | "B2B") {
+    if !record_only && !rtk && mode != "1" && !matches!(kind, "SSR" | "HAS" | "B2B") {
         return Err("当前 PPP 引擎支持 SSR、HAS、B2B".into());
     }
-    if !record_only && !rtk && matches!(kind, "HAS" | "B2B") {
+    if !record_only && !rtk && mode != "1" && matches!(kind, "HAS" | "B2B") {
         for role in ["ROVE", "BIAS", "ATMO"] {
             if role != "ROVE" && v.get(&format!("{role}_NTRIP_Mountpoint")).is_none_or(|s| s.is_empty()) {
                 continue;
@@ -902,7 +1310,11 @@ fn validate(v: &BTreeMap<String, String>) -> Result<(), String> {
         }
     }
     for role in ROLES {
-        if !record_only && ((rtk && !["ROVE", "BASE"].contains(role)) || (!rtk && *role == "BASE")) {
+        if !record_only
+            && ((mode == "1" && *role != "ROVE")
+                || (rtk && !["ROVE", "BASE"].contains(role))
+                || (!rtk && mode != "1" && *role == "BASE"))
+        {
             continue;
         }
         let mount = v.get(&format!("{role}_NTRIP_Mountpoint")).map(String::as_str).unwrap_or("");
@@ -980,6 +1392,46 @@ fn recording_files(run: &Path) -> Vec<RecordingFile> {
     files
 }
 
+fn collect_recording_files(
+    run: &Path,
+    raw_dir: &Path,
+    role_endpoints: &[(String, String)],
+) -> Vec<RecordingFile> {
+    let mut files = recording_files(run);
+    if let Ok(entries) = fs::read_dir(raw_dir) {
+        let prefixes: Vec<(String, String)> = role_endpoints
+            .iter()
+            .map(|(role, ep)| (role.clone(), format!("{}_", safe_engine_token(ep, "STREAM"))))
+            .collect();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtcm3")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            for (role, pfx) in &prefixes {
+                if name.starts_with(pfx) {
+                    files.push(RecordingFile {
+                        name: name.clone(),
+                        path: options::display_path(&path),
+                        role: role.clone(),
+                        bytes: meta.len(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    files
+}
+
 #[tauri::command]
 pub fn create_live_document(
     values: BTreeMap<String, String>,
@@ -998,32 +1450,7 @@ pub fn create_live_document(
         source_path: options::display_path(&path), name: "手动实时配置.opt".into(), values
     })
 }
-fn copy_cache(source: &Path, target: &Path) -> Result<(), String> {
-    if !source.is_dir() {
-        return Ok(());
-    }
-    for e in fs::read_dir(source).map_err(|e| e.to_string())?.flatten() {
-        let p = e.path();
-        if p.is_file() && e.metadata().map(|m| m.len() < 4_194_304).unwrap_or(false) {
-            fs::copy(&p, target.join(e.file_name())).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
 
-fn find_ulog(root: &Path) -> Option<PathBuf> {
-    for entry in fs::read_dir(root).ok()?.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if let Some(found) = find_ulog(&p) {
-                return Some(found);
-            }
-        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ulog")) {
-            return Some(p);
-        }
-    }
-    None
-}
 fn reference(values: &BTreeMap<String, String>) -> Result<Option<[f64; 3]>, String> {
     let Some(text) = values.get("GNSS_RefPoss").filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
@@ -1120,7 +1547,7 @@ impl RealtimeRuntime {
         if id != run_id || directory.is_empty() {
             return Err("会话已改变".into());
         }
-        if state != "running" {
+        if !matches!(state.as_str(), "running" | "paused") {
             return Ok(Value::Null);
         }
         let capability: Value = serde_json::from_slice(
@@ -1152,6 +1579,7 @@ impl RealtimeRuntime {
         Ok(value)
     }
 }
+
 /// Engine capability for `IPSClient_SatelliteFile` (snapshot schemaVersion 2). Each run writes into its own
 /// directory, so the snapshot carries no run id.
 const SATELLITE_SNAPSHOT: u64 = 3;
@@ -1192,6 +1620,34 @@ fn validate_satellite_snapshot(value: &Value) -> Result<(), String> {
         };
         if row["system"] != system || (!row["used"].is_null() && !row["used"].is_boolean()) {
             return Err("无效星座或参与状态".into());
+        }
+        for key in ["fixed", "hasOC", "hasPhaseBias", "hasIono", "hasBase"] {
+            if !row[key].is_null() && !row[key].is_boolean() {
+                return Err("无效卫星诊断布尔标志".into());
+            }
+        }
+        if !row["status"].is_null()
+            && row["status"].as_str().is_none_or(|s| {
+                ![
+                    "fixed",
+                    "float",
+                    "code",
+                    "spp",
+                    "excluded",
+                    "unhealthy",
+                    "low_elev",
+                    "no_base",
+                    "no_product",
+                    "no_ephemeris",
+                    "no_antenna",
+                    "low_snr",
+                    "rejected",
+                    "unused",
+                ]
+                .contains(&s)
+            })
+        {
+            return Err("无效卫星诊断状态".into());
         }
         let signals = row["signals"].as_array().ok_or("无效卫星信号列表")?;
         if signals.len() > 16 {
@@ -1237,5 +1693,46 @@ mod satellite_tests {
         v["satellites"].as_array_mut().unwrap().push(valid["satellites"][0].clone());
         assert!(validate_satellite_snapshot(&v).is_err());
         assert!(validate_satellite_snapshot(&json!({"schemaVersion":2})).is_err());
+    }
+    #[test]
+    fn accepts_rtk_satellite_snapshot_with_has_base_and_no_base_status() {
+        let rtk = json!({
+            "schemaVersion": 2,
+            "sequence": 12,
+            "week": 2447,
+            "tow": 32955.0,
+            "publishedAt": Utc::now().timestamp(),
+            "satellites": [
+                {
+                    "prn": "G05",
+                    "system": "GPS",
+                    "used": true,
+                    "azimuth": 128.4,
+                    "elevation": 52.1,
+                    "fixed": true,
+                    "hasOC": null,
+                    "hasPhaseBias": null,
+                    "hasIono": null,
+                    "hasBase": true,
+                    "status": "fixed",
+                    "signals": [{"slot": 0, "band": "L1", "signal": "1C", "used": true, "cn0": 46.5}]
+                },
+                {
+                    "prn": "C38",
+                    "system": "BDS",
+                    "used": false,
+                    "azimuth": 210.0,
+                    "elevation": 18.5,
+                    "fixed": false,
+                    "hasOC": null,
+                    "hasPhaseBias": null,
+                    "hasIono": null,
+                    "hasBase": false,
+                    "status": "no_base",
+                    "signals": [{"slot": 0, "band": "B1I", "signal": "2I", "used": false, "cn0": 39.0}]
+                }
+            ]
+        });
+        assert!(validate_satellite_snapshot(&rtk).is_ok());
     }
 }

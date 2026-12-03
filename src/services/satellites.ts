@@ -4,7 +4,70 @@ export interface Satellite {
   azimuth: number | null;
   elevation: number | null;
   used: boolean | null;
+  fixed?: boolean | null;
+  hasOC?: boolean | null;
+  hasPhaseBias?: boolean | null;
+  hasIono?: boolean | null;
+  hasBase?: boolean | null;
+  status?: string | null;
   signals: { slot: number; band: string; signal: string; cn0: number | null; used: boolean | null }[];
+}
+export const satelliteStatusNames: Record<string, string> = {
+  fixed: '参与固定解',
+  float: '参与浮点解',
+  code: '参与 PPP 码解',
+  spp: '参与单点解 (SPP)',
+  excluded: '未参与 · 系统屏蔽',
+  unhealthy: '未参与 · 星历不健康',
+  low_elev: '未参与 · 低高度角剔除',
+  no_base: '未参与 · 无基站共视',
+  no_ephemeris: '未参与 · 缺广播星历',
+  no_product: '未参与 · 缺精密轨钟',
+  no_antenna: '未参与 · 缺天线或码偏差',
+  low_snr: '未参与 · 低载噪比剔除',
+  rejected: '未参与 · 质控残差剔除',
+  unused: '未参与本历元更新',
+};
+export const satelliteStatusColors: Record<string, string> = {
+  fixed: '#58D8AF',
+  float: '#69A8FF',
+  code: '#69A8FF',
+  spp: '#9CC2FF',
+  excluded: '#7F93AD',
+  unhealthy: '#F07891',
+  low_elev: '#E5BE62',
+  no_base: '#D9824B',
+  no_ephemeris: '#D9824B',
+  no_product: '#D9824B',
+  no_antenna: '#D9824B',
+  low_snr: '#E5BE62',
+  rejected: '#F07891',
+  unused: '#7F93AD',
+};
+export function formatSatelliteProducts(s: Satellite): string {
+  const parts: string[] = [];
+  if (s.hasOC) parts.push('OC');
+  if (s.hasPhaseBias) parts.push('OSB');
+  if (s.hasIono) parts.push('ATMO');
+  return parts.length ? parts.join(' | ') : 'NONE';
+}
+export function satelliteDiagnosticCounts(satellites: Satellite[]) {
+  const unique = [...new Map(satellites.map((s) => [s.prn, s])).values()];
+  const hasProducts = unique.some(
+    (s) => typeof s.hasOC === 'boolean' || typeof s.hasPhaseBias === 'boolean' || typeof s.hasIono === 'boolean',
+  );
+  const hasBaseInfo = unique.some((s) => typeof s.hasBase === 'boolean');
+  return {
+    hasDiagnostics:
+      hasProducts || hasBaseInfo || unique.some((s) => typeof s.fixed === 'boolean' || typeof s.status === 'string'),
+    hasProducts,
+    hasBaseInfo,
+    fixed: unique.filter((s) => s.fixed === true).length,
+    oc: unique.filter((s) => s.hasOC === true).length,
+    phaseBias: unique.filter((s) => s.hasPhaseBias === true).length,
+    iono: unique.filter((s) => s.hasIono === true).length,
+    common: unique.filter((s) => s.hasBase === true).length,
+  };
 }
 export interface SatelliteSnapshot {
   schemaVersion: 2;

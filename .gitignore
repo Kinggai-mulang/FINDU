@@ -6,6 +6,8 @@ src-tauri/gen/
 .local/
 runtime/
 deliverables/
+SESSION_ENGINE/
+videos/
 dataTest/
 design/
 *.log
@@ -116,3 +118,8 @@ __pycache__/
 !/docs/VALIDATION-0.8.12.md
 !/docs/RELEASE-0.9.0.md
 !/docs/VALIDATION-0.9.0.md
+!/tests/check-product-reference.py
+!/tests/product-month-ui.mjs
+!/docs/PRODUCT-ANALYSIS-20261105.md
+!/docs/RELEASE-0.11.8.md
+!/docs/VALIDATION-0.11.8.md

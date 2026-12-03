@@ -1,11 +1,11 @@
-//! Current IPSPOS Log=4 contract, shared by live and completed-file readers.
+//! Current IPSPOS Log=5 contract, shared by live and completed-file readers.
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Header {
     pub columns: Vec<String>,
     pub mode: String,
-    version: Option<u8>,
+    pub version: Option<u8>,
     ended: bool,
 }
 
@@ -13,8 +13,8 @@ impl Header {
     pub fn line(&mut self, line: &str) -> Result<(), String> {
         if let Some(version) = line.split_whitespace().find_map(|s| s.strip_prefix("Log=")) {
             self.version = Some(version.parse().map_err(|_| "GNSS 日志版本无效")?);
-            if self.version != Some(4) {
-                return Err("仅接入最新 IPSPOS Log=4，请使用当前引擎重新运行".into());
+            if self.version != Some(5) {
+                return Err("仅支持 IPSPOS Log=5".into());
             }
         }
         if let Some((key, mode)) = line.split_once(':') {
@@ -23,7 +23,7 @@ impl Header {
                     "PPP" | "PPP-AR" => "PPP",
                     "RTK" => "RTK",
                     "SPP" => "SPP",
-                    _ => return Err("Log=4 解算模式未识别".into()),
+                    _ => return Err("GNSS 日志解算模式未识别".into()),
                 }
                 .into();
             }
@@ -32,17 +32,17 @@ impl Header {
             self.columns = line[1..].split_whitespace().map(String::from).collect();
             let unique: HashSet<_> = self.columns.iter().collect();
             if unique.len() != self.columns.len() {
-                return Err("Log=4 列名重复".into());
+                return Err("GNSS 日志列名重复".into());
             }
         }
         if line.trim() == "# END OF HEADER" {
-            if self.version != Some(4)
+            if self.version != Some(5)
                 || self.mode.is_empty()
                 || ["Week", "TOW", "UTC", "X", "Y", "Z", "Q"]
                     .iter()
                     .any(|k| !self.columns.iter().any(|c| c == k))
             {
-                return Err("需要完整的 IPSPOS Log=4 文件头、模式与定位列".into());
+                return Err("需要完整的 IPSPOS Log=5 文件头、模式与定位列".into());
             }
             self.ended = true;
         }
@@ -56,11 +56,15 @@ impl Header {
     /// Raw values of one data row, in header column order.
     pub fn values<'a>(&self, line: &'a str) -> Result<Vec<&'a str>, String> {
         if !self.ended {
-            return Err("Log=4 文件头尚未完整读取".into());
+            return Err("GNSS 日志文件头尚未完整读取".into());
         }
         let values: Vec<_> = line.split_whitespace().collect();
         if values.len() != self.columns.len() {
-            return Err(format!("Log=4 数据列数不匹配：期望 {}，实际 {}", self.columns.len(), values.len()));
+            return Err(format!(
+                "GNSS 日志数据列数不匹配：期望 {}，实际 {}",
+                self.columns.len(),
+                values.len()
+            ));
         }
         Ok(values)
     }
@@ -154,6 +158,8 @@ fn count(key: &str) -> bool {
             | "OC"
             | "Com"
             | "IFBSup"
+            | "ARSup"
+            | "IonSup"
             | "Disc"
             | "PreP"
             | "PreL"
@@ -189,6 +195,12 @@ fn count(key: &str) -> bool {
             | "APN"
             | "ALN"
             | "ACN"
+            | "IonS"
+            | "TrpS"
+            | "Net"
+            | "NIon"
+            | "NIscr"
+            | "NTrp"
     )
 }
 
@@ -229,6 +241,9 @@ pub fn known(key: &str) -> bool {
                 | "ZWDUCor"
                 | "IAC50"
                 | "IAC95"
+                | "PAge"
+                | "CDPos"
+                | "CVarR"
         )
 }
 
@@ -237,6 +252,11 @@ mod tests {
     use super::*;
     #[test]
     fn signed_atmosphere_base_coordinates_and_markers_are_distinct() {
+        assert_eq!(number("NIon", "0"), Some(0.));
+        assert_eq!(number("NIon", "-1"), None);
+        assert_eq!(number("NIon", "1.5"), None);
+        assert_eq!(number("PAge", "-1.000"), None);
+        assert_eq!(number("CDPos", "-1.0000"), None);
         assert_eq!(number("ZWDUCor", "-1"), Some(-1.));
         assert_eq!(number("ZWDUCor", "-0.65"), Some(-0.65));
         assert_eq!(number("ZWD", "-0.2"), Some(-0.2));

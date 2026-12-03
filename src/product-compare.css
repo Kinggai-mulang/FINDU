@@ -151,6 +151,39 @@
   flex-wrap: wrap;
   gap: 4px;
 }
+.product-series-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 24px 12px 64px;
+}
+.product-series-legend-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+.product-series-legend-members,
+.product-series-legend-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+}
+.product-series-legend button {
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.product-series-legend-satellite[aria-pressed='false'] {
+  opacity: 0.4;
+  text-decoration: line-through;
+}
 .satellite-chip {
   min-width: 46px;
   padding: 1px 6px;

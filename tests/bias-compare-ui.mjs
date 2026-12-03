@@ -117,13 +117,17 @@ await page.addInitScript((payload) => {
       window.calls.push({ command, ...args });
       if (command === 'compare_biases')
         return {
-          results: payload.map((r) => ({
-            ...r,
-            name: args.request.tests[0].name,
-            orbitClasses: window.noOrbitClasses ? {} : r.orbitClasses,
-            excluded: (args.request.exclude ?? []).filter((sat) => r.satellites.includes(sat)),
-          })),
-          failures: [],
+          results: payload
+            .filter((r) => !r.satellites.every((s) => args.request.exclude.includes(s)))
+            .map((r) => ({
+              ...r,
+              name: args.request.tests[0].name,
+              orbitClasses: window.noOrbitClasses ? {} : r.orbitClasses,
+              excluded: (args.request.exclude ?? []).filter((sat) => r.satellites.includes(sat)),
+            })),
+          failures: payload
+            .filter((r) => r.satellites.every((s) => args.request.exclude.includes(s)))
+            .map((r) => ({ name: r.name, error: '剔除后没有剩余的卫星' })),
         };
       if (command === 'engine_info') return { capabilities: { product_convert: 3 } };
       if (command === 'convert_ssr_products') return { bia: 'D:/out/products.bia', directory: 'D:/out', log: '' };
@@ -169,7 +173,9 @@ assert.equal(await start.isDisabled(), false);
 
 // A second product comes from a recorded stream: the engine writes a Bias-SINEX file that joins the product.
 await page.getByRole('button', { name: '添加对比产品' }).click();
-await page.getByText('从实时录制流生成 Bias-SINEX').nth(1).click();
+await page.getByText('从实时录制流生成产品').nth(1).click();
+await page.getByRole('checkbox', { name: 'SP3 / CLK', exact: true }).last().uncheck();
+await page.getByRole('checkbox', { name: 'Bias-SINEX（可选）', exact: true }).last().check();
 const generate = page.getByRole('button', { name: '生成并加入' }).last();
 assert.equal(await generate.isDisabled(), true, 'needs a stream');
 await dropOn(
@@ -206,7 +212,9 @@ assert.deepEqual(convertCall.request, {
 });
 // A Galileo HAS recording carries its own time: no start time or bias stream, only the recording.
 await page.getByRole('button', { name: '添加对比产品' }).click();
-await page.getByText('从实时录制流生成 Bias-SINEX').nth(2).click();
+await page.getByText('从实时录制流生成产品').nth(2).click();
+await page.getByRole('checkbox', { name: 'SP3 / CLK', exact: true }).last().uncheck();
+await page.getByRole('checkbox', { name: 'Bias-SINEX（可选）', exact: true }).last().check();
 const hasGroup = page.locator('.stream-converter').last();
 await hasGroup.locator('.ant-segmented-item-label', { hasText: 'Galileo HAS' }).click();
 assert.equal(await hasGroup.getByLabel('起始时间').count(), 0);
@@ -251,7 +259,7 @@ await page
 const label = (text) =>
   page.locator('[role="tabpanel"]:visible .ant-segmented-item-label', { hasText: new RegExp('^' + text + '$') });
 const cards = () => page.locator('[role="tabpanel"]:visible [data-testid="bias-histogram"]');
-await page.getByText('各信号的总体 RMS').waitFor();
+await page.getByText('各信号的产品间差值 RMS').waitFor();
 assert.equal(await cards().count(), 1);
 await page.locator('.bias-tile-note', { hasText: '落在 ±0.1 周内' }).waitFor();
 await page.getByText('90%').first().waitFor();
@@ -260,6 +268,8 @@ assert.equal(await cards().count(), 1);
 await page.getByText(/第一频率相位偏差的小数周/).waitFor();
 await label('码偏差').click();
 assert.equal(await cards().count(), 2);
+await page.getByText(/不等于产品精度误差/).waitFor();
+assert.ok((await page.locator('.bias-tile-note', { hasText: '超阈值卫星－信号项' }).count()) > 0);
 await label('相位偏差').click();
 await page.getByText(/差值较大不能单独证明整数特性或解码有误/).waitFor();
 await label('宽巷（WL）').click();
@@ -350,12 +360,19 @@ await page.getByRole('button', { name: '恢复全部' }).click();
 await expectExclude([]);
 await page.getByText('下面的统计已剔除').waitFor({ state: 'detached' });
 assert.deepEqual(await lastExclude(), []);
+await page.getByLabel('按范围选择卫星').fill('C G');
+await page.getByRole('button', { name: /^剔\s?除$/ }).click();
+await expectExclude(['C01', 'C02', 'C06', 'C20', 'C21', 'G01', 'G02', 'G03']);
+await page.getByText('已剔除全部卫星，请在上方“卫星筛选”中恢复卫星').waitFor();
+await page.getByRole('button', { name: '恢复全部' }).click();
+await expectExclude([]);
+await page.getByRole('tab', { name: '总览' }).waitFor();
 
 await page.getByRole('tab', { name: '覆盖情况' }).click();
 await page.getByText(/只在对比产品中：G99/).waitFor();
 await page.getByText(/参考中有、对比产品缺少：R01/).waitFor();
 await page.getByRole('tab', { name: '总览' }).click();
-await page.getByText('各信号的总体 RMS').waitFor();
+await page.getByText('各信号的产品间差值 RMS').waitFor();
 await page.screenshot({ path: 'runtime/compare-ui-bias/result.png', fullPage: true });
 await page.evaluate(() => (window.noOrbitClasses = true));
 await start.click();

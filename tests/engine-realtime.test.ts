@@ -71,6 +71,28 @@ class FakeHub {
     if (cmd === 'native_snapshot') return { tasks: [], logs: [], concurrency: 2 };
     if (cmd === 'realtime_overview') return [...this.sessions.values()].map((s) => structuredClone(s.summary));
     if (cmd === 'remove_realtime') return this.sessions.delete(args.sessionId as string);
+    if (cmd === 'rename_realtime') {
+      this.sessions.get(args.sessionId as string)!.summary.label = args.label as string;
+      return;
+    }
+    if (cmd === 'pause_realtime') {
+      this.sessions.get(args.sessionId as string)!.summary.state = 'paused';
+      return;
+    }
+    if (cmd === 'resume_realtime') {
+      this.sessions.get(args.sessionId as string)!.summary.state = 'running';
+      return;
+    }
+    if (cmd === 'reset_realtime') {
+      const target = this.sessions.get(args.sessionId as string)!;
+      target.generation += 1;
+      target.history = [];
+      target.epochs = [];
+      target.ends.history = 0;
+      target.ends.epochs = 0;
+      target.summary.metrics = null;
+      return;
+    }
     if (cmd === 'realtime_deltas') {
       const requests = args.requests as {
         sessionId: string;
@@ -214,6 +236,34 @@ describe('live session ownership', () => {
 });
 
 describe('live comparison', () => {
+  it('renames detail and comparison through summaries without restarting or refetching histories', async () => {
+    hub.add('a');
+    hub.push('a', 3600);
+    const e = new WorkbenchEngine();
+    e.selectLive('a');
+    await poll(e);
+    const before = e.getSnapshot().realtime!;
+    await e.renameLive('a', 'CHC 连续 AR');
+    expect(e.getSnapshot().realtimeSessions?.[0].label).toBe('CHC 连续 AR');
+    expect(e.getSnapshot().realtime?.label).toBe('CHC 连续 AR');
+    expect(e.getSnapshot().realtime?.history).toBe(before.history);
+    expect(e.getSnapshot().realtime?.id).toBe(before.id);
+    e.setAnalysisVisible(true);
+    await e.compareLive(['a']);
+    const result = e.getSnapshot().results[0];
+    await e.renameLive('a', 'CHC 方案');
+    const renamed = e.getSnapshot().results[0];
+    expect(renamed.name).toBe('CHC 方案');
+    expect(renamed.config?.name).toBe('CHC 方案');
+    expect(renamed.id).toBe(result.id);
+    expect(renamed.runId).toBe(result.runId);
+    expect(renamed.diagnostics).toBe(result.diagnostics);
+    expect(renamed.epochs).toEqual(result.epochs);
+    const requests = hub.deltaCalls().at(-1)!.args.requests;
+    const [delta] = (await hub.invoke('realtime_deltas', { requests })) as LiveDelta[];
+    expect(delta.history.items).toHaveLength(1);
+  });
+
   it('compares six sessions incrementally, follows new epochs and rejects a seventh', async () => {
     const ids = Array.from({ length: 6 }, (_, i) => `s${i}`);
     ids.forEach((id) => {
@@ -300,5 +350,35 @@ describe('unchanged polling', () => {
     expect(e.getSnapshot().tasks).not.toBe(undefined);
     expect(e.getSnapshot().logs.some((l) => l.message === 'new log')).toBe(true);
     off();
+  });
+});
+
+describe('solver lifecycle and in-page mixed comparison', () => {
+  it('pauses, resumes, and resets a solver without losing session identity, and compares hub + standalone', async () => {
+    hub.add('hub-inst-1', 'run-hub-1');
+    hub.add('plan-opt-1', 'run-opt-1');
+    hub.push('hub-inst-1', 12);
+    hub.push('plan-opt-1', 8);
+
+    const e = new WorkbenchEngine();
+    e.selectLive('plan-opt-1');
+    await poll(e);
+    expect(e.getSnapshot().realtime?.state).toBe('running');
+    expect(e.getSnapshot().realtime?.history).toHaveLength(8);
+
+    await e.pauseLive('plan-opt-1');
+    expect(e.getSnapshot().realtime?.state).toBe('paused');
+    expect(e.getSnapshot().realtime?.history).toHaveLength(8);
+
+    await e.resumeLive('plan-opt-1');
+    expect(e.getSnapshot().realtime?.state).toBe('running');
+
+    await e.setRealtimeCompare(['hub-inst-1', 'plan-opt-1']);
+    await poll(e);
+    expect(e.getSnapshot().liveComparison?.map((r) => r.id)).toEqual(['live-hub-inst-1', 'live-plan-opt-1']);
+
+    await e.resetLive('plan-opt-1');
+    expect(e.getSnapshot().realtime?.history).toHaveLength(0);
+    expect(e.getSnapshot().liveComparison?.find((r) => r.id === 'live-hub-inst-1')?.epochs).toHaveLength(12);
   });
 });

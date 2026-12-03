@@ -129,13 +129,13 @@ fn load(input: &Path) -> Result<RealResult, String> {
                     candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")
                 ));
             }
-            candidates.pop().ok_or("目录中未找到 Log=4")?
+            candidates.pop().ok_or("目录中未找到 Log=5")?
         }
     } else {
         input.to_path_buf()
     };
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-        return Err("请选择 IPSPOS Log=4 .log 或单个结果目录".into());
+        return Err("请选择 IPSPOS Log=5 .log 或单个结果目录".into());
     }
     let metadata = fs::metadata(&path).map_err(|_| "结果日志不存在或已被移动")?;
     if metadata.len() > 256 * 1024 * 1024 {
@@ -193,10 +193,10 @@ fn load(input: &Path) -> Result<RealResult, String> {
         }
     });
     let mut r = results::read_solution(&path, reference).map_err(|e| {
-        if e.contains("Log=4 文件头") {
+        if e.contains("Log=5 文件头") || e.contains("仅支持 IPSPOS Log=5") {
             // Session folders also hold NTRIP_/PRODUCT_ status logs and console.log; only SOL_ files are results.
             format!(
-                "{} 不是 IPSPOS Log=4 结果日志（可能是状态日志或运行日志）。结果日志通常以 SOL_ 开头，也可以直接拖入会话目录",
+                "{} 不是 IPSPOS Log=5 结果日志（可能是旧版日志、状态日志或运行日志）。结果日志通常以 SOL_ 开头，也可以直接拖入会话目录",
                 path.file_name().unwrap_or_default().to_string_lossy()
             )
         } else {
@@ -258,7 +258,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("findyou-library-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("sample.log");
-        let text="# IPSPOS Log=4\n# Mode : PPP\n#Week TOW UTC X Y Z Q FloUse Ratio\n# END OF HEADER\n2438 1 20261001000000.00 6378137 0 0 5 12 -1\n";
+        let text="# IPSPOS Log=5\n# Mode : PPP\n#Week TOW UTC X Y Z Q FloUse Ratio\n# END OF HEADER\n2438 1 20261001000000.00 6378137 0 0 5 12 -1\n";
         fs::write(&path, text).unwrap();
         let library = Library::new(&root);
         let r = library.import(vec![options::display_path(&path)]).unwrap();

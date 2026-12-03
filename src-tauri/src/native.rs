@@ -177,8 +177,8 @@ impl NativeRuntime {
         if !(1..=capacity::LIMITS.postprocess_runs).contains(&concurrency) {
             return Err(format!("并发数支持 1–{}", capacity::LIMITS.postprocess_runs));
         }
-        if requests.is_empty() || requests.len() > 128 {
-            return Err("一次提交 1–128 个任务".into());
+        if requests.is_empty() || requests.len() > 256 {
+            return Err("一次提交 1–256 个任务".into());
         }
         for request in &requests {
             validate(request)?;
@@ -186,9 +186,9 @@ impl NativeRuntime {
         let mut d = self.data.lock().unwrap();
         if d.tasks.iter().filter(|t| matches!(t.status.as_str(), "queued" | "running")).count()
             + requests.len()
-            > 128
+            > 256
         {
-            return Err("最多 128 个待处理任务".into());
+            return Err("最多 256 个待处理任务".into());
         }
         if d.tasks.iter().any(|t| t.status == "running") && d.concurrency != concurrency {
             return Err("请等待当前任务结束后再改变并发数".into());
@@ -238,7 +238,7 @@ impl NativeRuntime {
                 },
             );
         }
-        while d.tasks.len() > 100 {
+        while d.tasks.len() > 256 {
             if let Some(index) =
                 d.tasks.iter().rposition(|t| !matches!(t.status.as_str(), "queued" | "running"))
             {
@@ -364,7 +364,7 @@ impl NativeRuntime {
                 self.log(id, "info", format!("真实任务完成：{} 个有效定位历元", result.epochs.len()));
             }
             Ok(None) => {
-                self.log(id, "warn", "IPSPOS 成功退出，GNSS Log 已关闭；原始文件保留，本任务没有 Log=4 曲线")
+                self.log(id, "warn", "IPSPOS 成功退出，GNSS Log 已关闭；原始文件保留，本任务没有 Log=5 曲线")
             }
             Err(e) => self.log(id, if e == "CANCELLED" { "warn" } else { "error" }, e),
         }
@@ -556,7 +556,7 @@ impl NativeRuntime {
             if options.get("GNSS_bOutputLOG").is_some_and(|v| v.eq_ignore_ascii_case("OFF") || v == "0") {
                 return Ok(None);
             }
-            return Err("IPSPOS 成功退出但没有找到 Log=4 定位输出，请检查输出配置".into());
+            return Err("IPSPOS 成功退出但没有找到 Log=5 定位输出，请检查输出配置".into());
         };
         manifest["solutionLog"] = serde_json::json!(options::display_path(&path));
         fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap())

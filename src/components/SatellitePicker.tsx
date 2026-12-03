@@ -8,10 +8,8 @@ import {
   orbitClassNames,
   setExcluded,
   toggleExcluded,
+  systemOrder,
 } from '../services/satellite-select';
-
-/** GPS first, then the systems in the order the comparison pages list them. */
-const SYSTEM_ORDER = ['G', 'E', 'C', 'R', 'J'];
 
 /**
  * Pick the satellites that are left out of the statistics. A satellite is a toggle button; whole systems and orbit
@@ -39,7 +37,7 @@ export function SatellitePicker({
   const [unknown, setUnknown] = useState<string[]>([]);
   const last = useRef<string | undefined>(undefined);
   const systems = [...new Set(satellites.map((s) => s[0]))].sort(
-    (a, b) => SYSTEM_ORDER.indexOf(a) - SYSTEM_ORDER.indexOf(b) || (a < b ? -1 : 1),
+    (a, b) => systemOrder.indexOf(a) - systemOrder.indexOf(b) || (a < b ? -1 : 1),
   );
   const off = new Set(excluded);
   const inList = excluded.filter((s) => satellites.includes(s));

@@ -102,7 +102,7 @@ console.log(
     .innerText(),
 );
 await page.locator('.ant-segmented-item-label', { hasText: /^偏\s?差$/ }).click();
-await page.getByText('各信号的总体 RMS').waitFor();
+await page.getByText('各信号的产品间差值 RMS').waitFor();
 console.log('both parts have results');
 assert.deepEqual(errors, []);
 await browser.close();
