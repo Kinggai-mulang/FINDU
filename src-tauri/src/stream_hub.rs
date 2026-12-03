@@ -5862,12 +5862,23 @@ impl StreamHub {
             return Ok(valid.into_iter().map(|p| options::display_path(&p)).collect());
         }
 
-        // Sort chronologically by filename (SOL_YYYYMMDD... sorts naturally) then mtime.
-        valid.sort_by(|a, b| {
-            let na = a.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let nb = b.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            na.cmp(&nb)
+        // Sort chronologically by first valid epoch GPS time (so rotated `*_prev_*.log` always precedes
+        // the active day's file), falling back to filename then mtime.
+        let mut keyed: Vec<(Option<f64>, String, PathBuf)> = valid
+            .drain(..)
+            .map(|p| {
+                let first_gps = first_log_gps_time(&p);
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                (first_gps, name, p)
+            })
+            .collect();
+        keyed.sort_by(|a, b| match (a.0, b.0) {
+            (Some(ta), Some(tb)) => ta.total_cmp(&tb).then_with(|| a.1.cmp(&b.1)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.1.cmp(&b.1),
         });
+        let valid: Vec<PathBuf> = keyed.into_iter().map(|(_, _, p)| p).collect();
 
         let cache_dir = self
             .config_path
@@ -5891,9 +5902,11 @@ impl StreamHub {
         use std::io::{BufRead, Write};
         let mut wrote_header = false;
         let mut epoch_lines = 0usize;
+        let mut last_gps: Option<f64> = None;
         for path in &valid {
             let file = fs::File::open(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
             let reader = std::io::BufReader::new(file);
+            let mut week_tow_idx: Option<(usize, usize)> = None;
             for line_res in reader.lines() {
                 let line = match line_res {
                     Ok(l) => l,
@@ -5905,10 +5918,23 @@ impl StreamHub {
                 }
                 let is_header = trimmed.starts_with('#') || trimmed.starts_with('%');
                 if is_header {
+                    if let Some(cols) = header_week_tow_indices(trimmed) {
+                        week_tow_idx = Some(cols);
+                    }
                     if !wrote_header {
                         writeln!(writer, "{line}").map_err(|e| e.to_string())?;
                     }
                 } else {
+                    if let Some((wi, ti)) = week_tow_idx {
+                        let Some(gps) = line_gps_time(trimmed, wi, ti) else {
+                            // Skip truncated trailing lines from an actively written live log.
+                            continue;
+                        };
+                        if last_gps.is_some_and(|prev| gps <= prev) {
+                            continue;
+                        }
+                        last_gps = Some(gps);
+                    }
                     wrote_header = true;
                     writeln!(writer, "{line}").map_err(|e| e.to_string())?;
                     epoch_lines += 1;
@@ -5923,6 +5949,24 @@ impl StreamHub {
         Ok(vec![options::display_path(&out_path)])
     }
 
+    /// Discover all solution logs in a realtime session/instance output directory and merge them chronologically.
+    pub fn prepare_live_history_log(
+        &self,
+        output_dir: String,
+        label: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let dir = PathBuf::from(output_dir.trim());
+        if !dir.is_dir() {
+            return Err("未找到该测站的解算输出目录".into());
+        }
+        let logs = crate::results::find_solution_logs(&dir);
+        if logs.is_empty() {
+            return Err("该测站尚未生成可分析的历史解算日志".into());
+        }
+        let paths: Vec<String> = logs.into_iter().map(|p| options::display_path(&p)).collect();
+        self.prepare_history_logs(paths, true, label)
+    }
+
     pub fn open_storage_root(&self, kind: &str) -> Result<OpenHubPathResult, String> {
         let dir = if kind.eq_ignore_ascii_case("raw") {
             self.daemon.raw_record_dir()
@@ -5932,6 +5976,56 @@ impl StreamHub {
         let _ = fs::create_dir_all(&dir);
         Self::reveal_path_in_os(None, &dir)
     }
+}
+
+fn header_week_tow_indices(line: &str) -> Option<(usize, usize)> {
+    let body = line.trim_start_matches(['#', '%']).trim();
+    let cols: Vec<&str> = body.split_whitespace().collect();
+    let wi = cols.iter().position(|c| *c == "Week")?;
+    let ti = cols.iter().position(|c| *c == "TOW")?;
+    Some((wi, ti))
+}
+
+fn line_gps_time(line: &str, week_idx: usize, tow_idx: usize) -> Option<f64> {
+    let need = week_idx.max(tow_idx) + 1;
+    let mut week = None;
+    let mut tow = None;
+    for (i, tok) in line.split_whitespace().enumerate() {
+        if i == week_idx {
+            week = tok.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        }
+        if i == tow_idx {
+            tow = tok.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..604800.0).contains(v));
+        }
+        if i + 1 >= need {
+            break;
+        }
+    }
+    Some(week? * 604800.0 + tow?)
+}
+
+fn first_log_gps_time(path: &Path) -> Option<f64> {
+    use std::io::BufRead;
+    let file = fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let mut cols: Option<(usize, usize)> = None;
+    for line in reader.lines().take(256).flatten() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with('%') {
+            if let Some(c) = header_week_tow_indices(trimmed) {
+                cols = Some(c);
+            }
+            continue;
+        }
+        let (wi, ti) = cols?;
+        if let Some(gps) = line_gps_time(trimmed, wi, ti) {
+            return Some(gps);
+        }
+    }
+    None
 }
 
 struct SampledOsResources {
@@ -6211,6 +6305,18 @@ pub async fn prepare_hub_history_logs(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn prepare_live_history_log(
+    output_dir: String,
+    label: Option<String>,
+    hub: tauri::State<'_, StreamHub>,
+) -> Result<Vec<String>, String> {
+    let hub_clone = hub.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || hub_clone.prepare_live_history_log(output_dir, label))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -9087,6 +9193,36 @@ mod tests {
         assert_eq!(lines[0], "# Header1");
         assert!(lines[1].starts_with("2026-11-30"));
         assert!(lines[2].starts_with("2026-12-01"));
+
+        // Rotated `_prev_` log must sort before the active same-day log and deduplicate overlapping epochs.
+        let rot_dir = hub.hub_root.join("g1").join("instances").join("i2");
+        fs::create_dir_all(&rot_dir).unwrap();
+        let prev_log = rot_dir.join("SOL_20261203_prev_120000.log");
+        let cur_log = rot_dir.join("SOL_20261203.log");
+        let hdr = "# Program: IPSPOS Log=5\n#Week TOW UTC X Y Z Q\n# END OF HEADER\n";
+        fs::write(
+            &prev_log,
+            format!(
+                "{hdr}2438 100 20261203000140.00 6378137 0 0 7\n2438 101 20261203000141.00 6378137 0 0 7\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &cur_log,
+            format!(
+                "{hdr}2438 101 20261203000141.00 6378137 0 0 7\n2438 102 20261203000142.00 6378137 0 0 7\n"
+            ),
+        )
+        .unwrap();
+        let live_merged =
+            hub.prepare_live_history_log(rot_dir.to_string_lossy().into(), Some("ALIC".into())).unwrap();
+        assert_eq!(live_merged.len(), 1);
+        let live_txt = fs::read_to_string(&live_merged[0]).unwrap();
+        let data_lines: Vec<&str> = live_txt.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(data_lines.len(), 3);
+        assert!(data_lines[0].starts_with("2438 100 "));
+        assert!(data_lines[1].starts_with("2438 101 "));
+        assert!(data_lines[2].starts_with("2438 102 "));
 
         let _ = fs::remove_dir_all(&dir);
     }

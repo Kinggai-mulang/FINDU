@@ -76,7 +76,11 @@ type Settings = {
 };
 type Meta = { name?: string; group?: string };
 const utcValue = (value: number) => (Number.isFinite(value) ? new Date(value).toISOString().slice(0, 23) : '');
-const parseUtc = (s: string) => (s ? Date.parse(s + 'Z') : undefined);
+const parseUtc = (s: string) => {
+  if (!s) return undefined;
+  const ms = Date.parse(s + 'Z');
+  return Number.isFinite(ms) ? ms : undefined;
+};
 const time = (s: string | undefined | null) => (s ? s.replace('T', ' ').replace('Z', '') : '—');
 function Analysis({
   selected,

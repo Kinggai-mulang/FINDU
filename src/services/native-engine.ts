@@ -47,10 +47,18 @@ type DeltaRequest = { sessionId: string; cursor?: LiveCursor; withLogs: boolean 
  *   for the session shown in the monitor and for sessions in a live comparison;
  * - every snapshot slice keeps its identity until it changes, so `useEngine` subscribers re-render only then.
  */
+export const defaultPostprocessConcurrency = () => {
+  const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 0;
+  if (Number.isFinite(cores) && cores >= 1) {
+    return Math.max(1, Math.min(capacity.postprocessRuns, Math.floor(cores)));
+  }
+  return Math.min(capacity.postprocessRuns, 8);
+};
+
 export class WorkbenchEngine {
   private listeners = new Set<() => void>();
   private snapshot: WorkbenchSnapshot = { tasks: [], results: [], logs: [] };
-  private native: NativeSnapshot = { tasks: [], logs: [], concurrency: 2 };
+  private native: NativeSnapshot = { tasks: [], logs: [], concurrency: defaultPostprocessConcurrency() };
   private results = new Map<string, ResultSet>();
   private timer?: ReturnType<typeof setInterval>;
   private polling = false;
@@ -518,6 +526,11 @@ export class WorkbenchEngine {
       paths,
       mergeIntoOne,
       mergedName: mergedName ?? null,
+    });
+  prepareLiveHistoryLog = (outputDir: string, label?: string) =>
+    invoke<string[]>('prepare_live_history_log', {
+      outputDir,
+      label: label ?? null,
     });
   openHubStorageRoot = (kind: 'raw' | 'hub') => invoke<OpenHubPathResult>('open_hub_storage_root', { kind });
   testHubStreamConnection = (input: HubStreamTestInput) => invoke<string>('test_hub_stream_connection', { input });

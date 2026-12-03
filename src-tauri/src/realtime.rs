@@ -22,6 +22,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+const LIVE_BUFFER_EPOCHS: usize = 3600;
+/// Tail window read on initial attach to an already-large solution log (4 MiB comfortably holds >3600 Log=5 rows).
+const LIVE_SOL_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum consecutive 1 MiB reads per poll tick when catching up to EOF.
+const LIVE_CATCHUP_CHUNKS: usize = 8;
+
 const KEYS: &[&str] = &[
     "GNSS_PMode",
     "GNSS_RoveSampleTime",
@@ -859,13 +865,14 @@ impl RealtimeRuntime {
                     parser.origin = prev_origin;
                     if let Some(p) = &log_path {
                         self.data.lock().unwrap().log_path = Some(options::display_path(p));
-                        if let Some((seed_path, seed_offset)) = initial_sol.take() {
-                            if seed_offset > 0 && p == &seed_path {
-                                if let Ok(headers) = solution_tail.seed_at(p, seed_offset) {
-                                    for h in headers {
-                                        let _ = parser.line(&h);
-                                    }
-                                }
+                        let min_offset = initial_sol
+                            .take()
+                            .filter(|(seed_path, _)| p == seed_path)
+                            .map(|(_, offset)| offset)
+                            .unwrap_or(0);
+                        if let Ok(headers) = solution_tail.seed_tail(p, min_offset, LIVE_SOL_TAIL_BYTES) {
+                            for h in headers {
+                                let _ = parser.line(&h);
                             }
                         }
                     }
@@ -902,43 +909,69 @@ impl RealtimeRuntime {
 
             if let Some(path) = &log_path {
                 if path.is_file() {
-                    if let Ok((reset, lines)) = solution_tail.read(path) {
+                    let mut batch_history = Vec::new();
+                    let mut batch_epochs = Vec::new();
+                    let mut parse_errors = Vec::new();
+                    for _ in 0..LIVE_CATCHUP_CHUNKS {
+                        let Ok((reset, lines)) = solution_tail.read(path) else {
+                            break;
+                        };
                         if reset {
                             let prev_origin =
                                 applied_cfg_origin.or_else(|| self.data.lock().unwrap().reference_xyz);
                             parser = LiveLog::default();
                             parser.origin = prev_origin;
                         }
+                        if lines.is_empty() {
+                            break;
+                        }
+                        let chunk_had_many = lines.len() >= 1000;
                         for line in lines {
                             match parser.line(&line) {
                                 Ok(Some((epoch, metrics))) => {
-                                    let mut d = self.data.lock().unwrap();
-                                    d.log_version = parser.header.version.unwrap_or(5);
-                                    d.metrics = metrics.clone();
-                                    d.parse_error = None;
-                                    d.log_updated_at = Some(Utc::now().to_rfc3339());
-                                    d.history.push(metrics);
-                                    d.ends.history += 1;
-                                    d.received_epochs += 1;
-                                    if d.history.len() > 3600 {
-                                        d.history.remove(0);
-                                    }
+                                    batch_history.push(metrics);
                                     if let Some(e) = epoch {
-                                        d.epochs.push(e);
-                                        d.ends.epochs += 1;
-                                        if d.epochs.len() > 3600 {
-                                            d.epochs.remove(0);
-                                        }
+                                        batch_epochs.push(e);
                                     }
-                                    d.reference_xyz = parser.origin;
                                 }
                                 Err(e) => {
-                                    self.data.lock().unwrap().parse_error = Some(e.clone());
-                                    self.log(e);
+                                    parse_errors.push(e);
                                 }
                                 _ => {}
                             }
                         }
+                        if !chunk_had_many {
+                            break;
+                        }
+                    }
+                    if !batch_history.is_empty() {
+                        let mut d = self.data.lock().unwrap();
+                        d.log_version = parser.header.version.unwrap_or(5);
+                        d.metrics = batch_history.last().cloned().unwrap_or(Value::Null);
+                        d.parse_error = None;
+                        d.log_updated_at = Some(Utc::now().to_rfc3339());
+                        let hist_count = batch_history.len() as u64;
+                        d.history.extend(batch_history);
+                        d.ends.history += hist_count;
+                        d.received_epochs += hist_count;
+                        if d.history.len() > LIVE_BUFFER_EPOCHS {
+                            let excess = d.history.len() - LIVE_BUFFER_EPOCHS;
+                            d.history.drain(..excess);
+                        }
+                        if !batch_epochs.is_empty() {
+                            let ep_count = batch_epochs.len() as u64;
+                            d.epochs.extend(batch_epochs);
+                            d.ends.epochs += ep_count;
+                            if d.epochs.len() > LIVE_BUFFER_EPOCHS {
+                                let excess = d.epochs.len() - LIVE_BUFFER_EPOCHS;
+                                d.epochs.drain(..excess);
+                            }
+                        }
+                        d.reference_xyz = parser.origin;
+                    }
+                    for e in parse_errors {
+                        self.data.lock().unwrap().parse_error = Some(e.clone());
+                        self.log(e);
                     }
                 }
             }

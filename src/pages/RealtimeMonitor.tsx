@@ -42,6 +42,7 @@ import {
 } from 'antd';
 import {
   CaretRightOutlined,
+  HistoryOutlined,
   LeftOutlined,
   PauseOutlined,
   ReloadOutlined,
@@ -113,6 +114,7 @@ export default function RealtimeMonitor({
   submitting = false,
   builtinAntenna = false,
   onOpenHub,
+  onResults,
   chartView,
   onChartViewChange,
   embedded = false,
@@ -134,6 +136,7 @@ export default function RealtimeMonitor({
   submitting?: boolean;
   builtinAntenna?: boolean;
   onOpenHub?: () => void;
+  onResults?: (ids: string[]) => void;
   chartView?: RealtimeChartView;
   onChartViewChange?: Dispatch<SetStateAction<RealtimeChartView>>;
   embedded?: boolean;
@@ -255,6 +258,34 @@ export default function RealtimeMonitor({
   const isPaused = live?.state === 'paused';
   const active = !!live && ['starting', 'running', 'paused', 'stopping'].includes(live.state);
   const heartbeat = live?.heartbeat;
+  const [openingHistory, setOpeningHistory] = useState(false);
+  const openFullHistory = async () => {
+    if (!isDesktop()) {
+      message.info('请使用桌面客户端查看完整历史解算日志');
+      return;
+    }
+    const dir = live?.outputDir?.trim();
+    if (!dir) {
+      message.info('当前测站尚未生成解算日志目录');
+      return;
+    }
+    setOpeningHistory(true);
+    try {
+      const mergedLabel = live?.station || live?.label || label || undefined;
+      const prepared = await workbenchEngine.prepareLiveHistoryLog(dir, mergedLabel);
+      const ids = await workbenchEngine.importResults(prepared);
+      if (!ids.length) {
+        message.warning('历史日志中未解析出有效定位历元');
+        return;
+      }
+      message.success(`已载入 ${live?.label || live?.station || '当前测站'} 完整历史日志并跳转至分析对比`);
+      onResults?.(ids);
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      setOpeningHistory(false);
+    }
+  };
   const mainStream = heartbeat?.streams?.find((s) => s.role === 'PRODUCT' || s.role === 'PROD');
   const stoppedWaitEndpoints = useMemo(
     () =>
@@ -1808,6 +1839,18 @@ export default function RealtimeMonitor({
                                   ? '日志已发现，等待首个完整历元'
                                   : '尚未发现历元日志'}
                             </Tag>
+                            {isDesktop() && onResults && live?.outputDir && (
+                              <Tooltip title="自动合并该测站全部历史 SOL.log，一键跳转到「分析对比」查看全时段曲线与精度统计">
+                                <Button
+                                  size="small"
+                                  icon={<HistoryOutlined />}
+                                  loading={openingHistory}
+                                  onClick={() => void openFullHistory()}
+                                >
+                                  完整历史分析
+                                </Button>
+                              </Tooltip>
+                            )}
                             <SolutionTag value={metrics?.solution} />
                           </Space>
                         }

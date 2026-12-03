@@ -100,6 +100,12 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub fn default_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, capacity::LIMITS.postprocess_runs))
+        .unwrap_or(8.min(capacity::LIMITS.postprocess_runs))
+}
+
 impl NativeRuntime {
     pub fn new(engine_dir: PathBuf, default_root: PathBuf) -> Self {
         Self {
@@ -109,7 +115,7 @@ impl NativeRuntime {
                 results: HashMap::new(),
                 cancel: HashMap::new(),
                 seq: 0,
-                concurrency: 2,
+                concurrency: default_concurrency(),
             })),
             engine_dir,
             default_root,

@@ -1494,6 +1494,7 @@ export default function RealtimeWorkspace({
         stationNav={stationNav}
         builtinAntenna={builtinAntenna}
         onOpenHub={onOpenHub}
+        onResults={onResults}
         key={focusKey}
         chartView={focusKey !== '__new__' ? hubChartView : undefined}
         onChartViewChange={focusKey !== '__new__' ? setHubChartView : undefined}

@@ -83,6 +83,58 @@ impl LineTail {
         Ok(headers)
     }
 
+    /// Seeds the tail near the end of an existing log file (at `max(min_offset, len - max_tail_bytes)`),
+    /// aligning to the next line boundary when skipping past `min_offset`, and returns the leading `#` header lines.
+    pub fn seed_tail(
+        &mut self,
+        path: &Path,
+        min_offset: u64,
+        max_tail_bytes: u64,
+    ) -> Result<Vec<String>, String> {
+        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        let floor = min_offset.min(len);
+        let tail_start = len.saturating_sub(max_tail_bytes);
+        let raw_start = floor.max(tail_start);
+        if raw_start == 0 {
+            return Ok(Vec::new());
+        }
+        let mut prefix = vec![0; len.min(64) as usize];
+        f.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+        let head_len = len.min(65536) as usize;
+        f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let mut head_bytes = vec![0; head_len];
+        f.read_exact(&mut head_bytes).map_err(|e| e.to_string())?;
+        let mut headers = Vec::new();
+        for line in String::from_utf8_lossy(&head_bytes).lines() {
+            if !line.starts_with('#') {
+                break;
+            }
+            headers.push(line.to_string());
+        }
+        let start = if raw_start > floor {
+            f.seek(SeekFrom::Start(raw_start)).map_err(|e| e.to_string())?;
+            let probe_len = 4096.min((len - raw_start) as usize);
+            let mut probe = vec![0; probe_len];
+            if f.read_exact(&mut probe).is_ok() {
+                probe.iter().position(|b| *b == b'\n').map(|i| raw_start + i as u64 + 1).unwrap_or(raw_start)
+            } else {
+                raw_start
+            }
+        } else {
+            raw_start
+        };
+        let anchor_len = start.min(64) as usize;
+        f.seek(SeekFrom::Start(start - anchor_len as u64)).map_err(|e| e.to_string())?;
+        let mut anchor = vec![0; anchor_len];
+        f.read_exact(&mut anchor).map_err(|e| e.to_string())?;
+        self.offset = start;
+        self.prefix = prefix;
+        self.anchor = anchor;
+        self.pending.clear();
+        Ok(headers)
+    }
+
     /// Position the tail near the end of an existing rolling text log on initial attach.
     pub fn seek_tail(&mut self, path: &Path, max_tail_bytes: u64) {
         let Ok(mut f) = fs::File::open(path) else { return };
@@ -209,6 +261,38 @@ mod tests {
         let (reset, lines) = t.read(&p).unwrap();
         assert!(!reset);
         assert_eq!(lines, vec!["2438 2 20261201000002.00 6378137 0 0 4"]);
+        fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn seed_tail_jumps_near_eof_preserving_headers_and_floor() {
+        let p = std::env::temp_dir().join(format!("tail-seed-tail-{}", uuid::Uuid::new_v4()));
+        let mut content = String::from("# Program: IPSPOS Log=5\n#Week TOW UTC X Y Z Q\n# END OF HEADER\n");
+        for i in 1..=200 {
+            content.push_str(&format!("2438 {i} 2026120100{:02}{:02}.00 6378137 0 0 7\n", i / 60, i % 60));
+        }
+        fs::write(&p, &content).unwrap();
+
+        // Jump to last 300 bytes -> skips early lines, lands on clean line boundary, keeps latest lines and headers.
+        let mut t = LineTail::default();
+        let headers = t.seed_tail(&p, 0, 300).unwrap();
+        assert_eq!(headers.len(), 3);
+        let (reset, lines) = t.read(&p).unwrap();
+        assert!(!reset);
+        assert!(!lines.is_empty() && lines.len() < 20);
+        assert!(lines.last().unwrap().starts_with("2438 200 "));
+        assert!(lines.first().unwrap().starts_with("2438 "));
+
+        // Respect min_offset floor when min_offset is closer to EOF than max_tail_bytes.
+        let last_line = "2438 200 20261201000320.00 6378137 0 0 7\n";
+        let floor = (content.len() - last_line.len()) as u64;
+        let mut t2 = LineTail::default();
+        let headers2 = t2.seed_tail(&p, floor, 10_000).unwrap();
+        assert_eq!(headers2.len(), 3);
+        let (reset2, lines2) = t2.read(&p).unwrap();
+        assert!(!reset2);
+        assert_eq!(lines2.len(), 1);
+        assert!(lines2[0].starts_with("2438 200 "));
+
         fs::remove_file(p).unwrap();
     }
     #[test]

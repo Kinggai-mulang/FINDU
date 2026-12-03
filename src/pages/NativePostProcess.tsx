@@ -19,7 +19,7 @@ import {
 } from 'antd';
 import { PlayCircleOutlined, UploadOutlined, DownloadOutlined } from '@ant-design/icons';
 import type { EngineInfo, OptDocument, Task } from '../../contracts';
-import { useEngine, workbenchEngine } from '../services/native-engine';
+import { defaultPostprocessConcurrency, useEngine, workbenchEngine } from '../services/native-engine';
 import { BATCH_SYNC_SWITCH_KEYS, parseOpt, patchOpt, syncBatchOptSwitches } from '../services/options';
 import { batchSummaryCsv, buildBatchSummaryRows, type BatchSummaryRow } from '../services/batch-summary';
 import {
@@ -80,7 +80,7 @@ export default function NativePostProcess({
   const [output, setOutput] = useState('');
   const [mode, setMode] = useState<'post' | 'replay'>('post');
   const [speed, setSpeed] = useState(3600);
-  const [concurrency, setConcurrency] = useState(2);
+  const [concurrency, setConcurrency] = useState(defaultPostprocessConcurrency);
   const [busy, setBusy] = useState(false);
   const [info, setInfo] = useState<EngineInfo>();
   const [error, setError] = useState('');

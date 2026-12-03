@@ -141,7 +141,7 @@ export default function IntroGuide({
             <img src={mark} alt="FINDU" />
             <span className="intro-brand-name">FINDU · v{version}</span>
             <span className="intro-team-badge">
-              <CompassOutlined /> 武汉大学 PLANET 团队
+              <CompassOutlined /> 寻度 · 于毫厘之间，寻定位之度
             </span>
             <Tag color={isDesktop() && engineInfo?.available ? 'success' : 'default'}>
               {isDesktop() && engineInfo?.available ? `IPSPOS 引擎 ${engineInfo.version} 就绪` : '桌面全功能工作台'}
@@ -265,7 +265,7 @@ export default function IntroGuide({
       <footer className="intro-footer">
         <div className="intro-pillars">
           <RocketOutlined style={{ color: 'var(--accent-green)' }} />
-          <strong>武汉大学 PLANET 团队</strong>
+          <strong>寻度 · FINDU</strong>
           <span>·</span>
           <span>收算分离单流扇出</span>
           <span>·</span>

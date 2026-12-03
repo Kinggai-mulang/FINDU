@@ -372,6 +372,7 @@ fn main() {
             stream_hub::hub_storage_overview,
             stream_hub::maintain_hub_storage,
             stream_hub::prepare_hub_history_logs,
+            stream_hub::prepare_live_history_log,
             stream_hub::open_hub_storage_root,
             stream_hub::check_hub_solver_streams,
             stream_hub::check_live_request_streams,

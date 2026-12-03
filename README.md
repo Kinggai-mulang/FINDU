@@ -2,9 +2,9 @@
 
 <img src="resources/mark.png" width="96" alt="FINDU" />
 
-# FINDU
+# FINDU（寻度）
 
-**让每次定位，有据可循**
+**于毫厘之间，寻定位之度 · 让每次定位，有据可循**
 
 **面向 PPP · PPP-AR · PPP-RTK · RTK 的新一代 Windows / Linux 跨平台 GNSS 精密定位工作台**
 
@@ -21,13 +21,13 @@
   <img src="docs/assets/01-globe-overview.png" alt="FINDU 3D 昼夜地球与全球集群实时态势总览" width="100%" />
 </p>
 
-**FINDU** 是由武汉大学 PLANET 团队打造的桌面级全功能 GNSS 精密定位与评估工作台，将 **多源实时流接入、3D 全球态势监控、多站集群解算、自动精密产品配齐、批量后处理、产品核查与百万历元可视化深度诊断** 融为一体。
+**FINDU（寻度）** 是一款桌面级全功能 GNSS 精密定位与评估工作台——取意“众里寻他千百度”与“于毫厘之间，寻定位之度”，将 **多源实时流接入、3D 全球态势监控、多站集群解算、自动精密产品配齐、批量后处理、产品核查与百万历元可视化深度诊断** 融为一体。
 
 - **全频多系统解算**：全面支持 **GPS · BDS (BD2/BD3) · Galileo · GLONASS · QZSS**，覆盖 **SPP、PPP、PPP-AR、PPP-RTK、RTK** 全模式。
 - **多源高精度增强服务**：原生适配 **IGS / WHU / 商业 RTCM3 SSR**、**Galileo HAS**、**北斗三号 PPP-B2b**、**QZSS CLAS** 与 **区域大气格网（RTCM 4073）**。
 - **开箱即用、零环境依赖**：内嵌独立高性能 **IPSPOS / IPSClient** 引擎与精简 Python 产品工具运行时，**无需另装 Python、MATLAB 或 Docker**。
 
-> 当前版本 **v0.11.11**（Windows x64 / Linux x64 同步发布），内置同源引擎 **IPSPOS BetaV0.628**（含内置卫星/接收机天线表与多站因果大气历史缓存）。本仓库不包含 IPSPOS 解算算法源码，仅包含 FINDU 应用本体与引擎二进制及哈希清单（见 [引擎说明](docs/ENGINE-UPDATE.md)）。
+> 当前版本 **v0.12.0**（Windows x64 / Linux x64 同步发布），内置同源引擎 **IPSPOS BetaV0.628**（含内置卫星/接收机天线表与多站因果大气历史缓存）。本仓库不包含 IPSPOS 解算算法源码，仅包含 FINDU 应用本体与引擎二进制及哈希清单（见 [引擎说明](docs/ENGINE-UPDATE.md)）。
 
 ---
 
@@ -113,9 +113,9 @@ BNC 风格 **收算分离架构**：同一观测流、SSR 轨钟流、星历流�
 
 ## 下载与运行
 
-1. 打开 **[最新发布页 (v0.11.11)](https://github.com/Kinggai-mulang/FINDU/releases/latest)**，下载对应系统的便携压缩包：
-   - Windows x64：`FINDU-0.11.11-windows-x64.zip`
-   - Linux x64：`FINDU-0.11.11-linux-x64.tar.gz`
+1. 打开 **[最新发布页 (v0.12.0)](https://github.com/Kinggai-mulang/FINDU/releases/latest)**，下载对应系统的便携压缩包：
+   - Windows x64：`FINDU-0.12.0-windows-x64.zip`
+   - Linux x64：`FINDU-0.12.0-linux-x64.tar.gz`
 2. 完整解压到可写目录（请保留 `engine`、`product-tools`、`product-runtime` 等同级目录，不要单独拷走可执行文件）：
    - **Windows**：双击 `FINDU.exe`（需要系统已装 Microsoft Edge WebView2 Runtime 与 VC++ 2015–2022 x64 运行库）。
    - **Linux**（x86_64，glibc 2.35+，Ubuntu 22.04 及兼容环境）：
@@ -123,8 +123,8 @@ BNC 风格 **收算分离架构**：同一观测流、SSR 轨钟流、星历流�
 ```bash
 sudo apt-get update
 sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 librsvg2-2 xdg-utils curl gzip
-tar -xzf FINDU-0.11.11-linux-x64.tar.gz
-cd FINDU-0.11.11-linux-x64 && ./FINDU
+tar -xzf FINDU-0.12.0-linux-x64.tar.gz
+cd FINDU-0.12.0-linux-x64 && ./FINDU
 ```
 
 > 建议在 Linux 原生文件系统中解压 Linux 包以保留执行权限与符号链接；无图形界面的 Linux 服务器也可直接调用包内 `engine/IPSPOS` 与 `engine/IPSClient`。
@@ -153,7 +153,7 @@ pnpm desktop:package:native
 ```
 
 - 引擎更换与双平台清单校验规则见 [docs/ENGINE-UPDATE.md](docs/ENGINE-UPDATE.md)。
-- 最新回归验证记录见 [docs/VALIDATION-0.11.11.md](docs/VALIDATION-0.11.11.md)。
+- 最新回归验证记录见 [docs/VALIDATION-0.12.0.md](docs/VALIDATION-0.12.0.md)。
 
 ---
 

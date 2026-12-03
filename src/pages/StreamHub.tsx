@@ -1889,6 +1889,12 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                   const uiCpuPct = Number((sys?.uiCpuPercent ?? 0).toFixed(1));
                   const sysCpuPct = Math.round(sys?.cpuPercent ?? 0);
                   const sysMemPct = Math.round(sys?.memPercent ?? 0);
+                  const estStations = totals?.runningInstances || totals?.totalInstances || 0;
+                  const estStreams = totals?.onlineStreams || totals?.totalStreams || hub?.streams.length || 0;
+                  const estEngineCapBytes = (80 + estStreams * 0.5 + estStations * 2.2) * 1_048_576;
+                  const estUiCapBytes =
+                    (180 + Math.min(estStations, 7) * 20 + estStations * 0.8 + estStreams * 0.3) * 1_048_576;
+                  const estTotalCapBytes = estEngineCapBytes + estUiCapBytes;
                   return (
                     <div className="hub-sys-strip" aria-label="程序资源与数据存储占用">
                       <Tooltip
@@ -1920,6 +1926,10 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                             <div>FINDU 合计：{formatBytes(appMemBytes)}</div>
                             <div>IPSClient 引擎：{formatBytes(engineMemBytes)}</div>
                             <div>FINDU 主进程：{formatBytes(uiMemBytes)}</div>
+                            <div style={{ marginTop: 4, color: '#8cc2ff' }}>
+                              理论上限参考：约 {formatBytes(estTotalCapBytes)}（{estStations} 站 · {estStreams}{' '}
+                              流稳态估算，不含分析页大日志）
+                            </div>
                             <div style={{ marginTop: 4, opacity: 0.78 }}>
                               整机参考：{formatBytes(sys?.memUsedBytes ?? 0)} / {formatBytes(sys?.memTotalBytes ?? 0)} (
                               {sysMemPct}%)
