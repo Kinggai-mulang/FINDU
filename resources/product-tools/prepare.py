@@ -173,21 +173,23 @@ def write_opt(plan_value, directory, files):
     if any(any(v in p for v in (';', '\n', '\r')) for p in paths):
         raise ValueError('IPSPOS 配置路径不能包含分号或换行')
     # RINEX/RTCM formats are identified by IPSPOS from file contents/extensions.
-    values = dict(GNSS_PMode='3' if settings['motion'] == 'static' else '2',
+    values = dict(GNSS_PMode='2',
+                  GNSS_Dynamics='STATIC' if settings['motion'] == 'static' else 'DEFAULT',
+                  GNSS_ObsQuality='DEFAULT', GNSS_Domain='DEFAULT', GNSS_Environment='DEFAULT',
                   GNSS_SatSYS='|'.join({'G': 'SYSGPS', 'E': 'SYSGAL', 'C': 'SYSBDS', 'R': 'SYSGLO', 'J': 'SYSQZS'}[s] for s in settings['systems']),
                   GNSS_ARMode='2' if settings['mode'] == 'ar' else '0',
-                  GNSS_bUsePPPAntenna='ON' if files.get('atx') else 'OFF', GNSS_FilePath=str(work), GNSS_RoveFile=str(rover),
+                  GNSS_bUsePPPAntenna='ON', GNSS_FilePath=str(work), GNSS_RoveFile=str(rover),
                   GNSS_NaviFile=str(files.get('nav', '')), GNSS_SP3File=str(files['sp3']), GNSS_CLKFile=str(files['clk']),
                   GNSS_BIAFile=str(files.get('bia', '')), GNSS_ATXFile=str(files.get('atx', '')), GNSS_RefFile='',
-                  GNSS_SSRFile='', GNSS_BIASFile='', GNSS_BaseFile='', GNSS_ProductType='SSR',
-                  GNSS_bOutputAccuracy='OFF', GNSS_bOutputULog='OFF')
+                  GNSS_ProductFile='', GNSS_BIASFile='', GNSS_BaseFile='', GNSS_ProductType='SSR',
+                  GNSS_bOutputLOG='ON', GNSS_bOutputNMEA='OFF', GNSS_bOutputULog='OFF')
     interval = observation['interval_s']
     if not interval or interval <= 0:
         raise ValueError('无法可靠识别观测采样间隔，暂不生成可运行配置')
     values['GNSS_RoveSampleTime'] = f'{interval:g}'
     lines = ['# 由 gnss-product-download 生成；原始观测和模板未修改。\n',
              f'# 产品方案：{directory.name}；{settings["motion"]}；PPP-{settings["mode"].upper()}。\n',
-             '# 其余算法参数继承指定模板；未提供独立真值，关闭精度统计；未自动执行解算。\n']
+             '# 其余算法参数继承 FINDU 1.0 模板（IPSPOS BetaV0.632）；默认输出 Log=5，未自动执行解算。\n']
     seen = set()
     for line in source.splitlines(True):
         m = re.match(r'\s*(GNSS_\w+)\s*=', line)
@@ -261,7 +263,7 @@ def fetch(args):
         for candidate in choice['candidates']:
             (output / candidate['id'] / 'IPSPOS.opt').unlink(missing_ok=True)
     transfer = Transfer(value['settings']['cache'], value['settings']['local_roots'], value['sources']['root'], args.offline, args.timeout, args.attempts)
-    mirror_health = transfer.probe_mirrors(timeout=min(3.5, args.timeout))
+    mirror_health = transfer.probe_mirrors(timeout=min(5.0, args.timeout))
     fresh_sources = Sources(value['repo'], value['sources']['root'])
     for t in value['tasks'].values():
         if t.get('kind') != 'atx' and t.get('dtype') and t.get('day'):

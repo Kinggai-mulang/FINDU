@@ -35,6 +35,7 @@ impl RuntimePaths {
             "downloads",
             "cache/products",
             "postprocess",
+            "lab",
             "realtime",
             "cache/webview",
             "cache/temp",

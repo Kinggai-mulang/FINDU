@@ -1,23 +1,18 @@
-# FINDU independent PPP configuration template
+# FINDU 1.0 post-processing configuration template (IPSPOS BetaV0.629+)
 # 1. GNSS solver options.
-GNSS_PMode = 3; # 0: read-only observation decoding; no positioning solver.
-GNSS_SatSYS = SYSGPS|SYSGAL|SYSBDS;
+GNSS_PMode = 2; # 1=SPP, 2=PPP, 3=PPP-RTK, 5=RTD, 6=RTK
+GNSS_SatSYS = SYSGPS|SYSGAL|SYSBDS|SYSQZS;
 GNSS_ExcludedPrn = ;
-
-# PPP-AR publishes validated fixed snapshots; qualified HOLD constraints may update the filter.
-GNSS_ARMode = 2;
-GNSS_DCBFile = ;
-GNSS_bUseDCB = OFF;
-GNSS_DCBMaxHoldDays = 15;
+GNSS_ARMode = 2; # 0=OFF, 1=INST, 2=CONT, 3=HOLD
 GNSS_RoveSampleTime = 30.0;
 
-# Observation weighting is selected in InitCGNSSOption; opt does not override it.
-# The following troposphere settings are retained for this post-processing dataset.
-GNSS_PPP_ISDV_ZWD2 = 0.0225;
-GNSS_PPP_PNSD_ZWD2 = 1.8e-12;
-GNSS_PPP_PNSD_Amb2 = 1e-12;
+# 4-dimension solver environment profiles (all enum stops supported).
+GNSS_ObsQuality = DEFAULT;
+GNSS_Dynamics = DEFAULT;
+GNSS_Domain = DEFAULT;
+GNSS_Environment = DEFAULT;
 
-# 2. Post-processing files.
+# 2. Input files (leave GNSS_ATXFile empty to use engine built-in antenna table).
 GNSS_FilePath = ;
 GNSS_RoveFile = ;
 GNSS_NaviFile = ;
@@ -27,10 +22,7 @@ GNSS_BIAFile = ;
 GNSS_ATXFile = ;
 GNSS_RefFile = ;
 
-# 3. 后处理结果输出；关闭某项时不会创建对应文件。
-GNSS_bOutputNMEA = ON;
-GNSS_bOutputLOG = ON; # Unified PPP/RTK Log=4.
+# 3. Result outputs (Log=5 enabled by default; enable NMEA/ULog in Advanced).
+GNSS_bOutputLOG = ON;
+GNSS_bOutputNMEA = OFF;
 GNSS_bOutputULog = OFF;
-GNSS_bOutputAccuracy = OFF;
-GNSS_ULogLevel = DEBUG;
-GNSS_ULogFileFilter = CPPPoint.c,CPPPIAR.c,PreciseProduct.c,main.c;

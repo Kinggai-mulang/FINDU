@@ -152,14 +152,19 @@ export function stationDotColor(inst: HubInstanceRuntimeView, highlightGroupId?:
   if (inst.state === 'error') return globePalette.dotError;
   if (inst.state === 'starting') return globePalette.dotConnecting;
   if (inst.solution === 'FIX' || inst.solution === 'HOLD') return globePalette.dotFix;
-  return globePalette.dotFloat;
+  if (inst.solution === 'FLOAT') return globePalette.dotFloat;
+  // Running but NONE / SPP indicates product or solver degradation -> amber warning.
+  return globePalette.dotConnecting;
 }
 
 export function stationPillMeta(inst: HubInstanceRuntimeView): { cls: string; text: string } {
-  if (!inst.enabled || inst.state === 'idle') return { cls: 'none', text: '待启动' };
-  if (inst.state === 'error') return { cls: 'error', text: '连接异常' };
+  if (!inst.enabled || inst.state === 'idle') return { cls: 'none', text: '未开启' };
+  if (inst.state === 'error') return { cls: 'error', text: '断流异常' };
   if (inst.state === 'starting') {
     return { cls: 'starting', text: inst.waitReason?.includes('STOPPED') ? '等待开启流' : '建连等待' };
+  }
+  if (inst.solution === 'NONE' || inst.solution === 'SPP') {
+    return { cls: 'warn', text: inst.solution };
   }
   return { cls: inst.solution.toLowerCase(), text: inst.solution };
 }
@@ -1485,17 +1490,17 @@ export default function DayNightGlobe({
               <i style={{ background: globePalette.dotFix }} />
               固定解
             </span>
-            <span>
+            <span title="含码解 (CODE)、FLOAT 与 FLOFIX">
               <i style={{ background: globePalette.dotFloat }} />
-              解算中
+              浮点解
             </span>
-            <span>
+            <span title="刚启动/建连等待、无解 (NONE) 或单点解 (SPP)">
               <i style={{ background: globePalette.dotConnecting }} />
-              建连等待
+              警告
             </span>
-            <span>
+            <span title="数据断流或引擎报错，无法解算">
               <i style={{ background: globePalette.dotError }} />
-              连接异常
+              断流异常
             </span>
             <span>
               <i style={{ background: globePalette.dotIdle }} />

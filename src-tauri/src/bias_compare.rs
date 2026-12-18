@@ -1,10 +1,14 @@
 //! Observable-specific bias (OSB / DSB) comparison between Bias-SINEX products: one reference against any number of
 //! test products. Pure file analysis. Absolute biases depend on a datum, so every comparison removes the common offset
 //! of each constellation and signal at each epoch (circularly for phase) before the numbers are reported.
-use crate::product_compare::{days_from_civil, orbit_classes, read_clocks, Outcome};
+use crate::product_compare::{
+    days_from_civil, orbit_classes, read_clocks, read_radial_offsets, sisre_weights, Outcome,
+};
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 const C: f64 = 299_792_458.0;
@@ -139,12 +143,22 @@ fn parse_bia(text: &str, into: &mut Biases) -> Result<(), String> {
 
 fn read(path: &str) -> Result<String, String> {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".gz") || lower.ends_with(".z") {
-        return Err(format!("{path}：请先解压 .gz / .Z 文件"));
+    if lower.ends_with(".z") {
+        return Err(format!("{path}：请先解压 .Z 文件"));
     }
     let meta = fs::metadata(Path::new(path)).map_err(|_| format!("找不到文件：{path}"))?;
     if meta.len() > MAX_FILE {
         return Err(format!("{path}：文件超过 300 MiB"));
+    }
+    if lower.ends_with(".gz") {
+        let file = File::open(Path::new(path)).map_err(|e| format!("{path}：{e}"))?;
+        let mut decoder = GzDecoder::new(file).take(MAX_FILE + 1);
+        let mut bytes = Vec::new();
+        decoder.read_to_end(&mut bytes).map_err(|e| format!("{path}：gzip 解压失败（{e}）"))?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(format!("{path}：解压后超过 300 MiB"));
+        }
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
     fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{path}：{e}"))
 }
@@ -186,14 +200,137 @@ fn frequency(system: u8, band: u8) -> Option<f64> {
     Some(mhz * 1e6)
 }
 
-/// Frequency pairs for the wide-lane check, as band digits, per constellation.
+/// Frequency pairs for wide-lane and narrow-lane checks, as RINEX band digits, per constellation.
 fn wide_lane_pairs(system: u8) -> &'static [(u8, u8)] {
     match system {
-        b'G' | b'J' => &[(b'1', b'2'), (b'1', b'5')],
-        b'E' => &[(b'1', b'5'), (b'1', b'7')],
-        b'C' => &[(b'2', b'6'), (b'2', b'7'), (b'1', b'5')],
+        b'G' | b'J' => &[(b'1', b'2'), (b'1', b'5'), (b'2', b'5')],
+        b'E' => &[(b'1', b'5'), (b'1', b'7'), (b'1', b'6'), (b'5', b'7')],
+        b'C' => &[(b'2', b'6'), (b'1', b'5'), (b'1', b'6'), (b'2', b'7'), (b'5', b'6'), (b'1', b'7')],
         _ => &[],
     }
+}
+
+/// Human-readable GNSS frequency band name for wide-lane / narrow-lane labels.
+fn band_name(system: u8, band: u8) -> &'static str {
+    match (system, band) {
+        (b'G' | b'J', b'1') => "L1",
+        (b'G' | b'J', b'2') => "L2",
+        (b'G' | b'J', b'5') => "L5",
+        (b'E', b'1') => "E1",
+        (b'E', b'5') => "E5a",
+        (b'E', b'6') => "E6",
+        (b'E', b'7') => "E5b",
+        (b'E', b'8') => "E5",
+        (b'C', b'1') => "B1C",
+        (b'C', b'2') => "B1I",
+        (b'C', b'5') => "B2a",
+        (b'C', b'6') => "B3I",
+        (b'C', b'7') => "B2b",
+        (b'C', b'8') => "B2",
+        _ => "?",
+    }
+}
+
+/// Pair one frequency band's `(L, C)` OSB series between reference and test across `common` satellites.
+/// Prefers exact tracking-attribute matches (e.g. `1W`/`1W`); if a band has no exact match across
+/// products (e.g. BDS B1C `1X` in WHU-RAPID vs `1P` in WHU-RTS), falls back to pairing each product's
+/// richest `(L, C)` tracking attribute on that same frequency band so cross-AC B1C/B2a checks still work.
+#[allow(clippy::type_complexity)]
+fn match_band_lc(
+    reference: &Biases,
+    test: &Biases,
+    common: &BTreeSet<&String>,
+    system: u8,
+    band: u8,
+) -> Option<(u8, u8, HashMap<String, HashMap<i64, (f64, f64, f64, f64)>>)> {
+    let collect_attrs = |biases: &Biases| -> Vec<(u8, usize)> {
+        let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
+        for sat in common {
+            if sat.as_bytes()[0] != system {
+                continue;
+            }
+            for ((s, sig), _) in &biases.osb {
+                if s != *sat || sig.len() != 3 {
+                    continue;
+                }
+                let bytes = sig.as_bytes();
+                if bytes[0] == b'L' && bytes[1] == band {
+                    let c_sig = format!("C{}{}", band as char, bytes[2] as char);
+                    if biases.osb.contains_key(&(s.clone(), c_sig)) {
+                        *counts.entry(bytes[2]).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let mut list: Vec<(u8, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        list
+    };
+
+    let ref_attrs = collect_attrs(reference);
+    let test_attrs = collect_attrs(test);
+    if ref_attrs.is_empty() || test_attrs.is_empty() {
+        return None;
+    }
+
+    let build_pair = |ra: u8, ta: u8| -> HashMap<String, HashMap<i64, (f64, f64, f64, f64)>> {
+        let rl_sig = format!("L{}{}", band as char, ra as char);
+        let rc_sig = format!("C{}{}", band as char, ra as char);
+        let tl_sig = format!("L{}{}", band as char, ta as char);
+        let tc_sig = format!("C{}{}", band as char, ta as char);
+        let mut out = HashMap::new();
+        for sat in common {
+            if sat.as_bytes()[0] != system {
+                continue;
+            }
+            let (Some(rl), Some(rc), Some(tl), Some(tc)) = (
+                reference.osb.get(&((*sat).clone(), rl_sig.clone())),
+                reference.osb.get(&((*sat).clone(), rc_sig.clone())),
+                test.osb.get(&((*sat).clone(), tl_sig.clone())),
+                test.osb.get(&((*sat).clone(), tc_sig.clone())),
+            ) else {
+                continue;
+            };
+            let times = grid(rl, tl);
+            let series: HashMap<i64, (f64, f64, f64, f64)> = times
+                .into_iter()
+                .filter_map(|t| {
+                    Some((t, (value_at(rl, t)?, value_at(tl, t)?, value_at(rc, t)?, value_at(tc, t)?)))
+                })
+                .collect();
+            if !series.is_empty() {
+                out.insert((*sat).clone(), series);
+            }
+        }
+        out
+    };
+
+    // Prefer exact attribute matches with the highest common satellite count.
+    let mut best_exact: Option<(u8, HashMap<String, HashMap<i64, (f64, f64, f64, f64)>>)> = None;
+    for &(ra, _) in &ref_attrs {
+        if test_attrs.iter().any(|&(ta, _)| ta == ra) {
+            let matched = build_pair(ra, ra);
+            if matched.len() >= 3 && best_exact.as_ref().is_none_or(|(_, prev)| matched.len() > prev.len()) {
+                best_exact = Some((ra, matched));
+            }
+        }
+    }
+    if let Some((attr, matched)) = best_exact {
+        return Some((attr, attr, matched));
+    }
+
+    // Fallback: pair each product's richest tracking mode on the same frequency band.
+    let mut best_cross: Option<(u8, u8, HashMap<String, HashMap<i64, (f64, f64, f64, f64)>>)> = None;
+    for &(ra, _) in &ref_attrs {
+        for &(ta, _) in &test_attrs {
+            let matched = build_pair(ra, ta);
+            if matched.len() >= 3 && best_cross.as_ref().is_none_or(|(_, _, prev)| matched.len() > prev.len())
+            {
+                best_cross = Some((ra, ta, matched));
+            }
+        }
+    }
+    best_cross
 }
 
 fn wrap(x: f64) -> f64 {
@@ -494,6 +631,17 @@ fn compare_without(
     name: &str,
     exclude: &BTreeSet<String>,
 ) -> Result<BiasComparison, String> {
+    compare_with_orbits(reference, test, name, exclude, &BTreeMap::new(), &BTreeMap::new())
+}
+
+fn compare_with_orbits(
+    reference: &Biases,
+    test: &Biases,
+    name: &str,
+    exclude: &BTreeSet<String>,
+    radial_offsets: &BTreeMap<String, HashMap<i64, f64>>,
+    orbit_classes_map: &BTreeMap<String, String>,
+) -> Result<BiasComparison, String> {
     let sats = |b: &Biases| -> BTreeSet<String> { b.osb.keys().map(|k| k.0.clone()).collect() };
     let (ref_sats, test_sats) = (sats(reference), sats(test));
     let shared: BTreeSet<&String> = ref_sats.intersection(&test_sats).collect();
@@ -526,7 +674,7 @@ fn compare_without(
             }
         }
     }
-    if signals.is_empty() {
+    if signals.is_empty() && !by_sat.is_empty() {
         return Err("两份产品覆盖的时间没有重叠，请确认是同一天的产品".into());
     }
     // single observables: code in ns, phase in cycles
@@ -630,90 +778,92 @@ fn compare_without(
         );
     }
     let mut with_clock_rows = 0;
-    for system in signals.keys().map(|k| k.0).collect::<BTreeSet<u8>>() {
-        for (index, &(b1, b2)) in wide_lane_pairs(system).iter().enumerate() {
+    let mut used_radial_in_nl = false;
+    let systems_present: BTreeSet<u8> = common.iter().map(|s| s.as_bytes()[0]).collect();
+    for system in systems_present {
+        for &(b1, b2) in wide_lane_pairs(system) {
             let (Some(f1), Some(f2)) = (frequency(system, b1), frequency(system, b2)) else { continue };
-            let attributes = |band: u8| -> Vec<u8> {
-                let mut a: Vec<u8> = signals
-                    .keys()
-                    .filter(|k| k.0 == system && k.1.as_bytes()[0] == b'L' && k.1.as_bytes()[1] == band)
-                    .map(|k| k.1.as_bytes()[2])
-                    .filter(|x| signals.contains_key(&(system, format!("C{}{}", band as char, *x as char))))
-                    .collect();
-                a.sort_by_key(|x| {
-                    std::cmp::Reverse(signals[&(system, format!("L{}{}", band as char, *x as char))].len())
-                });
-                a
+            let (Some((ra1, ta1, band1)), Some((ra2, ta2, band2))) = (
+                match_band_lc(reference, test, &common, system, b1),
+                match_band_lc(reference, test, &common, system, b2),
+            ) else {
+                continue;
             };
-            let (Some(&a1), Some(&a2)) = (attributes(b1).first(), attributes(b2).first()) else { continue };
-            let name =
-                |kind: char, band: u8, attr: u8| (system, format!("{kind}{}{}", band as char, attr as char));
-            let table = |key: (u8, String)| -> HashMap<String, HashMap<i64, (f64, f64)>> {
-                signals[&key]
-                    .iter()
-                    .map(|(s, v)| (s.clone(), v.iter().map(|(t, a, b)| (*t, (*a, *b))).collect()))
-                    .collect()
-            };
-            let (l1, l2, c1, c2) = (
-                table(name('L', b1, a1)),
-                table(name('L', b2, a2)),
-                table(name('C', b1, a1)),
-                table(name('C', b2, a2)),
-            );
-            let lambda = C / (f1 - f2);
-            // metres: phase and code biases, ns * c; reference and test evaluated in the same way
+            let lambda_wl = C / (f1 - f2);
+            // Wide-lane phase bias minus narrow-lane code bias, in WL cycles; satellite clock cancels identically.
             let wl = |l1: f64, l2: f64, c1: f64, c2: f64| {
-                ((f1 * l1 - f2 * l2) / (f1 - f2) - (f1 * c1 + f2 * c2) / (f1 + f2)) * 1e-9 * C / lambda
+                ((f1 * l1 - f2 * l2) / (f1 - f2) - (f1 * c1 + f2 * c2) / (f1 + f2)) * 1e-9 * C / lambda_wl
             };
-            // The clock products are ionosphere-free combinations of the first pair of a constellation (GPS L1/L2,
-            // Galileo E1/E5a, BDS B1I/B3I). Every observable carries the satellite clock the same way, so a clock
-            // offset between two products moves the code and phase biases with it. The narrow-lane that is invariant
-            // to that is the ionosphere-free phase bias minus the clock, both in narrow-lane cycles, minus the
-            // code-aided wide-lane that was fixed before; the codes alone are the bias minus the clock in ns.
-            let joint = index == 0 && with_clocks;
+            let if_nl_cyc = |l1: f64, l2: f64| 1e-9 * (f1 * f1 * l1 - f2 * f2 * l2) / (f1 - f2);
+            let wl_to_nl = f2 / (f1 - f2);
             let clock = |clocks: &HashMap<i64, f64>, t: &i64| clocks.get(t).map(|c| CLOCK_SIGN * c);
-            let narrow = |l1: f64, l2: f64, c1: f64, c2: f64, clk: f64| {
-                1e-9 * (f1 * f1 * l1 - f2 * f2 * l2) / (f1 - f2)
-                    - (f1 + f2) * clk
-                    - f2 / (f1 - f2) * wl(l1, l2, c1, c2)
-            };
+
             let mut sats = BTreeMap::new();
             let mut coupled = BTreeMap::new();
-            for (sat, v1) in &l1 {
-                let (Some(v2), Some(w1), Some(w2)) = (l2.get(sat), c1.get(sat), c2.get(sat)) else {
-                    continue;
-                };
+            for (sat, v1) in &band1 {
+                let Some(v2) = band2.get(sat) else { continue };
                 let series: Vec<(i64, f64, f64)> = v1
                     .iter()
-                    .filter_map(|(t, (ra, rb))| {
-                        let (p, q, r) = (v2.get(t)?, w1.get(t)?, w2.get(t)?);
-                        Some((*t, wl(*ra, p.0, q.0, r.0), wl(*rb, p.1, q.1, r.1)))
+                    .filter_map(|(t, &(rl1, tl1, rc1, tc1))| {
+                        let &(rl2, tl2, rc2, tc2) = v2.get(t)?;
+                        Some((*t, wl(rl1, rl2, rc1, rc2), wl(tl1, tl2, tc1, tc2)))
                     })
                     .collect();
                 if !series.is_empty() {
                     sats.insert(sat.clone(), series);
                 }
-                let (true, Some(rc), Some(tc)) = (joint, reference.clocks.get(sat), test.clocks.get(sat))
+                let (true, Some(rc), Some(tc)) =
+                    (with_clocks, reference.clocks.get(sat), test.clocks.get(sat))
                 else {
                     continue;
                 };
+                let (wr, _) = sisre_weights(sat, orbit_classes_map.get(sat).map(String::as_str));
+                let sat_radial = radial_offsets.get(sat);
+                // Physical narrow-lane phase-clock invariant across two orbit+clock+OSB products:
+                //   d_NL = (d_bL_IF - c * d_clk + w_R * d_R) / lambda_NL - (f2 / (f1 - f2)) * round(d_WL)
+                // Rounding d_WL avoids amplifying code-aided WL noise by 3x-4.3x; adding w_R * d_R cancels
+                // radial orbit differences (including ANTEX PCO-Z shifts) absorbed into satellite clocks.
                 let narrow_series: Vec<(i64, f64, f64)> = v1
                     .iter()
-                    .filter_map(|(t, (ra, rb))| {
-                        let (p, q, r) = (v2.get(t)?, w1.get(t)?, w2.get(t)?);
-                        let (x, y) = (clock(rc, t)?, clock(tc, t)?);
-                        Some((*t, narrow(*ra, p.0, q.0, r.0, x), narrow(*rb, p.1, q.1, r.1, y)))
+                    .filter_map(|(t, &(rl1, tl1, rc1, tc1))| {
+                        let &(rl2, tl2, rc2, tc2) = v2.get(t)?;
+                        let (ck_r, ck_t) = (clock(rc, t)?, clock(tc, t)?);
+                        let d_if = if_nl_cyc(tl1, tl2) - if_nl_cyc(rl1, rl2);
+                        let d_clk = (ck_t - ck_r) * (f1 + f2);
+                        let d_r_cyc = sat_radial.and_then(|m| m.get(t)).map_or(0.0, |&dr| {
+                            used_radial_in_nl = true;
+                            wr * dr * (f1 + f2) / C
+                        });
+                        let d_wl = wl(tl1, tl2, tc1, tc2) - wl(rl1, rl2, rc1, rc2);
+                        let d_int_wl = d_wl.round() * wl_to_nl;
+                        Some((*t, 0.0, d_if - d_clk + d_r_cyc - d_int_wl))
                     })
                     .collect();
                 if !narrow_series.is_empty() {
                     coupled.insert(sat.clone(), narrow_series);
                 }
             }
+            let fmt_attr = |b: u8, ra: u8, ta: u8| -> String {
+                if ra == ta {
+                    format!("{}{}", b as char, ra as char)
+                } else {
+                    format!("{}{}·{}", b as char, ra as char, ta as char)
+                }
+            };
+            let pair_label = format!(
+                "{}-{} ({}/{})",
+                band_name(system, b1),
+                band_name(system, b2),
+                fmt_attr(b1, ra1, ta1),
+                fmt_attr(b2, ra2, ta2)
+            );
             if sats.len() >= 3 {
-                narrow_lane.insert((system, format!("L{}{}", b1 as char, a1 as char)));
+                if ra1 == ta1 {
+                    narrow_lane.insert((system, format!("L{}{}", b1 as char, ra1 as char)));
+                }
                 quantities.push(Quantity {
                     system,
-                    name: format!("WL L{}{}-L{}{}", b1 as char, a1 as char, b2 as char, a2 as char),
+                    name: format!("WL {pair_label}"),
                     kind: "wl",
                     cyclic: true,
                     sats,
@@ -723,12 +873,19 @@ fn compare_without(
                 with_clock_rows += 1;
                 quantities.push(Quantity {
                     system,
-                    name: format!("NL+CLK L{}{}", b1 as char, a1 as char),
+                    name: format!("NL {pair_label}"),
                     kind: "nlc",
                     cyclic: true,
                     sats: coupled,
                 });
             }
+        }
+    }
+    if with_clocks && with_clock_rows > 0 {
+        if used_radial_in_nl {
+            hints.push("窄巷（NL）已联合卫星钟差、SP3 径向轨道补偿并按整周宽巷对齐，直接反映跨产品相位模糊度一致性。".into());
+        } else {
+            hints.push("窄巷（NL）已联合卫星钟差并按整周宽巷对齐；若一并导入 SP3 轨道，可自动抵消径向轨道/PCO 常量差。".into());
         }
     }
     // The codes alone, every code signal: the bias minus the satellite clock in ns.
@@ -814,9 +971,9 @@ fn compare_without(
         let mut pooled: Vec<f64> = Vec::new();
         let mut squares = vec![(0.0, 0usize); epochs];
         let draws_map = matches!(q.kind, "wl" | "nl" | "nlc");
-        // A narrow-lane is only defined up to an integer ambiguity and the clock reference of each product, so its
-        // constant per satellite is arbitrary; what says whether ambiguities can be fixed is how it moves in the day.
-        let demean = matches!(q.kind, "nl" | "nlc");
+        // Uncoupled single-frequency `nl` removes its arbitrary per-satellite constant; physical `nlc`
+        // (with CLK + radial orbit + integer WL alignment) is directly comparable modulo 1 just like `wl`.
+        let demean = q.kind == "nl";
         for (sat, series) in &q.sats {
             let mut residual: Vec<f64> = series
                 .iter()
@@ -920,7 +1077,7 @@ fn compare_without(
             rms: (group.iter().map(|g| size(g).powi(2)).sum::<f64>() / group.len() as f64).sqrt(),
             max: group.iter().fold(0.0, |m: f64, g| m.max(size(g))),
             temporal_std: median(group.iter().map(|g| g.temporal_std).collect()),
-            within_tolerance: (q.kind == "wl").then(|| {
+            within_tolerance: matches!(q.kind, "wl" | "nlc").then(|| {
                 group.iter().filter(|g| g.mean.abs() < WL_TOLERANCE).count() as f64 / group.len() as f64
             }),
             outliers: group.iter().filter(|g| g.outlier).count(),
@@ -968,27 +1125,66 @@ pub fn run(request: BiasRequest) -> Result<Outcome<BiasComparison>, String> {
     if request.tests.len() > 8 {
         return Err("一次最多对比 8 组产品".into());
     }
-    let reference = load(&request.reference).map_err(|e| format!("参考产品：{e}"))?;
     let exclude: BTreeSet<String> = request.exclude.iter().map(|s| s.trim().to_ascii_uppercase()).collect();
     let orbits: Vec<String> = std::iter::once(&request.reference)
         .chain(&request.tests)
         .flat_map(|set| set.orbits.iter().cloned())
         .collect();
+
     // The orbits only tell GEO / IGSO / MEO apart: an unreadable one costs the satellite classes, not the comparison.
-    let (classes, class_error) = match orbit_classes(&orbits) {
-        Ok(classes) => (classes, None),
-        Err(e) => (Default::default(), Some(e)),
-    };
-    let mut outcome = Outcome::new();
-    for (i, set) in request.tests.iter().enumerate() {
-        let label = if set.name.is_empty() { format!("对比产品 {}", i + 1) } else { set.name.clone() };
-        let one = compare_product(&reference, set, &label, &exclude).map(|mut result| {
-            result.orbit_classes = classes.clone();
-            if let Some(e) = &class_error {
-                result.hints.push(format!("轨道文件没能读取，无法按 GEO / IGSO / MEO 筛选卫星：{e}"));
-            }
-            result
+    let (reference_res, (classes, class_error)) = std::thread::scope(|scope| {
+        let ref_handle = scope.spawn(|| load(&request.reference).map_err(|e| format!("参考产品：{e}")));
+        let cls_handle = scope.spawn(|| match orbit_classes(&orbits) {
+            Ok(classes) => (classes, None),
+            Err(e) => (BTreeMap::new(), Some(e)),
         });
+        let reference_res = ref_handle.join().unwrap_or_else(|_| Err("参考产品加载线程异常".into()));
+        let cls_res =
+            cls_handle.join().unwrap_or_else(|_| (BTreeMap::new(), Some("轨道分类线程异常".into())));
+        (reference_res, cls_res)
+    });
+    let reference = reference_res?;
+
+    let compared: Vec<(String, Result<BiasComparison, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = request
+            .tests
+            .iter()
+            .enumerate()
+            .map(|(i, set)| {
+                let label =
+                    if set.name.is_empty() { format!("对比产品 {}", i + 1) } else { set.name.clone() };
+                let label_for_thread = label.clone();
+                let reference = &reference;
+                let exclude = &exclude;
+                let ref_orbits = &request.reference.orbits;
+                let classes = &classes;
+                let class_error = &class_error;
+                let handle = scope.spawn(move || {
+                    let radial_offsets =
+                        read_radial_offsets(ref_orbits, &set.orbits).map(|(r, _)| r).unwrap_or_default();
+                    compare_product(reference, set, &label_for_thread, exclude, &radial_offsets, classes).map(
+                        |mut result| {
+                            result.orbit_classes = classes.clone();
+                            if let Some(e) = class_error {
+                                result
+                                    .hints
+                                    .push(format!("轨道文件没能读取，无法按 GEO / IGSO / MEO 筛选卫星：{e}"));
+                            }
+                            result
+                        },
+                    )
+                });
+                (label, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(label, h)| (label, h.join().unwrap_or_else(|_| Err("偏差对比计算线程异常".into()))))
+            .collect()
+    });
+
+    let mut outcome = Outcome::new();
+    for (label, one) in compared {
         outcome.add(label, one);
     }
     Ok(outcome)
@@ -1000,6 +1196,8 @@ fn compare_product(
     set: &BiasSet,
     label: &str,
     exclude: &BTreeSet<String>,
+    radial_offsets: &BTreeMap<String, HashMap<i64, f64>>,
+    orbit_classes_map: &BTreeMap<String, String>,
 ) -> Result<BiasComparison, String> {
     let mut test = load(set)?;
     let sign = match set.sign.trim().to_ascii_lowercase().as_str() {
@@ -1010,7 +1208,8 @@ fn compare_product(
         }
         _ => detect_signs(reference, &mut test, exclude),
     };
-    let mut result = compare_without(reference, &test, label, exclude)?;
+    let mut result =
+        compare_with_orbits(reference, &test, label, exclude, radial_offsets, orbit_classes_map)?;
     if sign.code < 0 || sign.phase < 0 {
         let how = if sign.auto {
             format!(
@@ -1261,7 +1460,7 @@ mod tests {
         )
         .unwrap();
         let wl = result.rows.iter().find(|r| r.kind == "wl").expect("a wide-lane row");
-        assert_eq!(wl.signal, "WL L1W-L2W");
+        assert_eq!(wl.signal, "WL L1-L2 (1W/2W)");
         assert_eq!(wl.sats, 5);
         assert!((wl.within_tolerance.unwrap() - 0.8).abs() < 1e-9, "{wl:?}");
         let g02 = result.items.iter().find(|i| i.kind == "wl" && i.sat == "G02").unwrap();
@@ -1478,36 +1677,86 @@ mod tests {
 
     #[test]
     fn a_clock_difference_is_part_of_the_narrow_lane_with_clocks_and_not_of_the_bias() {
-        // identical biases, but the test clock of G02 is a quarter of an L1 cycle off
+        // identical biases, but the test clock of G02 is a quarter of a narrow-lane cycle off
         let reference = with_clocks(products(&|_, _, v| v), &|_| 0.0);
         let test =
             with_clocks(products(&|_, _, v| v), &|i| if i == 1 { cycles_to_seconds(0.25) } else { 0.0 });
         let result = compare(&reference, &test, "clock").unwrap();
         let plain = row(&result, "NL L1W");
         assert!(plain.rms < 1e-9, "the biases alone agree: {plain:?}");
-        let joint = row(&result, "NL+CLK L1W");
+        let joint = row(&result, "NL L1-L2 (1W/2W)");
         assert_eq!(joint.kind, "nlc");
         let g02 = result.items.iter().find(|i| i.kind == "nlc" && i.sat == "G02").unwrap();
-        assert!((g02.mean.abs() - 0.25).abs() < 0.07, "the constant that was taken out: {g02:?}");
+        assert!((g02.mean.abs() - 0.25).abs() < 0.07, "quarter-cycle clock error shows directly: {g02:?}");
         assert!(g02.series.is_some());
-        assert_eq!(joint.epoch_within, Some(1.0), "only the scatter in the day counts: {joint:?}");
+        assert!(
+            (joint.within_tolerance.unwrap() - 0.8).abs() < 1e-9,
+            "4 of 5 sats inside +/-0.1 cyc: {joint:?}"
+        );
     }
 
     #[test]
     fn a_clock_that_moves_with_its_bias_cancels() {
-        // G02's phase bias and clock both moved by a quarter of a cycle: the pair is consistent
+        // A real satellite clock shift delta_t moves BOTH L1 and L2 phase biases by +delta_t (ns):
+        // WL is invariant and NL (with CLK) cancels to zero.
+        let dt_sec = cycles_to_seconds(0.25);
+        let dt_ns = dt_sec * 1e9;
         let reference = with_clocks(products(&|_, _, v| v), &|_| 0.0);
         let test = with_clocks(
-            products(&|i, s, v| if i == 1 && s == "L1W" { v + cycles_to_ns(0.25) } else { v }),
-            &|i| if i == 1 { cycles_to_seconds(0.25) } else { 0.0 },
+            products(&|i, s, v| if i == 1 && s.starts_with('L') { v + dt_ns } else { v }),
+            &|i| if i == 1 { dt_sec } else { 0.0 },
         );
         let result = compare(&reference, &test, "pair").unwrap();
-        let alone = result.items.iter().find(|i| i.kind == "nl" && i.sat == "G02").unwrap();
-        assert!((alone.mean - 0.25).abs() < 0.07, "the bias alone looks off: {alone:?}");
-        let joint = row(&result, "NL+CLK L1W");
+        let joint = row(&result, "NL L1-L2 (1W/2W)");
         let g02 = result.items.iter().find(|i| i.kind == "nlc" && i.sat == "G02").unwrap();
-        assert!(g02.mean.abs() < 1e-6, "the clock and the bias moved together, nothing is left: {g02:?}");
+        assert!(g02.mean.abs() < 1e-6, "clock and L1/L2 phase biases moved together, nothing left: {g02:?}");
         assert!(joint.rms < 1e-6 && joint.epoch_within == Some(1.0), "{joint:?}");
+    }
+
+    #[test]
+    fn radial_orbit_pco_and_integer_wl_jump_cancel_in_physical_narrow_lane() {
+        // Simulate a 17 cm radial PCO-Z shift on G02 coupled with a matching 0.98 * 17 cm clock shift,
+        // PLUS a +1.0 integer cycle wide-lane shift on G03 (via +1 L1 cycle on L1W) — physical NL must stay 0!
+        let pco_m = 0.17;
+        let clk_pco_s = 0.98 * pco_m / C;
+        let reference = with_clocks(products(&|_, _, v| v), &|_| 0.0);
+        let test = with_clocks(
+            products(&|i, s, v| if i == 2 && s == "L1W" { v + cycles_to_ns(1.0) } else { v }),
+            &|i| if i == 1 { clk_pco_s } else { 0.0 },
+        );
+        let start = parse_time(DAY.0).unwrap();
+        let mut radial = BTreeMap::new();
+        radial
+            .insert("G02".to_string(), (0..288).map(|k| (start + k * 300, pco_m)).collect::<HashMap<_, _>>());
+        let result =
+            compare_with_orbits(&reference, &test, "pco+intwl", &BTreeSet::new(), &radial, &BTreeMap::new())
+                .unwrap();
+        let joint = row(&result, "NL L1-L2 (1W/2W)");
+        assert!(joint.total_rms < 1e-6, "radial PCO and integer WL jump must cancel cleanly: {joint:?}");
+        assert_eq!(joint.epoch_within, Some(1.0));
+    }
+
+    #[test]
+    fn cross_attribute_bds_b1c_b2a_matches_across_1x_and_1p() {
+        let bds_sats = ["C19", "C20", "C21", "C22"];
+        let mut ref_rec = Vec::new();
+        let mut test_rec = Vec::new();
+        for (i, sat) in bds_sats.iter().enumerate() {
+            let v = 2.0 + i as f64;
+            for (sig, val) in [("C1X", v), ("C5X", v + 1.0), ("L1X", v + 3.0), ("L5X", v + 4.0)] {
+                ref_rec.push(line(sat, sig, DAY.0, DAY.1, "ns", val));
+            }
+            for (sig, val) in [("C1P", v), ("C5P", v + 1.0), ("L1P", v + 3.0), ("L5P", v + 4.0)] {
+                test_rec.push(line(sat, sig, DAY.0, DAY.1, "ns", val));
+            }
+        }
+        let (mut r, mut t) = (Biases::default(), Biases::default());
+        parse_bia(&file(&ref_rec), &mut r).unwrap();
+        parse_bia(&file(&test_rec), &mut t).unwrap();
+        let res = compare(&r, &t, "bds-cross").unwrap();
+        let wl = row(&res, "WL B1C-B2a (1X·P/5X·P)");
+        assert_eq!(wl.sats, 4);
+        assert!(wl.total_rms < 1e-6, "{wl:?}");
     }
 
     #[test]
@@ -1625,10 +1874,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_compressed_or_missing_files() {
-        assert!(read("a.bia.gz").unwrap_err().contains("解压"));
+    fn reads_gzip_and_rejects_lzw_or_missing_files() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        assert!(read("a.bia.Z").unwrap_err().contains("解压"));
         assert!(read("missing.bia").unwrap_err().contains("找不到"));
         assert!(load(&BiasSet::default()).is_err());
+
+        let gz_path = std::env::temp_dir().join(format!("findu-bia-gz-{}.bia.gz", uuid::Uuid::new_v4()));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"%=BIA 1.00\n+BIAS/SOLUTION\n-BIAS/SOLUTION\n").unwrap();
+        fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+        let text = read(&gz_path.to_string_lossy()).unwrap();
+        assert!(text.contains("+BIAS/SOLUTION"));
+        let _ = fs::remove_file(&gz_path);
     }
 
     /// Manual check on real files: FINDU_BIAS_REF / _TEST (biases), FINDU_BIAS_REF_CLK / _TEST_CLK (clocks) and

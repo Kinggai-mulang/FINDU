@@ -63,6 +63,37 @@ export function productStatus(record: ProductRecord): {
       };
     }
     if (okCount > 0) {
+      const missingCount =
+        record.manifest?.counts?.missing ??
+        transfers.filter((t) => t.status === 'missing' || t.status === 'authentication').length;
+      const invalidCount = record.manifest?.counts?.invalid ?? transfers.filter((t) => t.status === 'invalid').length;
+      const networkCount =
+        record.manifest?.counts?.network ??
+        transfers.filter((t) => t.status === 'network' || t.status === 'rate_limited').length;
+      if (networkCount === 0 && (missingCount > 0 || invalidCount > 0)) {
+        const reasons: string[] = [];
+        if (missingCount > 0) reasons.push(`${missingCount} 项源端确认未发布`);
+        if (invalidCount > 0) reasons.push(`${invalidCount} 项源端空文件/无效`);
+        return {
+          type: 'warning',
+          title: `部分完成 · 已成功保存 ${okCount} / ${totalCount} 项（${reasons.join(' · ')}）`,
+          detail: `已通过多源核验，剩余 ${missingCount + invalidCount} 项在全部可用镜像均未发布或为空文件（无需重复重试）；已下载文件已独立落盘。`,
+        };
+      }
+      if (networkCount > 0 || missingCount > 0 || invalidCount > 0) {
+        const parts: string[] = [];
+        if (missingCount > 0) parts.push(`源端无数据 ${missingCount}`);
+        if (invalidCount > 0) parts.push(`源端无效 ${invalidCount}`);
+        if (networkCount > 0) parts.push(`网络/限流 ${networkCount}`);
+        return {
+          type: 'warning',
+          title: `部分完成 · 已成功保存 ${okCount} / ${totalCount} 项（${parts.join(' · ')}）`,
+          detail:
+            networkCount > 0
+              ? `成功文件已独立落盘；点击「重试未完成项」将补下 ${networkCount} 项网络/限流失败条目，已落盘文件自动秒跳过。`
+              : '成功文件已独立落盘且不受失败项影响；点击重试将仅补下缺项。',
+        };
+      }
       return {
         type: 'warning',
         title: `部分完成 · 已成功保存 ${okCount} / ${totalCount} 项`,

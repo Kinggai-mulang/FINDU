@@ -5,6 +5,8 @@ import type {
   BatchRemoveStreamsResult,
   BatchUpsertHubStreamsResult,
   EngineInfo,
+  HubBulkLaunchRequest,
+  HubBulkLaunchStartResult,
   HubGroupInput,
   HubImportSummary,
   HubSourcetableResult,
@@ -66,6 +68,8 @@ export class WorkbenchEngine {
   private liveSelectionVersion = 0;
   private analysisVisible = false;
   private realtimeVisible = true;
+  private hubVisible = false;
+  private hubPollTick = 0;
   private realtime?: RealtimeSnapshot;
   private sessions: RealtimeSnapshot[] = [];
   private streamHub?: StreamHubSnapshot;
@@ -163,19 +167,44 @@ export class WorkbenchEngine {
     if (!sameItems(next, this.liveComparison)) this.liveComparison = next;
   }
 
+  private applyHubSnapshot(hub: StreamHubSnapshot): boolean {
+    const busy =
+      (hub.totals?.runningInstances ?? 0) > 0 ||
+      (hub.totals?.onlineStreams ?? 0) > 0 ||
+      Boolean(hub.bulkLaunch?.active);
+    if (busy) {
+      // Active hubs tick telemetry every second; skip ~300 KB JSON.stringify main-thread churn.
+      this.streamHub = hub;
+      this.streamHubText = undefined;
+      return true;
+    }
+    // Strip updatedAt when idle so untouched snapshots keep their identity and trigger zero renders.
+    const idleText = JSON.stringify({ ...hub, updatedAt: '' });
+    if (idleText !== this.streamHubText) {
+      this.streamHub = hub;
+      this.streamHubText = idleText;
+      return true;
+    }
+    return false;
+  }
+
   private async poll() {
     if (this.polling) return;
     this.polling = true;
     try {
+      const shouldPollHub =
+        this.hubVisible || Boolean(this.streamHub?.bulkLaunch?.active) || !this.streamHub || this.hubPollTick % 4 === 0;
+      this.hubPollTick++;
       const [native, sessions, hub] = await Promise.all([
         invoke<NativeSnapshot>('native_snapshot'),
         invoke<RealtimeSnapshot[]>('realtime_overview'),
-        invoke<StreamHubSnapshot>('stream_hub_snapshot').catch(() => undefined),
+        shouldPollHub
+          ? invoke<StreamHubSnapshot>('stream_hub_snapshot').catch(() => undefined)
+          : Promise.resolve(undefined),
       ]);
-      // Both payloads are small (no epoch histories), so a full comparison is cheap.
+      // Native and overview payloads are small (no epoch histories), so a full comparison is cheap.
       const nativeText = JSON.stringify(native),
-        overviewText = JSON.stringify(sessions),
-        hubText = hub ? JSON.stringify(hub) : undefined;
+        overviewText = JSON.stringify(sessions);
       if (nativeText !== this.nativeText) {
         this.native = native;
         this.nativeText = nativeText;
@@ -184,10 +213,7 @@ export class WorkbenchEngine {
         this.sessions = sessions;
         this.overviewText = overviewText;
       }
-      if (hub && hubText !== this.streamHubText) {
-        this.streamHub = hub;
-        this.streamHubText = hubText;
-      }
+      if (hub) this.applyHubSnapshot(hub);
       for (const key of this.buffers.keys()) if (!sessions.some((s) => s.sessionKey === key)) this.buffers.delete(key);
 
       let selected = this.selectedLiveId;
@@ -292,6 +318,14 @@ export class WorkbenchEngine {
   setRealtimeVisible = (visible: boolean) => {
     this.realtimeVisible = visible;
   };
+  setHubVisible = (visible: boolean) => {
+    const becameVisible = visible && !this.hubVisible;
+    this.hubVisible = visible;
+    if (becameVisible && isDesktop()) {
+      this.hubPollTick = 0;
+      void this.refreshHub().catch(() => undefined);
+    }
+  };
   setVisibleAnalysisResults = (ids: string[]) => {
     this.visibleAnalysisIds = new Set(ids);
   };
@@ -344,10 +378,18 @@ export class WorkbenchEngine {
   };
   openNativeFolder = (id: string) => invoke('open_native_folder', { id });
   async importResults(paths: string[]) {
-    const incoming = await decodeResults(await invoke<ArrayBuffer>('import_analysis', { paths }));
-    for (const r of incoming) this.results.set(r.id, withConfig(r));
+    const ids: string[] = [];
+    const chunkSize = 16;
+    for (let i = 0; i < paths.length; i += chunkSize) {
+      const slice = paths.slice(i, i + chunkSize);
+      const incoming = await decodeResults(await invoke<ArrayBuffer>('import_analysis', { paths: slice }));
+      for (const r of incoming) {
+        this.results.set(r.id, withConfig(r));
+        ids.push(r.id);
+      }
+    }
     this.publish();
-    return incoming.map((r) => r.id);
+    return ids;
   }
   async openArchived(id: string) {
     const [r] = await decodeResults(await invoke<ArrayBuffer>('open_analysis', { id }));
@@ -365,10 +407,7 @@ export class WorkbenchEngine {
   refreshHub = async () => {
     if (!isDesktop()) return undefined;
     const hub = await invoke<StreamHubSnapshot>('stream_hub_snapshot');
-    const hubText = JSON.stringify(hub);
-    if (hubText !== this.streamHubText) {
-      this.streamHub = hub;
-      this.streamHubText = hubText;
+    if (this.applyHubSnapshot(hub)) {
       this.publish();
     }
     return hub;
@@ -467,6 +506,20 @@ export class WorkbenchEngine {
     await this.poll();
     return count;
   };
+  launchHubBulk = async (request: HubBulkLaunchRequest) => {
+    const res = await invoke<HubBulkLaunchStartResult>('launch_hub_bulk', { request });
+    void this.refreshHub();
+    return res;
+  };
+  cancelHubBulkLaunch = async () => {
+    const cancelled = await invoke<boolean>('cancel_hub_bulk_launch');
+    void this.refreshHub();
+    return cancelled;
+  };
+  dismissHubBulkLaunch = async () => {
+    await invoke('dismiss_hub_bulk_launch');
+    void this.refreshHub();
+  };
   toggleHubInstance = async (groupId: string, instanceId: string, enabled: boolean, isolateIfStarting = false) => {
     await invoke('toggle_hub_instance', { groupId, instanceId, enabled, isolateIfStarting });
     await this.poll();
@@ -531,6 +584,21 @@ export class WorkbenchEngine {
     invoke<string[]>('prepare_live_history_log', {
       outputDir,
       label: label ?? null,
+    });
+  prepareHubBatchHistoryLogs = (
+    items: import('../../contracts').HubBatchHistoryItem[],
+    sinceDate?: string | null,
+    untilDate?: string | null,
+  ) =>
+    invoke<import('../../contracts').HubBatchHistoryResult>('prepare_hub_batch_history_logs', {
+      items,
+      sinceDate: sinceDate || null,
+      untilDate: untilDate || null,
+    });
+  classifyPostFiles = (paths: string[], mode?: string) =>
+    invoke<import('../../contracts').ClassifiedPostFiles>('classify_post_files', {
+      paths,
+      mode: mode ?? null,
     });
   openHubStorageRoot = (kind: 'raw' | 'hub') => invoke<OpenHubPathResult>('open_hub_storage_root', { kind });
   testHubStreamConnection = (input: HubStreamTestInput) => invoke<string>('test_hub_stream_connection', { input });

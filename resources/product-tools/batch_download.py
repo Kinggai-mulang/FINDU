@@ -17,14 +17,14 @@ from sources import BUNDLES, KINDS, Sources, gps_week_and_doy, resolve_station_o
 ROOT = Path(__file__).resolve().parent
 
 
-def date_range(start_str: str, end_str: str, max_days: int = 120) -> list[str]:
+def date_range(start_str: str, end_str: str, max_days: int = 366) -> list[str]:
     start = date.fromisoformat(start_str)
     end = date.fromisoformat(end_str)
     if end < start:
         raise ValueError('结束日期不能早于开始日期')
     span = (end - start).days + 1
     if span > max_days:
-        raise ValueError(f'单次批量日期跨度最多 {max_days} 天（当前选择了 {span} 天），请分段下载以保证稳定性')
+        raise ValueError(f'单次批量日期跨度最多 {max_days} 天（当前选择了 {span} 天），请按年分段下载')
     return [(start + timedelta(days=i)).isoformat() for i in range(span)]
 
 
@@ -96,10 +96,14 @@ def write_shared_station_opt(
         raise ValueError('无法可靠识别观测采样间隔，暂不生成可运行配置')
 
     values = dict(
-        GNSS_PMode='3' if motion == 'static' else '2',
+        GNSS_PMode='2',
+        GNSS_Dynamics='STATIC' if motion == 'static' else 'DEFAULT',
+        GNSS_ObsQuality='DEFAULT',
+        GNSS_Domain='DEFAULT',
+        GNSS_Environment='DEFAULT',
         GNSS_SatSYS='|'.join({'G': 'SYSGPS', 'E': 'SYSGAL', 'C': 'SYSBDS', 'R': 'SYSGLO', 'J': 'SYSQZS'}[s] for s in systems),
         GNSS_ARMode='2' if mode == 'ar' else '0',
-        GNSS_bUsePPPAntenna='ON' if files.get('atx') else 'OFF',
+        GNSS_bUsePPPAntenna='ON',
         GNSS_FilePath=str(result_dir),
         GNSS_RoveFile=str(rover),
         GNSS_NaviFile=str(files.get('nav', '')),
@@ -108,18 +112,19 @@ def write_shared_station_opt(
         GNSS_BIAFile=str(files.get('bia', '')),
         GNSS_ATXFile=str(files.get('atx', '')),
         GNSS_RefFile='',
-        GNSS_SSRFile='',
+        GNSS_ProductFile='',
         GNSS_BIASFile='',
         GNSS_BaseFile='',
         GNSS_ProductType='SSR',
-        GNSS_bOutputAccuracy='OFF',
+        GNSS_bOutputLOG='ON',
+        GNSS_bOutputNMEA='OFF',
         GNSS_bOutputULog='OFF',
         GNSS_RoveSampleTime=f'{interval:g}',
     )
     lines = [
         '# 由 FINDU 批量数据模块生成；多测站共用 products/ 只读精密产品，独立读取 obs/ 测站观测。\n',
         f'# 测站：{station}（{day}） · 产品方案：{bundle_id} · {motion} · PPP-{mode.upper()}。\n',
-        '# 其余算法参数继承标准模板；未提供独立真值，关闭精度统计。\n',
+        '# 其余算法参数继承 FINDU 1.0 模板（IPSPOS BetaV0.632）；默认输出 Log=5。\n',
     ]
     seen = set()
     for line in template_text.splitlines(True):
@@ -174,7 +179,7 @@ def run_batch_products(request: dict, work_dir: Path, fast_root: Path) -> int:
         timeout=int(request.get('timeout', 45)),
         attempts=int(request.get('attempts', 2)),
     )
-    mirror_health = transfer.probe_mirrors(timeout=min(3.5, float(request.get('timeout', 45))))
+    mirror_health = transfer.probe_mirrors(timeout=min(5.0, float(request.get('timeout', 45))))
 
     tasks: dict[str, dict] = {}
     skipped: list[dict] = []
@@ -240,50 +245,131 @@ def run_batch_products(request: dict, work_dir: Path, fast_root: Path) -> int:
         },
     )
 
-    def fetch_one(task: dict) -> dict:
-        res = dict(transfer.get(task))
+    def fetch_one(task: dict, single_pass: bool = True, is_retry: bool = False) -> dict:
+        eff_task = {**task, '_single_pass': single_pass, '_retry': is_retry}
+        res = dict(transfer.get(eff_task))
         if res.get('status') == 'ok' and res.get('path'):
             saved = archive_destination(archive_root, task['day'], Path(res['path']))
             res['savedPath'] = str(saved)
         return res
 
+    def _split_counts() -> tuple[int, int, int, int]:
+        ok_c = sum(1 for t in all_transfers.values() if t.get('status') == 'ok')
+        miss_c = sum(1 for t in all_transfers.values() if t.get('status') in ('missing', 'authentication'))
+        inv_c = sum(1 for t in all_transfers.values() if t.get('status') == 'invalid')
+        net_c = len(all_transfers) - ok_c - miss_c - inv_c
+        return ok_c, miss_c, inv_c, net_c
+
     workers = max(1, min(8, int(request.get('workers', 4))))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {pool.submit(fetch_one, t): k for k, t in tasks.items()}
-        for fut in as_completed(future_map):
-            key = future_map[fut]
-            try:
-                all_transfers[key] = fut.result()
-            except Exception as exc:
-                all_transfers[key] = {'id': key, 'status': 'network', 'errors': [{'status': 'network', 'source': key, 'message': str(exc)}]}
-            processed = len(all_transfers)
-            ok_now = sum(1 for t in all_transfers.values() if t.get('status') == 'ok')
-            skip_now = processed - ok_now
-            print(f'{key}: {all_transfers[key]["status"]}', file=sys.stderr, flush=True)
+    attempts = int(request.get('attempts', 2))
+    offline = bool(request.get('offline', False))
+    try:
+        # Phase 1: Fast pass — each candidate mirror gets 1 attempt; unreachable/throttled items yield immediately
+        # so healthy files finish without stalling the queue.
+        last_flush = 0.0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {pool.submit(fetch_one, t, True, False): k for k, t in tasks.items()}
+            for fut in as_completed(future_map):
+                key = future_map[fut]
+                try:
+                    all_transfers[key] = fut.result()
+                except Exception as exc:
+                    all_transfers[key] = {'id': key, 'status': 'network', 'errors': [{'status': 'network', 'source': key, 'message': str(exc)}]}
+                processed = len(all_transfers)
+                ok_now, miss_now, inv_now, net_now = _split_counts()
+                print(f'{key}: {all_transfers[key]["status"]}', file=sys.stderr, flush=True)
+                now = time.monotonic()
+                if processed == len(tasks) or (now - last_flush) >= 0.25:
+                    last_flush = now
+                    parts = [f'成功 {ok_now}']
+                    if miss_now:
+                        parts.append(f'源端无数据 {miss_now}')
+                    if inv_now:
+                        parts.append(f'源端空/无效 {inv_now}')
+                    if net_now:
+                        parts.append(f'待补漏 {net_now}')
+                    _write_progress(
+                        work_dir,
+                        mirror_health,
+                        all_transfers,
+                        phase={
+                            'stage': 'downloading_products',
+                            'title': f'阶段 1/2 · 并发下载产品（已处理 {processed} / {len(tasks)}）',
+                            'detail': ' · '.join(parts) + '；单文件异常自动让路，不阻塞后续条目。',
+                            'done': processed,
+                            'total': len(tasks),
+                        },
+                    )
+
+        # Phase 2: Gentle tail retry — retry ONLY transient network / rate_limited failures once at low concurrency.
+        # Confirmed `missing` items (404/550 / directory pre-check absent) are NEVER retried.
+        retry_keys = [
+            k for k, t in all_transfers.items()
+            if t.get('status') in ('network', 'rate_limited')
+        ]
+        if retry_keys and attempts > 1 and not offline:
+            has_rate_limit = any(all_transfers[k].get('status') == 'rate_limited' for k in retry_keys)
+            if has_rate_limit:
+                time.sleep(3.0)
+            transfer.router.limiter.reset_degraded()
+            retry_workers = max(1, min(2, workers))
+            retry_done = 0
             _write_progress(
                 work_dir,
                 mirror_health,
                 all_transfers,
                 phase={
-                    'stage': 'downloading_products',
-                    'title': f'正在并发下载并校验产品（已处理 {processed} / {len(tasks)}）',
-                    'detail': f'已成功 {ok_now} 项' + (f'，{skip_now} 项未发布或异常已隔离' if skip_now else '') + '。',
-                    'done': processed,
-                    'total': len(tasks),
+                    'stage': 'retrying_products',
+                    'title': f'阶段 2/2 · 低并发温和补漏网络异常项（0 / {len(retry_keys)}）',
+                    'detail': f'仅对 {len(retry_keys)} 项网络/限流失败条目补漏，跳过已确认无数据的条目。',
+                    'done': 0,
+                    'total': len(retry_keys),
                 },
             )
+            last_flush = 0.0
+            with ThreadPoolExecutor(max_workers=retry_workers) as pool:
+                future_map = {pool.submit(fetch_one, tasks[k], True, True): k for k in retry_keys}
+                for fut in as_completed(future_map):
+                    key = future_map[fut]
+                    retry_done += 1
+                    try:
+                        all_transfers[key] = fut.result()
+                    except Exception as exc:
+                        all_transfers[key] = {'id': key, 'status': 'network', 'errors': [{'status': 'network', 'source': key, 'message': str(exc)}]}
+                    print(f'[retry] {key}: {all_transfers[key]["status"]}', file=sys.stderr, flush=True)
+                    now = time.monotonic()
+                    if retry_done == len(retry_keys) or (now - last_flush) >= 0.25:
+                        last_flush = now
+                        ok_now, miss_now, inv_now, net_now = _split_counts()
+                        _write_progress(
+                            work_dir,
+                            mirror_health,
+                            all_transfers,
+                            phase={
+                                'stage': 'retrying_products',
+                                'title': f'阶段 2/2 · 低并发温和补漏网络异常项（{retry_done} / {len(retry_keys)}）',
+                                'detail': f'累计成功 {ok_now} · 源端无数据 {miss_now + inv_now} · 剩余网络异常 {net_now}。',
+                                'done': retry_done,
+                                'total': len(retry_keys),
+                            },
+                        )
+    finally:
+        transfer.close()
 
-    ok_items = [t for t in all_transfers.values() if t.get('status') == 'ok']
-    failed_items = [t for t in all_transfers.values() if t.get('status') != 'ok']
-    ready = len(ok_items) == len(tasks) and len(tasks) > 0
+    ok_count, missing_count, invalid_count, network_count = _split_counts()
+    failed_count = len(tasks) - ok_count
+    ready = ok_count == len(tasks) and len(tasks) > 0
     manifest = {
         'jobKind': 'batch_products',
         'ready': ready,
         'archiveRoot': str(archive_root),
         'counts': {
             'total': len(tasks),
-            'ok': len(ok_items),
-            'failed': len(failed_items),
+            'ok': ok_count,
+            'missing': missing_count,
+            'invalid': invalid_count,
+            'network': network_count,
+            'failed': failed_count,
         },
         'results': [],
         'skipped': skipped,
@@ -877,7 +963,7 @@ def run_batch_observations(request: dict, work_dir: Path, fast_root: Path) -> in
         timeout=int(request.get('timeout', 60)),
         attempts=int(request.get('attempts', 2)),
     )
-    mirror_health = transfer.probe_mirrors(timeout=min(3.5, float(request.get('timeout', 60))))
+    mirror_health = transfer.probe_mirrors(timeout=min(5.0, float(request.get('timeout', 60))))
     _write_progress(
         work_dir,
         mirror_health,
@@ -944,60 +1030,91 @@ def run_batch_observations(request: dict, work_dir: Path, fast_root: Path) -> in
         },
     )
 
-    def fetch_obs(task: dict) -> dict:
-        res = dict(transfer.get(task))
+    def fetch_obs(task: dict, single_pass: bool = True, is_retry: bool = False) -> dict:
+        eff_task = {**task, '_single_pass': single_pass, '_retry': is_retry}
+        res = dict(transfer.get(eff_task))
         if res.get('status') == 'ok' and res.get('path'):
             saved = archive_destination(obs_root, task['day'], Path(res['path']))
             res['savedPath'] = str(saved)
         return res
 
     workers = max(1, min(8, int(request.get('workers', 4))))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {pool.submit(fetch_obs, t): k for k, t in tasks.items()}
-        for fut in as_completed(future_map):
-            key = future_map[fut]
-            try:
-                all_transfers[key] = fut.result()
-            except Exception as exc:
-                all_transfers[key] = {'id': key, 'status': 'network', 'errors': [{'status': 'network', 'source': key, 'message': str(exc)}]}
-            processed = len(all_transfers)
-            ok_now = sum(1 for t in all_transfers.values() if t.get('status') == 'ok')
-            skip_now = processed - ok_now
-            print(f'{key}: {all_transfers[key]["status"]} ({processed}/{len(tasks)})', file=sys.stderr, flush=True)
-            _write_progress(
-                work_dir,
-                mirror_health,
-                all_transfers,
-                phase={
-                    'stage': 'downloading_observations',
-                    'title': f'{stage_prefix}正在并发下载并解压测站观测（已处理 {processed} / {len(tasks)}）',
-                    'detail': f'已成功 {ok_now} 站'
-                    + (f'，{skip_now} 站未发布或异常已跳过' if skip_now else '')
-                    + ('；全部测站轮询完毕后将立即配齐共用产品。' if prepare_post else '。'),
-                    'done': processed,
-                    'total': len(tasks),
-                },
+    attempts = int(request.get('attempts', 2))
+    offline = bool(request.get('offline', False))
+    try:
+        last_flush = 0.0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {pool.submit(fetch_obs, t, True, False): k for k, t in tasks.items()}
+            for fut in as_completed(future_map):
+                key = future_map[fut]
+                try:
+                    all_transfers[key] = fut.result()
+                except Exception as exc:
+                    all_transfers[key] = {'id': key, 'status': 'network', 'errors': [{'status': 'network', 'source': key, 'message': str(exc)}]}
+                processed = len(all_transfers)
+                ok_now = sum(1 for t in all_transfers.values() if t.get('status') == 'ok')
+                skip_now = processed - ok_now
+                print(f'{key}: {all_transfers[key]["status"]} ({processed}/{len(tasks)})', file=sys.stderr, flush=True)
+                now = time.monotonic()
+                if processed == len(tasks) or (now - last_flush) >= 0.25:
+                    last_flush = now
+                    _write_progress(
+                        work_dir,
+                        mirror_health,
+                        all_transfers,
+                        phase={
+                            'stage': 'downloading_observations',
+                            'title': f'{stage_prefix}正在并发下载并解压测站观测（已处理 {processed} / {len(tasks)}）',
+                            'detail': f'已成功 {ok_now} 站'
+                            + (f'，{skip_now} 站未发布或异常已跳过' if skip_now else '')
+                            + ('；全部测站轮询完毕后将立即配齐共用产品。' if prepare_post else '。'),
+                            'done': processed,
+                            'total': len(tasks),
+                        },
+                    )
+
+        retry_keys = [
+            k for k, t in all_transfers.items()
+            if t.get('status') in ('network', 'rate_limited')
+        ]
+        if retry_keys and attempts > 1 and not offline:
+            transfer.router.limiter.reset_degraded()
+            retry_workers = max(1, min(2, workers))
+            retry_done = 0
+            with ThreadPoolExecutor(max_workers=retry_workers) as pool:
+                future_map = {pool.submit(fetch_obs, tasks[k], True, True): k for k in retry_keys}
+                for fut in as_completed(future_map):
+                    key = future_map[fut]
+                    retry_done += 1
+                    try:
+                        all_transfers[key] = fut.result()
+                    except Exception as exc:
+                        all_transfers[key] = {'id': key, 'status': 'network', 'errors': [{'status': 'network', 'source': key, 'message': str(exc)}]}
+                    print(f'[retry] {key}: {all_transfers[key]["status"]} ({retry_done}/{len(retry_keys)})', file=sys.stderr, flush=True)
+
+        ok_items = [(k, t) for k, t in all_transfers.items() if t.get('status') == 'ok' and t.get('savedPath')]
+        missing_count = sum(1 for t in all_transfers.values() if t.get('status') in ('missing', 'authentication'))
+        invalid_count = sum(1 for t in all_transfers.values() if t.get('status') == 'invalid')
+        network_count = len(tasks) - len(ok_items) - missing_count - invalid_count
+
+        opt_results: list[dict] = []
+        skipped_notes: list[dict] = []
+        shared_product_count = 0
+        if prepare_post and ok_items:
+            opt_results, skipped_notes, shared_product_count = prepare_shared_post_opts(
+                request=request,
+                work_dir=work_dir,
+                fast_root=fast_root,
+                archive_root=archive_root,
+                transfer=transfer,
+                mirror_health=mirror_health,
+                tasks=tasks,
+                all_transfers=all_transfers,
+                ok_items=ok_items,
+                workers=workers,
             )
-
-    ok_items = [(k, t) for k, t in all_transfers.items() if t.get('status') == 'ok' and t.get('savedPath')]
-    failed_items = [t for t in all_transfers.values() if t.get('status') != 'ok']
-
-    opt_results: list[dict] = []
-    skipped_notes: list[dict] = []
-    shared_product_count = 0
-    if prepare_post and ok_items:
-        opt_results, skipped_notes, shared_product_count = prepare_shared_post_opts(
-            request=request,
-            work_dir=work_dir,
-            fast_root=fast_root,
-            archive_root=archive_root,
-            transfer=transfer,
-            mirror_health=mirror_health,
-            tasks=tasks,
-            all_transfers=all_transfers,
-            ok_items=ok_items,
-            workers=workers,
-        )
+    finally:
+        transfer.close()
 
     ready = len(ok_items) == len(tasks) and len(tasks) > 0
     if prepare_post and ok_items:
@@ -1014,7 +1131,10 @@ def run_batch_observations(request: dict, work_dir: Path, fast_root: Path) -> in
         'counts': {
             'total': len(tasks),
             'ok': len(ok_items),
-            'failed': len(failed_items),
+            'missing': missing_count,
+            'invalid': invalid_count,
+            'network': max(0, network_count),
+            'failed': len(tasks) - len(ok_items),
         },
         'results': opt_results,
         'skipped': skipped_notes,

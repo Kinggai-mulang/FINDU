@@ -1,7 +1,8 @@
+import * as echarts from 'echarts/core';
 import type { EChartsCoreOption } from 'echarts/core';
 import type { ProductAvailability, ProductComparison, ProductSatellite } from '../../contracts';
 import { systemColors } from '../services/satellites';
-import { systemKeys, systemNames } from '../services/product-compare';
+import { buildOverviewRows, systemKeys, systemNames } from '../services/product-compare';
 import { fileColors } from './chart-data';
 import {
   chartText,
@@ -222,19 +223,44 @@ export function productTraces(results: ProductComparison[], sat: string | string
   );
 }
 
+export interface SeriesOptionStyle {
+  /** Satellites emphasized in focus mode (rendered bold with distinct colours and end labels). */
+  highlighted?: string[];
+  /** Dim non-highlighted satellites into a soft constellation-coloured background envelope. */
+  focusMode?: boolean;
+}
+
+function formatUtcTooltipTime(ms: number): string {
+  const iso = new Date(ms).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
+}
+
 export function seriesOption(
   results: ProductComparison[],
   sat: string | string[],
   key: SeriesKey,
   drawings?: ProductDrawing[],
+  style?: SeriesOptionStyle,
 ): EChartsCoreOption {
   const multi = Array.isArray(sat);
+  const highlightedList = multi ? (style?.highlighted ?? []) : [];
+  const highlightIndex = new Map<string, number>(highlightedList.map((s, idx) => [s, idx]));
+  const focusMode = multi && Boolean(style?.focusMode) && highlightedList.length > 0;
+
   const series = results.flatMap((result, i) =>
     result.satellites
       .filter((s) => (multi ? sat.includes(s.sat) : s.sat === sat))
       .map((s) => {
         const values = { r: s.rSeries, a: s.aSeries, c: s.cSeries, clock: s.clockSeries }[key];
-        const color = multi ? satelliteColor(s.sat) : fileColors[i % fileColors.length];
+        const hiIdx = highlightIndex.get(s.sat);
+        const isHighlighted = hiIdx !== undefined;
+        const color = !multi
+          ? fileColors[i % fileColors.length]
+          : focusMode
+            ? isHighlighted
+              ? fileColors[hiIdx % fileColors.length]
+              : systemColor(s.system)
+            : satelliteColor(s.sat);
         const step = matchedStep(result);
         const data: (number | null)[][] = [];
         if (!drawings)
@@ -248,27 +274,98 @@ export function seriesOption(
           type: 'line' as const,
           showSymbol: false,
           connectNulls: false,
-          emphasis: { disabled: true },
-          lineStyle: { width: 1.4, color },
+          z: focusMode ? (isHighlighted ? 6 : 1) : 2,
+          emphasis: focusMode
+            ? { focus: 'none' as const, lineStyle: { width: isHighlighted ? 2.6 : 1.6, opacity: 0.9 } }
+            : { disabled: true },
+          lineStyle: {
+            width: focusMode ? (isHighlighted ? 2.1 : 1.0) : 1.35,
+            opacity: focusMode ? (isHighlighted ? 1 : 0.22) : 0.78,
+            color,
+          },
           itemStyle: { color },
+          ...(focusMode && isHighlighted
+            ? {
+                endLabel: {
+                  show: true,
+                  distance: 5,
+                  color,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  formatter: () => s.sat,
+                },
+              }
+            : {}),
           dimensions: ['time', 'value'],
           encode: { x: 'time', y: 'value' },
           data: drawings ? (drawings.find((d) => d.id === `${i}:${s.sat}`)?.data ?? new Float64Array()) : data,
         };
       }),
   );
+  const tooltipConfig = multi
+    ? {
+        ...tooltipStyle,
+        trigger: 'axis' as const,
+        confine: true,
+        formatter: (params: unknown) => {
+          const raw = (Array.isArray(params) ? params : []) as {
+            seriesName: string;
+            color: string;
+            value: [number, number] | number;
+            axisValue?: number;
+          }[];
+          const entries: { sat: string; color: string; val: number; hi: boolean }[] = [];
+          let ts: number | undefined;
+          for (const p of raw) {
+            const v = Array.isArray(p.value) ? p.value[1] : p.value;
+            if (ts === undefined) {
+              ts = Array.isArray(p.value) ? p.value[0] : p.axisValue;
+            }
+            if (typeof v === 'number' && Number.isFinite(v)) {
+              entries.push({ sat: p.seriesName, color: p.color, val: v, hi: highlightIndex.has(p.seriesName) });
+            }
+          }
+          if (!entries.length) return '';
+          entries.sort((a, b) => Number(b.hi) - Number(a.hi) || Math.abs(b.val) - Math.abs(a.val));
+          const maxRows = 8;
+          const shown = entries.slice(0, maxRows);
+          const header =
+            ts !== undefined
+              ? `<div style="margin-bottom:4px;color:#9fb0c8;font-size:11px">${formatUtcTooltipTime(ts)}</div>`
+              : '';
+          const rowsHtml = shown
+            .map(
+              (e) =>
+                `<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;line-height:1.55">` +
+                `<span><span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${e.color};margin-right:6px"></span>` +
+                `<span style="${e.hi ? 'font-weight:600;color:#eef4ff' : 'color:#c4d1e3'}">${e.sat}</span></span>` +
+                `<span style="font-variant-numeric:tabular-nums;font-weight:${e.hi ? 600 : 500}">${e.val >= 0 ? '+' : ''}${e.val.toFixed(2)} cm</span>` +
+                `</div>`,
+            )
+            .join('');
+          let footer = '';
+          if (entries.length > maxRows) {
+            const vals = entries.map((e) => e.val).sort((a, b) => a - b);
+            const med = vals[Math.floor(vals.length / 2)];
+            footer = `<div style="margin-top:5px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);color:#8ea1bc;font-size:11px">共 ${entries.length} 颗 · 中位数 ${med >= 0 ? '+' : ''}${med.toFixed(2)} · 范围 [${vals[0].toFixed(1)}, ${vals[vals.length - 1].toFixed(1)}] cm</div>`;
+          }
+          return header + rowsHtml + footer;
+        },
+      }
+    : {
+        ...tooltipStyle,
+        trigger: 'axis' as const,
+        confine: true,
+        valueFormatter: (value: unknown) =>
+          typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(3)).toString() : '—',
+      };
+
   return {
     animation: false,
     textStyle: chartText,
     legend: multi ? { show: false } : legendStyle(),
-    tooltip: {
-      ...tooltipStyle,
-      trigger: 'axis',
-      confine: true,
-      valueFormatter: (value: unknown) =>
-        typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(3)).toString() : '—',
-    },
-    grid: { left: 64, right: 24, top: multi ? 32 : 52, bottom: 64 },
+    tooltip: tooltipConfig,
+    grid: { left: 60, right: focusMode ? 52 : 24, top: multi ? 24 : 52, bottom: 58 },
     xAxis: {
       type: 'time',
       min: Math.min(...results.filter((r) => r.epochs.length).map((r) => r.epochs[0])),
@@ -285,19 +382,113 @@ export function seriesOption(
   };
 }
 
-/** Orbit 3D RMS per GPST hour and constellation; every compared product is one line style per constellation. */
-export function hourlyOption(results: ProductComparison[]): EChartsCoreOption {
+export type OverviewChartMetric = 'd3' | 'clock' | 'sisre';
+export type HourlyMetric = 'd3' | 'clock' | 'sisre';
+export type HourlyBucket = 'hour' | 'day';
+
+const overviewMetricLabels: Record<OverviewChartMetric, string> = {
+  d3: '轨道三维 RMS 中位数 / cm',
+  clock: '钟差标准差中位数 / cm',
+  sisre: 'SISRE 中位数 / cm',
+};
+
+/** Grouped bar chart comparing products across constellations (and optional BDS GEO/IGSO/MEO breakdown). */
+export function systemOverviewBarOption(
+  results: ProductComparison[],
+  metric: OverviewChartMetric = 'd3',
+  splitBdsOrbit = false,
+): EChartsCoreOption {
+  const rows = buildOverviewRows(results, splitBdsOrbit);
+  const order = ['G', 'R', 'E', 'C', 'C:GEO', 'C:IGSO', 'C:MEO', 'J'];
+  const categories = [...new Set(rows.map((r) => r.system))].sort(
+    (a, b) => (order.indexOf(a) === -1 ? 99 : order.indexOf(a)) - (order.indexOf(b) === -1 ? 99 : order.indexOf(b)),
+  );
+  const pick = (r: ReturnType<typeof buildOverviewRows>[number]) => {
+    const raw = metric === 'd3' ? r.d3Median : metric === 'clock' ? r.clockStdMedian : r.sisreMedian;
+    return raw !== null && Number.isFinite(raw) ? Number((raw * 100).toFixed(2)) : null;
+  };
+  return {
+    animation: false,
+    textStyle: chartText,
+    legend: legendStyle(),
+    tooltip: { ...tooltipStyle, trigger: 'axis', axisPointer: { type: 'shadow' } },
+    grid: { left: 64, right: 24, top: 48, bottom: 36 },
+    xAxis: {
+      type: 'category',
+      data: categories.map((c) => systemNames[c] ?? c),
+      axisLabel: { ...chartText, fontSize: 12 },
+      axisLine: { lineStyle: { color: palette.axisLine } },
+    },
+    yAxis: { type: 'value', ...valueAxisStyle(overviewMetricLabels[metric]) },
+    series: results.map((r, i) => ({
+      name: r.name,
+      type: 'bar' as const,
+      barMaxWidth: 28,
+      itemStyle: { color: fileColors[i % fileColors.length], borderRadius: [4, 4, 0, 0] },
+      label: { show: results.length <= 4, position: 'top' as const, fontSize: 10, color: palette.textSecondary },
+      data: categories.map((cat) => {
+        const hit = rows.find((row) => row.productIndex === i && row.system === cat);
+        return hit ? pick(hit) : null;
+      }),
+    })),
+  };
+}
+
+/** Orbit 3D RMS, clock STD, or SISRE per UTC hour or day and constellation. */
+export function hourlyOption(
+  results: ProductComparison[],
+  metric: HourlyMetric = 'd3',
+  bucket: HourlyBucket = 'hour',
+): EChartsCoreOption {
+  const pickVal = (h: ProductComparison['hourly'][number]): number | null => {
+    if (metric === 'clock') return h.clockStd != null && Number.isFinite(h.clockStd) ? h.clockStd : null;
+    if (metric === 'sisre') return h.sisre != null && Number.isFinite(h.sisre) ? h.sisre : null;
+    return Number.isFinite(h.d3Rms) && h.d3Rms > 0 ? h.d3Rms : null;
+  };
+  const yTitle = metric === 'clock' ? '钟差标准差 / cm' : metric === 'sisre' ? 'SISRE / cm' : '轨道三维 RMS / cm';
+
   const series = results.flatMap((result, i) => {
     const systems = [...new Set(result.hourly.map((h) => h.system))];
-    return systems.map((system) => ({
-      name: results.length > 1 ? `${result.name} · ${systemNames[system] ?? system}` : (systemNames[system] ?? system),
-      type: 'line' as const,
-      showSymbol: true,
-      symbolSize: 4,
-      lineStyle: { width: 1.6, color: systemColor(system), type: i === 0 ? ('solid' as const) : ('dashed' as const) },
-      itemStyle: { color: systemColor(system) },
-      data: result.hourly.filter((h) => h.system === system).map((h) => [h.time, Number((h.d3Rms * 100).toFixed(3))]),
-    }));
+    return systems.map((system) => {
+      const points = result.hourly.filter((h) => h.system === system);
+      let data: [number, number][];
+      if (bucket === 'day') {
+        const byDay = new Map<number, { sq: number; n: number }>();
+        for (const h of points) {
+          const v = pickVal(h);
+          if (v === null) continue;
+          const day = Math.floor(h.time / 86_400_000) * 86_400_000;
+          const cur = byDay.get(day) ?? { sq: 0, n: 0 };
+          cur.sq += v * v;
+          cur.n += 1;
+          byDay.set(day, cur);
+        }
+        data = [...byDay.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([day, { sq, n }]) => [day, Number((Math.sqrt(sq / n) * 100).toFixed(3))]);
+      } else {
+        data = points
+          .map((h): [number, number] | null => {
+            const v = pickVal(h);
+            return v === null ? null : [h.time, Number((v * 100).toFixed(3))];
+          })
+          .filter((d): d is [number, number] => d !== null);
+      }
+      return {
+        name:
+          results.length > 1 ? `${result.name} · ${systemNames[system] ?? system}` : (systemNames[system] ?? system),
+        type: 'line' as const,
+        showSymbol: true,
+        symbolSize: bucket === 'day' ? 6 : 4,
+        lineStyle: {
+          width: 1.7,
+          color: results.length > 1 ? fileColors[i % fileColors.length] : systemColor(system),
+          type: i === 0 ? ('solid' as const) : ('dashed' as const),
+        },
+        itemStyle: { color: results.length > 1 ? fileColors[i % fileColors.length] : systemColor(system) },
+        data,
+      };
+    });
   });
   return {
     textStyle: chartText,
@@ -305,7 +496,49 @@ export function hourlyOption(results: ProductComparison[]): EChartsCoreOption {
     tooltip: { ...tooltipStyle, trigger: 'axis' },
     grid: { left: 64, right: 24, top: 52, bottom: 40 },
     xAxis: { type: 'time', axisLabel: { ...chartText, formatter: utcAxisLabel }, ...timeAxisStyle },
-    yAxis: { type: 'value', scale: true, ...valueAxisStyle('轨道三维 RMS / cm') },
+    yAxis: { type: 'value', scale: true, ...valueAxisStyle(yTitle) },
     series,
   };
+}
+
+/** Render an ECharts option on a clean white paper background (2x DPI) for papers and Word/PPT reports. */
+export function renderPaperChartPng(option: EChartsCoreOption, width = 1080, height = 420): string {
+  const host = document.createElement('div');
+  host.style.position = 'fixed';
+  host.style.left = '-99999px';
+  host.style.width = `${width}px`;
+  host.style.height = `${height}px`;
+  document.body.appendChild(host);
+  const instance = echarts.init(host, undefined, { renderer: 'canvas', width, height });
+  try {
+    const lightText = { color: '#1f2937', fontFamily: chartText.fontFamily };
+    const patchAxis = (axis: unknown): unknown => {
+      if (Array.isArray(axis)) return axis.map(patchAxis);
+      if (!axis || typeof axis !== 'object') return axis;
+      const obj = axis as Record<string, unknown>;
+      return {
+        ...obj,
+        nameTextStyle: { ...(obj.nameTextStyle as object | undefined), color: '#1f2937' },
+        axisLabel: { ...(obj.axisLabel as object | undefined), color: '#374151' },
+        axisLine: { lineStyle: { color: '#9ca3af' } },
+        splitLine: { lineStyle: { color: '#e5e7eb' } },
+      };
+    };
+    const raw = option as Record<string, unknown>;
+    const paperOption: EChartsCoreOption = {
+      ...option,
+      animation: false,
+      backgroundColor: '#ffffff',
+      textStyle: lightText,
+      legend: raw.legend ? { ...(raw.legend as object), textStyle: { color: '#1f2937' } } : undefined,
+      xAxis: patchAxis(raw.xAxis) as EChartsCoreOption['xAxis'],
+      yAxis: patchAxis(raw.yAxis) as EChartsCoreOption['yAxis'],
+      dataZoom: undefined,
+    };
+    instance.setOption(paperOption, true);
+    return instance.getDataURL({ type: 'png', pixelRatio: 2, backgroundColor: '#ffffff' });
+  } finally {
+    instance.dispose();
+    host.remove();
+  }
 }

@@ -8,16 +8,102 @@ import type {
   HubStreamView,
 } from '../../../contracts';
 
-export function isProductStreamCandidate(s: Pick<HubStreamView, 'kind' | 'productType' | 'dataType'>): boolean {
-  if (s.kind === 'SSR') return true;
+export const STREAM_ROLE_ORDER: readonly HubStreamKind[] = ['OBS', 'SSR', 'BIAS', 'ATMO', 'EPH'];
+
+export const STREAM_ROLE_OPTIONS: readonly {
+  value: HubStreamKind;
+  label: string;
+  shortLabel: string;
+  color: string;
+}[] = [
+  { value: 'OBS', label: 'OBS · 观测流', shortLabel: 'OBS', color: 'blue' },
+  { value: 'EPH', label: 'EPH · 广播星历', shortLabel: 'EPH', color: 'purple' },
+  { value: 'SSR', label: 'SSR · 轨钟产品', shortLabel: 'SSR', color: 'cyan' },
+  { value: 'BIAS', label: 'OSB · 独立偏差', shortLabel: 'OSB', color: 'geekblue' },
+  { value: 'ATMO', label: 'ATMO · 区域大气', shortLabel: 'ATMO', color: 'gold' },
+];
+
+export function streamRoleShortLabel(role: HubStreamKind): string {
+  switch (role) {
+    case 'OBS':
+      return 'OBS';
+    case 'EPH':
+      return 'EPH';
+    case 'SSR':
+      return 'SSR';
+    case 'BIAS':
+      return 'OSB';
+    case 'ATMO':
+      return 'ATMO';
+  }
+}
+
+export function streamRoles(
+  s: Pick<HubStreamView, 'kind' | 'dataType'> & { roles?: HubStreamKind[] },
+): HubStreamKind[] {
+  if (s.roles && s.roles.length > 0) {
+    const set = new Set<HubStreamKind>(s.roles);
+    return STREAM_ROLE_ORDER.filter((k) => set.has(k));
+  }
+  const set = new Set<HubStreamKind>([s.kind]);
+  const upper = s.dataType.toUpperCase();
+  if (upper.includes('OBS')) set.add('OBS');
+  if (upper.includes('ORB') || upper.includes('CLK')) set.add('SSR');
+  if ((upper.includes('OSB') || upper.includes('BIAS')) && s.kind !== 'SSR') set.add('BIAS');
+  if (upper.includes('TROP') || upper.includes('ION')) set.add('ATMO');
+  return STREAM_ROLE_ORDER.filter((k) => set.has(k));
+}
+
+export function streamHasRole(
+  s: Pick<HubStreamView, 'kind' | 'dataType'> & { roles?: HubStreamKind[] },
+  role: HubStreamKind,
+): boolean {
+  return streamRoles(s).includes(role);
+}
+
+export function isObsStreamCandidate(
+  s: Pick<HubStreamView, 'kind' | 'dataType'> & { roles?: HubStreamKind[] },
+): boolean {
+  return streamHasRole(s, 'OBS');
+}
+
+export function isProductStreamCandidate(
+  s: Pick<HubStreamView, 'kind' | 'productType' | 'dataType'> & { roles?: HubStreamKind[] },
+): boolean {
+  if (streamHasRole(s, 'SSR')) return true;
   if (s.productType === 'HAS' || s.productType === 'B2B') return true;
   const upper = s.dataType.toUpperCase();
   return upper.includes('ORB') || upper.includes('CLK');
 }
 
+export function isBiasStreamCandidate(
+  s: Pick<HubStreamView, 'kind' | 'dataType'> & { roles?: HubStreamKind[] },
+): boolean {
+  return streamHasRole(s, 'BIAS');
+}
+
+export function isAtmoStreamCandidate(
+  s: Pick<HubStreamView, 'kind' | 'dataType'> & { roles?: HubStreamKind[] },
+): boolean {
+  return streamHasRole(s, 'ATMO');
+}
+
+export function isEphStreamCandidate(
+  s: Pick<HubStreamView, 'kind' | 'dataType'> & { roles?: HubStreamKind[] },
+): boolean {
+  return streamHasRole(s, 'EPH');
+}
+
 export function formatProductStreamOptionLabel(s: HubStreamView): string {
-  const tag = s.productType === 'HAS' ? ' · HAS' : s.productType === 'B2B' ? ' · B2b' : '';
-  return `${s.mountpoint}${tag} (${s.casterHost})`;
+  const roles = streamRoles(s);
+  const roleBadge = roles.length > 1 ? ` [${roles.map(streamRoleShortLabel).join('|')}]` : '';
+  const tag =
+    !roles.includes('OBS') && (s.productType === 'HAS' || s.productType === 'B2B')
+      ? s.productType === 'HAS'
+        ? ' · HAS'
+        : ' · B2b'
+      : '';
+  return `${s.mountpoint}${roleBadge}${tag} (${s.casterHost})`;
 }
 
 export function formatBps(bps: number): string {
@@ -49,6 +135,16 @@ export function inferDataTypeForKind(kind: HubStreamKind): string {
     default:
       return 'ORB|CLK|CODE_OSB|PHASE_OSB|EPH';
   }
+}
+
+export function inferDataTypeForRoles(roles: HubStreamKind[]): string {
+  const tokens: string[] = [];
+  for (const r of roles) {
+    for (const tok of inferDataTypeForKind(r).split('|')) {
+      if (tok && !tokens.includes(tok)) tokens.push(tok);
+    }
+  }
+  return tokens.length ? tokens.join('|') : 'OBS|EPH';
 }
 
 export function groupToDraft(g: HubGroupView): HubGroupInput {
@@ -95,15 +191,19 @@ export function groupToDraft(g: HubGroupView): HubGroupInput {
 function normProfile(p?: HubSolverProfile | null) {
   if (!p) return null;
   return {
-    mode: p.mode,
+    mode: p.mode === 'PPP-AR' ? 'PPP' : p.mode,
+    arMode: p.arMode ?? (p.mode === 'SPP' || p.mode === 'RTD' || p.mode === 'PPP' ? '0' : '2'),
     motion: p.motion,
+    obsQuality: p.obsQuality ?? 'DEFAULT',
+    dynamics: p.dynamics || (p.motion === 'static' ? 'STATIC' : 'DEFAULT'),
+    domain: p.domain ?? 'DEFAULT',
+    environment: p.environment ?? 'DEFAULT',
     systems: p.systems,
     elevMaskDeg: p.elevMaskDeg,
     sampleIntervalSec: p.sampleIntervalSec,
     ssrCodeOsb: p.ssrCodeOsb,
     baseOptPath: p.baseOptPath ?? null,
     atxFilePath: p.atxFilePath ?? null,
-    dcbFilePath: p.dcbFilePath ?? null,
   };
 }
 

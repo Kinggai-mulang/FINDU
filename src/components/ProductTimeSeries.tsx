@@ -11,12 +11,18 @@ export function ProductTimeSeries({
   metric,
   all,
   label,
+  highlighted,
+  focusMode = false,
+  height = 420,
 }: {
   results: ProductComparison[];
   satellites: string | string[];
   metric: SeriesKey;
   all: boolean;
   label: string;
+  highlighted?: string[];
+  focusMode?: boolean;
+  height?: number;
 }) {
   const selection = JSON.stringify(satellites);
   const multi = Array.isArray(satellites);
@@ -72,9 +78,14 @@ export function ProductTimeSeries({
     });
     sent.current = traces;
   }, [traces, selection, all, range]);
+  const highlightKey = JSON.stringify(highlighted ?? []);
   const option = useMemo(
-    () => seriesOption(results, JSON.parse(selection), metric, drawings),
-    [results, selection, metric, drawings],
+    () =>
+      seriesOption(results, JSON.parse(selection), metric, drawings, {
+        highlighted: JSON.parse(highlightKey) as string[],
+        focusMode,
+      }),
+    [results, selection, metric, drawings, highlightKey, focusMode],
   );
   const drawn = drawings.reduce((n, d) => n + d.data.length / 2, 0),
     raw = drawings.reduce((n, d) => n + d.rawCount, 0);
@@ -90,7 +101,7 @@ export function ProductTimeSeries({
         key={results.map((r) => `${r.epochs[0]}:${r.epochs.at(-1)}`).join('|')}
         label={label}
         option={option}
-        height={420}
+        height={height}
         onTimeRange={(start, end) => setRange([start, end])}
       />
     </>

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { Button, Segmented, Space, Table, Tag, Tooltip } from 'antd';
 import { CloseOutlined, ExportOutlined } from '@ant-design/icons';
 import type { ResultSet, Solution } from '../../../contracts';
@@ -25,6 +25,7 @@ export interface RealtimeComparePanelProps {
   onRemoveSession: (sessionKey: string) => void;
   onClose: () => void;
   onExportToAnalysis?: () => void;
+  historyAction?: ReactNode;
 }
 
 const fmtPair = (rms: number | null, std: number | null) =>
@@ -38,6 +39,7 @@ export function RealtimeComparePanel({
   onRemoveSession,
   onClose,
   onExportToAnalysis,
+  historyAction,
 }: RealtimeComparePanelProps) {
   const [recentMin, setRecentMin] = useState<number>(15);
   const [customWindow, setCustomWindow] = useState<Window>({});
@@ -200,6 +202,7 @@ export function RealtimeComparePanel({
               </Button>
             </Tooltip>
           )}
+          {historyAction}
           <Button size="small" icon={<CloseOutlined />} onClick={onClose}>
             收起对比
           </Button>

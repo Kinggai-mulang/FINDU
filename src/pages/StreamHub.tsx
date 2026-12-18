@@ -1,5 +1,5 @@
 import capacity from '../../contracts/capacity.json';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   App as AntApp,
@@ -35,6 +35,8 @@ import {
   FolderOpenOutlined,
   GlobalOutlined,
   LineChartOutlined,
+  NodeCollapseOutlined,
+  NodeExpandOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
   PlusOutlined,
@@ -54,7 +56,6 @@ import type {
   HubSolverMode,
   HubSolverProfile,
   HubStorageLevel,
-  HubStreamFormat,
   HubStreamInput,
   HubStreamKind,
   HubStreamView,
@@ -63,6 +64,15 @@ import type {
   StreamHubSnapshot,
 } from '../../contracts';
 import DayNightGlobe, { stationPillMeta, type GlobeFocusTarget } from '../components/DayNightGlobe';
+import { BatchHistoryCompareButton } from '../components/BatchHistoryCompareButton';
+import { ArModePicker, SatSysPicker, SolverModePicker, SolverTierSliders } from '../components/SolverControls';
+import {
+  arShortLabel,
+  dynamicsShortLabel,
+  modeMetaByHub,
+  normalizeHubMode,
+  type SolverTiersValue,
+} from '../services/solver-meta';
 import { exportText, isDesktop, pickPath, readJsonFile } from '../services/files';
 import { useEngine, workbenchEngine as engine } from '../services/native-engine';
 import {
@@ -70,9 +80,10 @@ import {
   formatCountryLabel,
   inferContinentFromGeo,
   inferHubStreamKind,
+  inferHubStreamRoles,
   parseConstellations,
   ssrContents,
-  ssrContentsLabel,
+  streamPoolCategories,
   streamPoolCategory,
   type ConstellationCode,
   type StreamPoolCategory,
@@ -85,11 +96,17 @@ import {
   formatProductStreamOptionLabel,
   groupToDraft,
   hasInstanceOverride,
-  inferDataTypeForKind,
+  inferDataTypeForRoles,
   instanceSubtitle,
+  isAtmoStreamCandidate,
+  isBiasStreamCandidate,
+  isEphStreamCandidate,
   isGroupDraftDirty,
+  isObsStreamCandidate,
   isProductStreamCandidate,
+  STREAM_ROLE_OPTIONS,
   streamGroupMemberships,
+  streamRoles,
 } from './hub/helpers';
 import { StationConfigDrawer } from './hub/StationConfigDrawer';
 import { StorageArchiveDrawer } from './hub/StorageArchiveDrawer';
@@ -99,19 +116,18 @@ import '../stream-hub.css';
 
 type HubTab = 'overview' | 'accounts' | 'streams' | 'groups';
 
-function streamKindTag(kind: HubStreamKind, contents: string[] = []) {
-  const content = ssrContentsLabel(contents);
+function streamKindTag(kind: HubStreamKind) {
   switch (kind) {
     case 'OBS':
-      return <Tag color="blue">OBS 观测</Tag>;
-    case 'SSR':
-      return <Tag color="cyan">{content ? `SSR · ${content}` : 'SSR · 内容待确认'}</Tag>;
-    case 'BIAS':
-      return <Tag color="geekblue">{content || 'OSB 偏差'}</Tag>;
+      return <Tag color="blue">OBS</Tag>;
     case 'EPH':
-      return <Tag color="purple">EPH 星历</Tag>;
+      return <Tag color="purple">EPH</Tag>;
+    case 'SSR':
+      return <Tag color="cyan">SSR</Tag>;
+    case 'BIAS':
+      return <Tag color="geekblue">OSB</Tag>;
     case 'ATMO':
-      return <Tag color="gold">ATMO 大气</Tag>;
+      return <Tag color="gold">ATMO</Tag>;
   }
 }
 
@@ -142,6 +158,10 @@ const PREVIEW_HUB: StreamHubSnapshot = {
     runningInstances: 3,
     fixedInstances: 2,
     floatInstances: 1,
+    warnInstances: 0,
+    errorInstances: 0,
+    startingInstances: 0,
+    noneInstances: 0,
     sppInstances: 0,
     loopbackPort: 0,
   },
@@ -184,6 +204,7 @@ const PREVIEW_HUB: StreamHubSnapshot = {
       id: 'preview-ssr',
       name: 'WHU 实时 SSR 产品流',
       kind: 'SSR',
+      roles: ['SSR'],
       casterHost: 'ntrip.gnsslab.cn',
       casterPort: 2101,
       mountpoint: 'SSRA00WHU0',
@@ -214,6 +235,7 @@ const PREVIEW_HUB: StreamHubSnapshot = {
       id: 'preview-obs-whu',
       name: 'WHU_UBX_X20 流动站',
       kind: 'OBS',
+      roles: ['OBS'],
       casterHost: '8.148.22.229',
       casterPort: 1002,
       mountpoint: 'WHU_UBX_X20',
@@ -244,6 +266,7 @@ const PREVIEW_HUB: StreamHubSnapshot = {
       id: 'preview-obs-brst',
       name: 'BRUX00BEL0 欧洲基准站',
       kind: 'OBS',
+      roles: ['OBS'],
       casterHost: 'ntrip.gnsslab.cn',
       casterPort: 2101,
       mountpoint: 'BRUX00BEL0',
@@ -285,9 +308,14 @@ const PREVIEW_HUB: StreamHubSnapshot = {
       defaultEphStreamId: null,
       defaultBaseObsStreamId: null,
       defaultProfile: {
-        mode: 'PPP-AR',
+        mode: 'PPP',
+        arMode: '2',
         motion: 'static',
-        systems: 'SYSGPS|SYSGLO|SYSGAL|SYSBDS|SYSQZS',
+        obsQuality: 'DEFAULT',
+        dynamics: 'STATIC',
+        domain: 'DEFAULT',
+        environment: 'DEFAULT',
+        systems: 'G,E,C,J',
         elevMaskDeg: 10,
         sampleIntervalSec: 1,
         ssrCodeOsb: true,
@@ -453,10 +481,35 @@ export interface StreamHubProps {
 }
 
 export default function StreamHub({ active = true, onOpenMonitor, onResults }: StreamHubProps) {
-  const { message, modal } = AntApp.useApp();
-  const { confirmStoppedStreams, modalElement: stoppedStreamsModal } = useStoppedStreamsPrompt();
   const liveHubSnapshot = useEngine((s) => s.streamHub);
-  const hub = isDesktop() ? liveHubSnapshot : (liveHubSnapshot ?? PREVIEW_HUB);
+  useEffect(() => {
+    if (isDesktop() && !liveHubSnapshot) {
+      void engine.refreshHub().catch(() => undefined);
+    }
+  }, [liveHubSnapshot]);
+  // Freeze the snapshot identity while hidden so the keepalive StreamHub body skips all re-renders off-page.
+  const frozenHubRef = useRef<StreamHubSnapshot | undefined>(liveHubSnapshot);
+  if (active || !frozenHubRef.current) {
+    frozenHubRef.current = liveHubSnapshot;
+  }
+  const hub = isDesktop() ? frozenHubRef.current : (frozenHubRef.current ?? PREVIEW_HUB);
+  return <StreamHubBody active={active} hub={hub} onOpenMonitor={onOpenMonitor} onResults={onResults} />;
+}
+
+interface StreamHubBodyProps extends StreamHubProps {
+  active: boolean;
+  hub?: StreamHubSnapshot;
+}
+
+const StreamHubBody = memo(function StreamHubBody({ active, hub, onOpenMonitor, onResults }: StreamHubBodyProps) {
+  const { message, modal } = AntApp.useApp();
+  const {
+    confirmStoppedStreams,
+    confirmStoppedStreamsChoice,
+    modalElement: stoppedStreamsModal,
+  } = useStoppedStreamsPrompt();
+  const bulkLaunch = hub?.bulkLaunch ?? null;
+  const bulkActive = Boolean(bulkLaunch?.active);
   const refStore = useStationReferenceStore();
 
   const [tab, setTab] = useState<HubTab>('overview');
@@ -481,7 +534,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
   const [mountDetails, setMountDetails] = useState<NtripMountpoint | null>(null);
   const [mountGgaLatitude, setMountGgaLatitude] = useState<number | null>(null);
   const [mountGgaLongitude, setMountGgaLongitude] = useState<number | null>(null);
-  const [overviewFilter, setOverviewFilter] = useState<'ALL' | 'FIX' | 'FLOAT' | 'ISSUE'>('ALL');
+  const [overviewFilter, setOverviewFilter] = useState<'ALL' | 'FIX' | 'FLOAT' | 'WARN' | 'ISSUE'>('ALL');
   const [focusTarget, setFocusTarget] = useState<GlobeFocusTarget | null>(null);
   const focusTokenRef = useRef(1);
 
@@ -521,6 +574,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
   const [manualStream, setManualStream] = useState<HubStreamInput>({
     name: '',
     kind: 'OBS',
+    roles: ['OBS'],
     casterHost: '',
     casterPort: 1002,
     mountpoint: '',
@@ -568,11 +622,11 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
   const [stoppingAll, setStoppingAll] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
-  useEffect(() => {
-    if (isDesktop() && !liveHubSnapshot) {
-      void engine.refreshHub().catch(() => undefined);
-    }
-  }, [liveHubSnapshot]);
+  const deferredOverviewSearch = useDeferredValue(overviewSearch);
+  const deferredMountSearch = useDeferredValue(mountSearch);
+  const deferredPoolSearch = useDeferredValue(poolSearch);
+  const deferredObsPickerSearch = useDeferredValue(obsPickerSearch);
+  const deferredGroupStationSearch = useDeferredValue(groupStationSearch);
 
   const allInstances = useMemo(() => (hub ? hub.groups.flatMap((g) => g.instances) : []), [hub]);
 
@@ -814,15 +868,15 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
       ATMO: { total: 0, online: 0, error: 0 },
     };
     for (const s of hub?.streams ?? []) {
-      const cat = streamPoolCategory(s.kind);
+      const cats = streamPoolCategories(streamRoles(s));
       stats.ALL.total += 1;
-      stats[cat].total += 1;
+      for (const cat of cats) stats[cat].total += 1;
       if (s.state === 'streaming') {
         stats.ALL.online += 1;
-        stats[cat].online += 1;
+        for (const cat of cats) stats[cat].online += 1;
       } else if (s.state === 'error') {
         stats.ALL.error += 1;
-        stats[cat].error += 1;
+        for (const cat of cats) stats[cat].error += 1;
       }
     }
     return stats;
@@ -830,13 +884,27 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
 
   // Right-side group -> station tree filtering
   const filteredGroupsTree = useMemo(() => {
-    const q = overviewSearch.trim().toLowerCase();
+    const q = deferredOverviewSearch.trim().toLowerCase();
     return (hub?.groups ?? [])
       .map((g) => {
         const groupMatched = q ? g.name.toLowerCase().includes(q) : false;
         const stations = g.instances.filter((inst) => {
-          if (overviewFilter === 'FIX' && inst.solution !== 'FIX' && inst.solution !== 'HOLD') return false;
-          if (overviewFilter === 'FLOAT' && inst.solution !== 'FLOAT') return false;
+          if (
+            overviewFilter === 'FIX' &&
+            (inst.state !== 'running' || (inst.solution !== 'FIX' && inst.solution !== 'HOLD'))
+          ) {
+            return false;
+          }
+          if (overviewFilter === 'FLOAT' && (inst.state !== 'running' || inst.solution !== 'FLOAT')) return false;
+          if (
+            overviewFilter === 'WARN' &&
+            !(
+              inst.state === 'starting' ||
+              (inst.state === 'running' && (inst.solution === 'NONE' || inst.solution === 'SPP'))
+            )
+          ) {
+            return false;
+          }
           if (overviewFilter === 'ISSUE' && inst.state !== 'error') return false;
           if (!q || groupMatched) return true;
           return (
@@ -850,7 +918,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
         return { group: g, stations };
       })
       .filter(({ stations }) => (overviewFilter === 'ALL' && !q ? true : stations.length > 0));
-  }, [hub?.groups, overviewFilter, overviewSearch]);
+  }, [deferredOverviewSearch, hub?.groups, overviewFilter]);
 
   const existingStreamKeySet = useMemo(() => {
     const set = new Set<string>();
@@ -908,7 +976,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
   }, [enrichedMountpoints, mountCatFilter, mountContinentFilter]);
 
   const filteredMountpoints = useMemo(() => {
-    const q = mountSearch.trim().toLowerCase();
+    const q = deferredMountSearch.trim().toLowerCase();
     return enrichedMountpoints.filter((m) => {
       if (mountCatFilter !== 'ALL' && m.poolCategory !== mountCatFilter) return false;
       if (mountContinentFilter !== 'ALL' && m.continent !== mountContinentFilter) return false;
@@ -929,18 +997,19 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
       );
     });
   }, [
+    deferredMountSearch,
     enrichedMountpoints,
     mountCatFilter,
     mountConstellationFilter,
     mountContinentFilter,
     mountCountryFilter,
-    mountSearch,
   ]);
 
-  const allFilteredMountsSelected = useMemo(
-    () => filteredMountpoints.length > 0 && filteredMountpoints.every((m) => checkedMounts.includes(m.mountpoint)),
-    [checkedMounts, filteredMountpoints],
-  );
+  const allFilteredMountsSelected = useMemo(() => {
+    if (!filteredMountpoints.length) return false;
+    const checkedSet = new Set(checkedMounts);
+    return filteredMountpoints.every((m) => checkedSet.has(m.mountpoint));
+  }, [checkedMounts, filteredMountpoints]);
 
   const poolHostOptions = useMemo(() => {
     const counts = new Map<string, number>();
@@ -956,9 +1025,9 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
 
   // Filtered Active Stream Pool rows
   const filteredPoolStreams = useMemo(() => {
-    const q = poolSearch.trim().toLowerCase();
+    const q = deferredPoolSearch.trim().toLowerCase();
     return (hub?.streams ?? []).filter((s) => {
-      if (poolCatTab !== 'ALL' && streamPoolCategory(s.kind) !== poolCatTab) return false;
+      if (poolCatTab !== 'ALL' && !streamPoolCategories(streamRoles(s)).includes(poolCatTab)) return false;
       if (poolStatusFilter !== 'ALL' && s.state !== poolStatusFilter) return false;
       if (poolHostFilter !== 'ALL' && s.casterHost.toLowerCase() !== poolHostFilter.toLowerCase()) return false;
       if (!q) return true;
@@ -971,15 +1040,16 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
         (s.lastError ?? '').toLowerCase().includes(q)
       );
     });
-  }, [hub?.streams, poolCatTab, poolHostFilter, poolSearch, poolStatusFilter]);
+  }, [deferredPoolSearch, hub?.streams, poolCatTab, poolHostFilter, poolStatusFilter]);
 
-  const allFilteredPoolSelected = useMemo(
-    () => filteredPoolStreams.length > 0 && filteredPoolStreams.every((s) => checkedPoolIds.includes(s.id)),
-    [checkedPoolIds, filteredPoolStreams],
-  );
+  const allFilteredPoolSelected = useMemo(() => {
+    if (!filteredPoolStreams.length) return false;
+    const checkedSet = new Set(checkedPoolIds);
+    return filteredPoolStreams.every((s) => checkedSet.has(s.id));
+  }, [checkedPoolIds, filteredPoolStreams]);
 
   // OBS Picker inside Group Orchestrator
-  const obsStreamsAll = useMemo(() => (hub?.streams ?? []).filter((s) => s.kind === 'OBS'), [hub?.streams]);
+  const obsStreamsAll = useMemo(() => (hub?.streams ?? []).filter((s) => isObsStreamCandidate(s)), [hub?.streams]);
 
   const obsHostOptions = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1018,7 +1088,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
   }, [obsPickerContinent, obsPickerHost, obsStreamsAll]);
 
   const obsStreamsSorted = useMemo(() => {
-    const q = obsPickerSearch.trim().toLowerCase();
+    const q = deferredObsPickerSearch.trim().toLowerCase();
     const list = obsStreamsAll.filter((s) => {
       if (obsPickerHost !== 'ALL' && s.casterHost.toLowerCase() !== obsPickerHost.toLowerCase()) return false;
       const cont = s.continent || inferContinentFromGeo(s.latitude, s.longitude, s.country, 'OBS');
@@ -1042,12 +1112,13 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
       }
       return a.stationCode.localeCompare(b.stationCode);
     });
-  }, [obsPickerContinent, obsPickerCountry, obsPickerHost, obsPickerSearch, obsStreamsAll, stationSortBy]);
+  }, [deferredObsPickerSearch, obsPickerContinent, obsPickerCountry, obsPickerHost, obsStreamsAll, stationSortBy]);
 
-  const allObsPickerSelected = useMemo(
-    () => obsStreamsSorted.length > 0 && obsStreamsSorted.every((s) => checkedObsIds.includes(s.id)),
-    [checkedObsIds, obsStreamsSorted],
-  );
+  const allObsPickerSelected = useMemo(() => {
+    if (!obsStreamsSorted.length) return false;
+    const checkedSet = new Set(checkedObsIds);
+    return obsStreamsSorted.every((s) => checkedSet.has(s.id));
+  }, [checkedObsIds, obsStreamsSorted]);
 
   const handleFetchSourcetable = async () => {
     if (!casterHost.trim()) {
@@ -1099,11 +1170,16 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
       for (const mpName of checkedMounts) {
         const m = enrichedMountpoints.find((item) => item.mountpoint === mpName);
         if (!m) continue;
-        const kind = m.inferredKind;
+        const roles = inferHubStreamRoles(m);
+        const kind = roles[0] ?? m.inferredKind;
         const matchedRef = matchStationReference([m.mountpoint, m.identifier], refStore.igsStations, refStore.sinex);
+        const ssrParts = ssrContents(m.messages, m.details);
+        const baseDt = inferDataTypeForRoles(roles);
+        const mergedDt = ssrParts.length ? [...new Set([...baseDt.split('|'), ...ssrParts])].join('|') : baseDt;
         batch.push({
           name: m.identifier ? `${m.mountpoint} (${m.identifier})` : m.mountpoint,
           kind,
+          roles,
           casterHost: targetHost,
           casterPort,
           mountpoint: m.mountpoint,
@@ -1111,9 +1187,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
           anonymous: m.authentication === 'N',
           nmea: m.nmea,
           details: m.details,
-          dataType: ['SSR', 'BIAS'].includes(kind)
-            ? ssrContents(m.messages, m.details).join('|') || inferDataTypeForKind(kind)
-            : inferDataTypeForKind(kind),
+          dataType: mergedDt,
           productType: 'SSR',
           stationCode: matchedRef?.code ?? m.mountpoint.slice(0, 9),
           country: m.country || matchedRef?.countryName || '',
@@ -1182,7 +1256,6 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
         nmea: manualStream.nmea,
         latitude: manualStream.latitude,
         longitude: manualStream.longitude,
-        format: manualStream.format,
         productType: manualStream.productType,
       });
       setManualTestResult({ ok: true, text: res });
@@ -1280,6 +1353,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
         batch.push({
           name: `${mount} (${host}:${port})`,
           kind: manualStream.kind,
+          roles: manualStream.roles?.length ? manualStream.roles : [manualStream.kind],
           casterHost: host,
           casterPort: port,
           mountpoint: mount,
@@ -1386,18 +1460,21 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
       message.warning(`单组进程建议上限为 ${capacity.hubGroupInstances} 路，请新建分组继续编排`);
       return;
     }
-    const nextMode: HubSolverMode =
-      (inst.profileOverride?.mode ?? groupDraft.defaultProfile.mode) === 'PPP-AR' ? 'PPP' : 'PPP-AR';
+    const curProfile = inst.profileOverride ?? groupDraft.defaultProfile;
+    const curMode = normalizeHubMode(curProfile.mode);
+    const curAr = curProfile.arMode ?? (curProfile.mode === 'PPP' ? '0' : '2');
+    const nextAr = curAr === '0' ? '2' : '0';
     const clonedProfile: HubSolverProfile = {
-      ...(inst.profileOverride ?? groupDraft.defaultProfile),
-      mode: nextMode,
+      ...curProfile,
+      mode: curMode,
+      arMode: nextAr,
     };
     const nextInstances = [...groupDraft.instances];
     const insertAt = afterIdx + 1;
     nextInstances.splice(insertAt, 0, {
       ...inst,
       id: undefined,
-      label: `${inst.station} · ${nextMode} 对比`,
+      label: `${inst.station} · ${curMode}${nextAr === '0' ? '-浮点' : '-AR'} 对比`,
       profileOverride: clonedProfile,
     });
     setGroupDraft({ ...groupDraft, instances: nextInstances });
@@ -1488,28 +1565,51 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
 
   const handleStartGroupWithCheck = useCallback(
     async (groupId: string, groupName?: string) => {
+      if (bulkActive) {
+        message.info('后台正在批量拉起中，请稍候或先取消当前批次');
+        return false;
+      }
       const stopped = await engine.checkHubSolverStreams([groupId], []).catch(() => []);
-      if (!(await confirmStoppedStreams(stopped, groupName))) return false;
-      await engine.startHubGroup(groupId);
+      const choice = await confirmStoppedStreamsChoice(stopped, groupName);
+      if (choice.action === 'cancel') return false;
+      const res = await engine.launchHubBulk({
+        label: groupName ? `开启分组「${groupName}」` : '开启测站分组',
+        mode: 'group',
+        groupId,
+        streamIds: choice.action === 'start-with-streams' ? choice.streamIds : [],
+      });
+      if (!res.accepted) {
+        message.info(res.message);
+        return false;
+      }
       return true;
     },
-    [confirmStoppedStreams],
+    [bulkActive, confirmStoppedStreamsChoice, message],
   );
 
   const handleStartAllGroupsWithCheck = useCallback(async () => {
+    if (bulkActive) {
+      message.info('后台正在批量拉起中，请查看顶部进度条或先取消当前批次');
+      return;
+    }
     const allGroupIds = (hub?.groups ?? []).map((g) => g.id);
     const stopped = await engine.checkHubSolverStreams(allGroupIds, []).catch(() => []);
-    if (!(await confirmStoppedStreams(stopped, '全部测站组'))) return;
+    const choice = await confirmStoppedStreamsChoice(stopped, '全部测站组');
+    if (choice.action === 'cancel') return;
     setStartingAll(true);
-    const hideLoading = message.loading('正在后台批量拉起全部测站解算，界面可正常浏览操作…', 0);
     try {
-      const n = await engine.startAllHubGroups();
-      message.success(n > 0 ? `已开启 ${n} 个分组，测站正在逐批产解` : '所有分组已在运行中');
+      const res = await engine.launchHubBulk({
+        label: '全部开启',
+        mode: 'all_groups',
+        streamIds: choice.action === 'start-with-streams' ? choice.streamIds : [],
+      });
+      if (!res.accepted) {
+        message.info(res.message);
+      }
     } finally {
-      hideLoading();
       setStartingAll(false);
     }
-  }, [confirmStoppedStreams, hub?.groups, message]);
+  }, [bulkActive, confirmStoppedStreamsChoice, hub?.groups, message]);
 
   const [stopAllModalOpen, setStopAllModalOpen] = useState(false);
 
@@ -1725,6 +1825,98 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
         </Space>
       </div>
 
+      {bulkLaunch && (
+        <div
+          className={`hub-bulk-banner hub-glass-card ${
+            bulkLaunch.phase === 'error'
+              ? 'is-error'
+              : bulkLaunch.phase === 'done'
+                ? 'is-done'
+                : bulkLaunch.phase === 'cancelled'
+                  ? 'is-warn'
+                  : 'is-active'
+          }`}
+        >
+          <div className="hub-bulk-banner-head">
+            <Space size={8} wrap>
+              <strong>{bulkLaunch.label || '批量拉起'}</strong>
+              <Tag
+                color={
+                  bulkLaunch.phase === 'done'
+                    ? 'green'
+                    : bulkLaunch.phase === 'error'
+                      ? 'red'
+                      : bulkLaunch.phase === 'cancelled'
+                        ? 'gold'
+                        : 'blue'
+                }
+                style={{ marginInlineEnd: 0 }}
+              >
+                {bulkLaunch.phase === 'preparing'
+                  ? '准备配置'
+                  : bulkLaunch.phase === 'solvers'
+                    ? '高速初始化测站'
+                    : bulkLaunch.phase === 'streams'
+                      ? '并发拉起数据流'
+                      : bulkLaunch.phase === 'done'
+                        ? '已完成'
+                        : bulkLaunch.phase === 'cancelled'
+                          ? '已取消'
+                          : '异常'}
+              </Tag>
+              <span className="hub-bulk-banner-meta">
+                {bulkLaunch.active ? (
+                  <>
+                    {bulkLaunch.solversTotal > 0 && (
+                      <>
+                        测站 {bulkLaunch.solversDone}/{bulkLaunch.solversTotal}
+                        {bulkLaunch.solversSkipped > 0 ? `（跳过 ${bulkLaunch.solversSkipped}）` : ''}
+                      </>
+                    )}
+                    {bulkLaunch.solversTotal > 0 && bulkLaunch.streamsTotal > 0 ? ' · ' : ''}
+                    {bulkLaunch.streamsTotal > 0 && (
+                      <>
+                        数据流 {bulkLaunch.streamsDone}/{bulkLaunch.streamsTotal}
+                        {bulkLaunch.streamsSkipped > 0 ? `（已在线 ${bulkLaunch.streamsSkipped}）` : ''}
+                      </>
+                    )}
+                    {' · '}
+                    {(bulkLaunch.elapsedMs / 1000).toFixed(1)}s
+                  </>
+                ) : (
+                  bulkLaunch.error || bulkLaunch.message || '批量任务已结束'
+                )}
+              </span>
+            </Space>
+            {bulkLaunch.active ? (
+              <Button size="small" danger onClick={() => void engine.cancelHubBulkLaunch()}>
+                取消
+              </Button>
+            ) : (
+              <Button size="small" type="text" onClick={() => void engine.dismissHubBulkLaunch()}>
+                关闭
+              </Button>
+            )}
+          </div>
+          {bulkLaunch.active &&
+            (() => {
+              const totalUnits = Math.max(1, bulkLaunch.solversTotal + bulkLaunch.streamsTotal);
+              const doneUnits = Math.min(totalUnits, bulkLaunch.solversDone + bulkLaunch.streamsDone);
+              const pct = Math.round((doneUnits / totalUnits) * 100);
+              return (
+                <Progress
+                  percent={pct}
+                  size="small"
+                  status="active"
+                  showInfo={false}
+                  strokeColor={{ from: '#659fff', to: '#4cd9a0' }}
+                  style={{ margin: '4px 0 0' }}
+                />
+              );
+            })()}
+        </div>
+      )}
+
       {/* Layer 3A: View 1 — Left Telemetry HUD + Right Group-Station Tree */}
       {tab === 'overview' && (
         <>
@@ -1872,8 +2064,8 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                     </span>
                   </div>
                   <div className="hub-hud-sub">
-                    浮点 {totals?.floatInstances ?? 0} · SPP {totals?.sppInstances ?? 0} · 总实例{' '}
-                    {totals?.totalInstances ?? 0}
+                    浮点 {totals?.floatInstances ?? 0} · 警告 {totals?.warnInstances ?? 0} · 异常{' '}
+                    {totals?.errorInstances ?? 0} · 总实例 {totals?.totalInstances ?? 0}
                   </div>
                   <Progress percent={fixPct} showInfo={false} size="small" strokeColor="#45d6b0" />
                 </div>
@@ -1889,12 +2081,6 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                   const uiCpuPct = Number((sys?.uiCpuPercent ?? 0).toFixed(1));
                   const sysCpuPct = Math.round(sys?.cpuPercent ?? 0);
                   const sysMemPct = Math.round(sys?.memPercent ?? 0);
-                  const estStations = totals?.runningInstances || totals?.totalInstances || 0;
-                  const estStreams = totals?.onlineStreams || totals?.totalStreams || hub?.streams.length || 0;
-                  const estEngineCapBytes = (80 + estStreams * 0.5 + estStations * 2.2) * 1_048_576;
-                  const estUiCapBytes =
-                    (180 + Math.min(estStations, 7) * 20 + estStations * 0.8 + estStreams * 0.3) * 1_048_576;
-                  const estTotalCapBytes = estEngineCapBytes + estUiCapBytes;
                   return (
                     <div className="hub-sys-strip" aria-label="程序资源与数据存储占用">
                       <Tooltip
@@ -1926,10 +2112,6 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                             <div>FINDU 合计：{formatBytes(appMemBytes)}</div>
                             <div>IPSClient 引擎：{formatBytes(engineMemBytes)}</div>
                             <div>FINDU 主进程：{formatBytes(uiMemBytes)}</div>
-                            <div style={{ marginTop: 4, color: '#8cc2ff' }}>
-                              理论上限参考：约 {formatBytes(estTotalCapBytes)}（{estStations} 站 · {estStreams}{' '}
-                              流稳态估算，不含分析页大日志）
-                            </div>
                             <div style={{ marginTop: 4, opacity: 0.78 }}>
                               整机参考：{formatBytes(sys?.memUsedBytes ?? 0)} / {formatBytes(sys?.memTotalBytes ?? 0)} (
                               {sysMemPct}%)
@@ -1967,78 +2149,75 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
           </div>
 
           <div className={`hub-overview-right hub-glass-card ${rightCollapsed ? 'minimized' : ''}`}>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
-              <strong style={{ fontSize: 15 }}>
+            <div className="hub-overview-right-head">
+              <strong className="hub-overview-right-title">
                 分组与测站速查 ({hub?.groups.length ?? 0} 组 · {allInstances.length} 站)
               </strong>
-              <Space size={4} wrap>
+              <div className="hub-overview-head-actions">
                 {!rightCollapsed && (
-                  <>
-                    <Button
-                      size="small"
-                      icon={
-                        expandedGroupIds.length >= (hub?.groups.length ?? 0) && (hub?.groups.length ?? 0) > 0 ? (
-                          <CaretDownOutlined />
-                        ) : (
-                          <CaretRightOutlined />
-                        )
+                  <Tooltip
+                    title={
+                      expandedGroupIds.length >= (hub?.groups.length ?? 0) && (hub?.groups.length ?? 0) > 0
+                        ? '折叠全部测站分组'
+                        : '展开全部测站分组'
+                    }
+                  >
+                    <button
+                      type="button"
+                      className="hub-head-icon-btn"
+                      aria-label={
+                        expandedGroupIds.length >= (hub?.groups.length ?? 0) && (hub?.groups.length ?? 0) > 0
+                          ? '折叠全部测站分组'
+                          : '展开全部测站分组'
                       }
                       onClick={() => {
                         const allIds = (hub?.groups ?? []).map((g) => g.id);
                         setExpandedGroupIds((prev) => (prev.length >= allIds.length ? [] : allIds));
                       }}
                     >
-                      {expandedGroupIds.length >= (hub?.groups.length ?? 0) && (hub?.groups.length ?? 0) > 0
-                        ? '全部折叠'
-                        : '全部展开'}
-                    </Button>
-                    <Popconfirm
-                      title="确认开启全部测站组？"
-                      description="将启动所有已启用测站的解算；若存在停用流将先提示确认。"
-                      okText="全部开启"
-                      cancelText="取消"
-                      disabled={allInstances.length === 0}
-                      onConfirm={() => void handleStartAllGroupsWithCheck().catch((err) => message.error(String(err)))}
-                    >
-                      <Button
-                        size="small"
-                        type="text"
-                        icon={<PlayCircleOutlined />}
-                        loading={startingAll}
-                        disabled={allInstances.length === 0}
-                      >
-                        {startingAll ? '拉起中…' : '全部开启'}
-                      </Button>
-                    </Popconfirm>
-                    <Button
-                      size="small"
-                      type="text"
-                      danger
-                      icon={<PauseCircleOutlined />}
-                      loading={stoppingAll}
-                      disabled={(totals?.runningInstances ?? 0) === 0 || stoppingAll}
-                      onClick={() => setStopAllModalOpen(true)}
-                    >
-                      {stoppingAll ? '关闭中…' : '全部关闭'}
-                    </Button>
-                  </>
+                      {expandedGroupIds.length >= (hub?.groups.length ?? 0) && (hub?.groups.length ?? 0) > 0 ? (
+                        <NodeCollapseOutlined />
+                      ) : (
+                        <NodeExpandOutlined />
+                      )}
+                    </button>
+                  </Tooltip>
                 )}
-                <Button size="small" type="text" onClick={() => setRightCollapsed((c) => !c)}>
-                  {rightCollapsed ? '展开面板' : '收起'}
-                </Button>
-              </Space>
+                <Tooltip title={rightCollapsed ? '展开面板' : '收起面板'}>
+                  <button
+                    type="button"
+                    className="hub-head-icon-btn hub-head-caret-btn"
+                    aria-label={rightCollapsed ? '展开面板' : '收起面板'}
+                    onClick={() => setRightCollapsed((c) => !c)}
+                  >
+                    {rightCollapsed ? <CaretRightOutlined /> : <CaretDownOutlined />}
+                  </button>
+                </Tooltip>
+              </div>
             </div>
 
             {!rightCollapsed && (
               <>
+                <div className="hub-global-power-row">
+                  <Button
+                    type="primary"
+                    icon={<PlayCircleOutlined />}
+                    loading={startingAll || bulkActive}
+                    disabled={allInstances.length === 0}
+                    onClick={() => void handleStartAllGroupsWithCheck().catch((err) => message.error(String(err)))}
+                  >
+                    {startingAll || bulkActive ? '正在拉起…' : '全部开启'}
+                  </Button>
+                  <Button
+                    danger
+                    icon={<PauseCircleOutlined />}
+                    loading={stoppingAll}
+                    disabled={(totals?.runningInstances ?? 0) === 0 || stoppingAll}
+                    onClick={() => setStopAllModalOpen(true)}
+                  >
+                    {stoppingAll ? '正在关闭…' : '全部关闭'}
+                  </Button>
+                </div>
                 {selectedInstance &&
                   (() => {
                     const selPill = stationPillMeta(selectedInstance);
@@ -2132,7 +2311,8 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                       { value: 'ALL', label: '全部' },
                       { value: 'FIX', label: '固定解' },
                       { value: 'FLOAT', label: '浮点解' },
-                      { value: 'ISSUE', label: '断流' },
+                      { value: 'WARN', label: '警告' },
+                      { value: 'ISSUE', label: '断流异常' },
                     ]}
                   />
                 </div>
@@ -2156,7 +2336,11 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                       const isRunning = g.state === 'running';
                       const runningCnt = isRunning ? g.instances.filter((i) => i.enabled).length : 0;
                       const fixCnt = g.instances.filter(
-                        (i) => isRunning && i.enabled && (i.solution === 'FIX' || i.solution === 'HOLD'),
+                        (i) =>
+                          isRunning &&
+                          i.enabled &&
+                          i.state === 'running' &&
+                          (i.solution === 'FIX' || i.solution === 'HOLD'),
                       ).length;
                       return (
                         <div key={g.id} className={`hub-tree-group ${isHighlighted ? 'highlighted' : ''}`}>
@@ -2377,20 +2561,31 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                     <strong style={{ color: 'var(--accent-green)' }}>FIX {fixPct}%</strong>
                   </div>
                   {(() => {
-                    const runningTotal = Math.max(1, totals?.runningInstances ?? 0);
-                    const fixW = ((totals?.fixedInstances ?? 0) / runningTotal) * 100;
-                    const floatW = ((totals?.floatInstances ?? 0) / runningTotal) * 100;
-                    const sppW = ((totals?.sppInstances ?? 0) / runningTotal) * 100;
-                    const otherW = Math.max(0, 100 - fixW - floatW - sppW);
+                    const running = totals?.runningInstances ?? 0;
+                    const denom = Math.max(1, running);
+                    const fixN = totals?.fixedInstances ?? 0;
+                    const floatN = totals?.floatInstances ?? 0;
+                    const warnN = totals?.warnInstances ?? 0;
+                    const errN = totals?.errorInstances ?? 0;
+                    const fixW = (fixN / denom) * 100;
+                    const floatW = (floatN / denom) * 100;
+                    const warnW = (warnN / denom) * 100;
+                    const errW = (errN / denom) * 100;
+                    const warnParts = [
+                      (totals?.startingInstances ?? 0) > 0 ? `建连 ${totals?.startingInstances}` : '',
+                      (totals?.noneInstances ?? 0) > 0 ? `NONE ${totals?.noneInstances}` : '',
+                      (totals?.sppInstances ?? 0) > 0 ? `SPP ${totals?.sppInstances}` : '',
+                    ].filter(Boolean);
+                    const warnDetail = warnParts.length ? ` (${warnParts.join(' · ')})` : '';
                     return (
                       <Tooltip
-                        title={`运行 ${totals?.runningInstances ?? 0} 站 · FIX ${totals?.fixedInstances ?? 0} · FLOAT ${totals?.floatInstances ?? 0} · SPP ${totals?.sppInstances ?? 0}`}
+                        title={`运行 ${running} 站 · 固定 ${fixN} · 浮点 ${floatN} · 警告 ${warnN}${warnDetail} · 断流异常 ${errN}`}
                       >
                         <div className="hub-ratio-bar">
                           <i className="seg-fix" style={{ width: `${fixW}%` }} />
                           <i className="seg-float" style={{ width: `${floatW}%` }} />
-                          <i className="seg-spp" style={{ width: `${sppW}%` }} />
-                          <i className="seg-other" style={{ width: `${otherW}%` }} />
+                          <i className="seg-warn" style={{ width: `${warnW}%` }} />
+                          <i className="seg-error" style={{ width: `${errW}%` }} />
                         </div>
                       </Tooltip>
                     );
@@ -3057,8 +3252,14 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                       {
                         title: '分类',
                         key: 'kind',
-                        width: 95,
-                        render: (_, m) => streamKindTag(m.inferredKind, ssrContents(m.messages, m.details)),
+                        width: 110,
+                        render: (_, m) => (
+                          <Space size={2} wrap>
+                            {inferHubStreamRoles(m).map((role) => (
+                              <span key={role}>{streamKindTag(role)}</span>
+                            ))}
+                          </Space>
+                        ),
                       },
                       {
                         title: '大洲 / 国家',
@@ -3112,24 +3313,22 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                     </div>
                     <div className="hub-inline-form" style={{ padding: 0, border: 'none', background: 'transparent' }}>
                       <div className="hub-field">
-                        <label>角色类型</label>
+                        <label>角色标签 (可多选)</label>
                         <Select
+                          mode="multiple"
                           style={{ width: '100%' }}
-                          value={manualStream.kind}
-                          onChange={(kind) =>
+                          value={manualStream.roles?.length ? manualStream.roles : [manualStream.kind]}
+                          onChange={(nextRoles: HubStreamKind[]) => {
+                            const roles = nextRoles.length ? nextRoles : [manualStream.kind];
+                            const kind = roles.includes(manualStream.kind) ? manualStream.kind : roles[0];
                             setManualStream({
                               ...manualStream,
                               kind,
-                              dataType: inferDataTypeForKind(kind),
-                            })
-                          }
-                          options={[
-                            { value: 'OBS', label: 'OBS 测站观测流' },
-                            { value: 'SSR', label: 'SSR 轨道钟差/OSB' },
-                            { value: 'BIAS', label: 'BIAS 独立偏差流' },
-                            { value: 'EPH', label: 'EPH 广播星历流' },
-                            { value: 'ATMO', label: 'ATMO 区域大气流' },
-                          ]}
+                              roles,
+                              dataType: inferDataTypeForRoles(roles),
+                            });
+                          }}
+                          options={STREAM_ROLE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
                         />
                       </div>
                       <div className="hub-field">
@@ -3166,42 +3365,27 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                           onChange={(e) => setManualStream({ ...manualStream, stationCode: e.target.value })}
                         />
                       </div>
-                      <div className="hub-field">
-                        <label>报文帧格式</label>
-                        <Select
-                          style={{ width: '100%' }}
-                          value={manualStream.format ?? 'RTCM3'}
-                          onChange={(format: HubStreamFormat) => setManualStream({ ...manualStream, format })}
-                          options={[
-                            { value: 'RTCM3', label: 'RTCM3 标准帧' },
-                            ...(manualStream.kind === 'OBS'
-                              ? [{ value: 'UNICORE' as const, label: 'Unicore 和芯星通原始帧' }]
-                              : []),
-                            { value: 'RAW', label: '原始二进制流 (HAS/B2b)' },
-                          ]}
-                        />
-                      </div>
-                      {manualStream.kind === 'SSR' && (
-                        <div className="hub-field">
-                          <label>产品制式</label>
-                          <Select
-                            style={{ width: '100%' }}
-                            value={manualStream.productType ?? 'SSR'}
-                            onChange={(productType: HubProductType) =>
-                              setManualStream({
-                                ...manualStream,
-                                productType,
-                                format: productType === 'SSR' ? (manualStream.format ?? 'RTCM3') : 'RAW',
-                              })
-                            }
-                            options={[
-                              { value: 'SSR', label: 'RTCM SSR' },
-                              { value: 'HAS', label: 'Galileo HAS' },
-                              { value: 'B2B', label: 'BDS PPP-B2b' },
-                            ]}
-                          />
-                        </div>
-                      )}
+                      {(manualStream.roles?.length ? manualStream.roles : [manualStream.kind]).includes('SSR') &&
+                        !(manualStream.roles?.length ? manualStream.roles : [manualStream.kind]).includes('OBS') && (
+                          <div className="hub-field">
+                            <label>产品制式</label>
+                            <Select
+                              style={{ width: '100%' }}
+                              value={manualStream.productType ?? 'SSR'}
+                              onChange={(productType: HubProductType) =>
+                                setManualStream({
+                                  ...manualStream,
+                                  productType,
+                                })
+                              }
+                              options={[
+                                { value: 'SSR', label: 'RTCM SSR' },
+                                { value: 'HAS', label: 'Galileo HAS' },
+                                { value: 'B2B', label: 'BDS PPP-B2b' },
+                              ]}
+                            />
+                          </div>
+                        )}
                       <div className="hub-field">
                         <label>认证方式</label>
                         <Select
@@ -3500,12 +3684,25 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                   <Button
                     size="small"
                     disabled={!checkedPoolIds.length}
-                    onClick={() =>
+                    onClick={() => {
+                      if (checkedPoolIds.length > 5) {
+                        void engine
+                          .launchHubBulk({
+                            label: `批量启动 ${checkedPoolIds.length} 路数据流`,
+                            mode: 'streams_only',
+                            streamIds: checkedPoolIds,
+                          })
+                          .then((res) => {
+                            if (!res.accepted) message.info(res.message);
+                          })
+                          .catch((err) => message.error(String(err)));
+                        return;
+                      }
                       void engine
                         .batchToggleHubStreams(checkedPoolIds, true)
                         .then((n) => message.success(`已批量启动 ${n} 路数据流`))
-                        .catch((err) => message.error(String(err)))
-                    }
+                        .catch((err) => message.error(String(err)));
+                    }}
                   >
                     批量启动
                   </Button>
@@ -3566,7 +3763,10 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                   >
                     批量移除
                   </Button>
-                  {checkedPoolIds.some((id) => hub?.streams.find((s) => s.id === id)?.kind === 'OBS') && (
+                  {checkedPoolIds.some((id) => {
+                    const stm = hub?.streams.find((s) => s.id === id);
+                    return Boolean(stm && isObsStreamCandidate(stm));
+                  }) && (
                     <Space size={4}>
                       <Select
                         mode="multiple"
@@ -3588,9 +3788,10 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                         onClick={async () => {
                           setBusyAction(true);
                           try {
-                            const obsIds = checkedPoolIds.filter(
-                              (id) => hub?.streams.find((s) => s.id === id)?.kind === 'OBS',
-                            );
+                            const obsIds = checkedPoolIds.filter((id) => {
+                              const stm = hub?.streams.find((s) => s.id === id);
+                              return Boolean(stm && isObsStreamCandidate(stm));
+                            });
                             const n = await engine.addHubStreamsToGroups(obsIds, poolAddGroupIds);
                             message.success(
                               n > 0 ? `已将所选观测站加入分组（新增 ${n} 路实例）` : '所选观测站已在目标分组中',
@@ -3628,15 +3829,12 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                         <div>
                           <strong>{s.mountpoint}</strong>{' '}
                           {(() => {
-                            const contents = ssrContents(s.observedMessages, s.details, s.observedSsrSubtypes);
-                            const biasOnly =
-                              contents.some((type) => type.endsWith('_OSB')) &&
-                              !contents.includes('CLK') &&
-                              !contents.includes('ORB');
-                            return streamKindTag(
-                              s.kind === 'SSR' && (biasOnly || /^OSB/i.test(s.mountpoint)) ? 'BIAS' : s.kind,
-                              contents,
-                            );
+                            const roles = streamRoles(s);
+                            return roles.map((role) => (
+                              <span key={role} style={{ marginRight: 2 }}>
+                                {streamKindTag(role)}
+                              </span>
+                            ));
                           })()}
                         </div>
                         <div style={{ fontSize: 12, color: 'var(--muted)' }}>
@@ -3835,7 +4033,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
         (() => {
           const curObsInGroup = new Set(groupDraft.instances.map((i) => i.obsStreamId));
           const runtimeMap = new Map((currentGroupRuntime?.instances ?? []).map((i) => [i.id, i]));
-          const q = groupStationSearch.trim().toLowerCase();
+          const q = deferredGroupStationSearch.trim().toLowerCase();
           const indexedInstances = groupDraft.instances
             .map((inst, idx) => ({ inst, idx, rt: inst.id ? runtimeMap.get(inst.id) : undefined }))
             .filter(({ inst, rt }) => {
@@ -3854,8 +4052,9 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
               );
             });
           const otherGroups = (hub?.groups ?? []).filter((g) => g.id !== editingGroupId);
+          const checkedInstSet = new Set(checkedInstIndices);
           const allFilteredChecked =
-            indexedInstances.length > 0 && indexedInstances.every((r) => checkedInstIndices.includes(r.idx));
+            indexedInstances.length > 0 && indexedInstances.every((r) => checkedInstSet.has(r.idx));
 
           const runTransfer = async (copyOnly: boolean) => {
             if (!transferTargetGroupId || !checkedInstIndices.length) return;
@@ -3905,9 +4104,14 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                               name: `第 ${idx} 组 · 实时监测组`,
                               color,
                               defaultProfile: {
-                                mode: 'PPP-AR',
+                                mode: 'PPP',
+                                arMode: '2',
                                 motion: 'static',
-                                systems: 'G,R,E,C,J',
+                                obsQuality: 'DEFAULT',
+                                dynamics: 'STATIC',
+                                domain: 'DEFAULT',
+                                environment: 'DEFAULT',
+                                systems: 'G,E,C,J',
                                 elevMaskDeg: 10,
                                 sampleIntervalSec: 1,
                                 ssrCodeOsb: false,
@@ -3936,7 +4140,9 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                         const isRun = g.state === 'running';
                         const isStarting = g.state === 'starting';
                         const solvedCnt = g.instances.filter((i) => i.state === 'running').length;
-                        const fixCnt = g.instances.filter((i) => i.solution === 'FIX' || i.solution === 'HOLD').length;
+                        const fixCnt = g.instances.filter(
+                          (i) => i.state === 'running' && (i.solution === 'FIX' || i.solution === 'HOLD'),
+                        ).length;
                         const errCnt = g.instances.filter((i) => i.state === 'error').length;
                         const prodStm = hub?.streams.find(
                           (s) =>
@@ -4066,10 +4272,10 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                           ghost
                           style={{ flex: 1 }}
                           icon={<PlayCircleOutlined />}
-                          loading={startingAll}
+                          loading={startingAll || bulkActive}
                           disabled={allInstances.length === 0}
                         >
-                          {startingAll ? '拉起中…' : '全部开启'}
+                          {startingAll || bulkActive ? '拉起中…' : '全部开启'}
                         </Button>
                       </Popconfirm>
                       <Button
@@ -4192,28 +4398,54 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                         />
                       </div>
                       <div className="hub-field">
-                        <label>默认解算算法</label>
-                        <Select
-                          style={{ width: '100%' }}
-                          value={groupDraft.defaultProfile.mode}
-                          onChange={(mode: HubSolverMode) =>
+                        <label>默认解算模式</label>
+                        <SolverModePicker
+                          useHubNames
+                          size="small"
+                          value={normalizeHubMode(groupDraft.defaultProfile.mode)}
+                          onChange={(nextMode) => {
+                            const nextMeta = modeMetaByHub(nextMode);
+                            const curAr =
+                              groupDraft.defaultProfile.arMode ??
+                              (groupDraft.defaultProfile.mode === 'PPP' ? '0' : '2');
                             setGroupDraft({
                               ...groupDraft,
-                              defaultProfile: { ...groupDraft.defaultProfile, mode },
-                            })
-                          }
-                          options={[
-                            { value: 'PPP-AR', label: 'PPP-AR 模糊度固定' },
-                            { value: 'PPP-RTK', label: 'PPP-RTK 区域大气增强' },
-                            { value: 'PPP', label: 'PPP 浮点解' },
-                            { value: 'RTK', label: 'RTK 相对定位' },
-                            { value: 'SPP', label: 'SPP 单点定位' },
-                          ]}
+                              defaultProfile: {
+                                ...groupDraft.defaultProfile,
+                                mode: nextMode as HubSolverMode,
+                                arMode: !nextMeta.usesAr ? '0' : curAr === '0' ? '2' : curAr,
+                              },
+                            });
+                          }}
                         />
                       </div>
-                      {groupDraft.defaultProfile.mode === 'RTK' ? (
+                      <div className="hub-field">
+                        <label>模糊度固定 (AR)</label>
+                        {(() => {
+                          const effMode = normalizeHubMode(groupDraft.defaultProfile.mode);
+                          const meta = modeMetaByHub(effMode);
+                          const effAr =
+                            groupDraft.defaultProfile.arMode ??
+                            (groupDraft.defaultProfile.mode === 'PPP' || !meta.usesAr ? '0' : '2');
+                          return (
+                            <ArModePicker
+                              size="small"
+                              value={effAr}
+                              disabled={!meta.usesAr}
+                              disabledReason={`${meta.label} 模式无需模糊度固定`}
+                              onChange={(arMode) =>
+                                setGroupDraft({
+                                  ...groupDraft,
+                                  defaultProfile: { ...groupDraft.defaultProfile, arMode },
+                                })
+                              }
+                            />
+                          );
+                        })()}
+                      </div>
+                      {groupDraft.defaultProfile.mode === 'RTK' || groupDraft.defaultProfile.mode === 'RTD' ? (
                         <div className="hub-field">
-                          <label>RTK 基准站流 (OBS)</label>
+                          <label>{groupDraft.defaultProfile.mode} 基准站流 (OBS)</label>
                           <Select
                             allowClear
                             showSearch
@@ -4223,7 +4455,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                             value={groupDraft.defaultBaseObsStreamId ?? undefined}
                             onChange={(v) => setGroupDraft({ ...groupDraft, defaultBaseObsStreamId: v ?? null })}
                             options={(hub?.streams ?? [])
-                              .filter((s) => s.kind === 'OBS')
+                              .filter((s) => isObsStreamCandidate(s))
                               .map((s) => ({ value: s.id, label: `${s.stationCode} (${s.mountpoint})` }))}
                           />
                         </div>
@@ -4247,13 +4479,15 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                           <label>区域大气流 (PPP-RTK)</label>
                           <Select
                             allowClear
+                            showSearch
+                            optionFilterProp="label"
                             style={{ width: '100%' }}
                             placeholder="选择区域 ATMO 大气流"
                             value={groupDraft.defaultAtmoStreamId ?? undefined}
                             onChange={(v) => setGroupDraft({ ...groupDraft, defaultAtmoStreamId: v ?? null })}
                             options={(hub?.streams ?? [])
-                              .filter((s) => s.kind === 'ATMO')
-                              .map((s) => ({ value: s.id, label: s.mountpoint }))}
+                              .filter((s) => isAtmoStreamCandidate(s))
+                              .map((s) => ({ value: s.id, label: formatProductStreamOptionLabel(s) }))}
                           />
                         </div>
                       )}
@@ -4276,11 +4510,14 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                     <div className="hub-profile-summary-bar">
                       <div>
                         <strong>组默认配置：</strong>
-                        {groupDraft.defaultProfile.motion === 'static' ? '静态' : '动态'} ·{' '}
-                        {parseConstellations(groupDraft.defaultProfile.systems).join('/') || '全系统'} · 截止角{' '}
+                        {normalizeHubMode(groupDraft.defaultProfile.mode)} ·{' '}
+                        {dynamicsShortLabel(groupDraft.defaultProfile.dynamics, groupDraft.defaultProfile.motion)} ·{' '}
+                        {modeMetaByHub(groupDraft.defaultProfile.mode).usesAr
+                          ? `AR ${arShortLabel(groupDraft.defaultProfile.arMode ?? (groupDraft.defaultProfile.mode === 'PPP' ? '0' : '2'))} · `
+                          : ''}
+                        {parseConstellations(groupDraft.defaultProfile.systems).join('/') || '多系统'} · 截止角{' '}
                         {groupDraft.defaultProfile.elevMaskDeg}° · 采样 {groupDraft.defaultProfile.sampleIntervalSec}s ·
-                        偏差约定 {groupDraft.defaultProfile.ssrCodeOsb ? '减性OSB' : '加性SSR'} · 保留{' '}
-                        {groupDraft.retentionDays} 天 · {groupDraft.workerThreads} 线程
+                        保留 {groupDraft.retentionDays} 天 · {groupDraft.workerThreads} 线程
                       </div>
                       <Button
                         size="small"
@@ -4293,48 +4530,41 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
 
                     {showAdvancedGroupProfile && (
                       <div className="hub-inline-form">
-                        <div className="hub-field">
-                          <label>运动状态</label>
-                          <Select
-                            style={{ width: '100%' }}
-                            value={groupDraft.defaultProfile.motion}
-                            onChange={(motion: 'static' | 'kinematic') =>
+                        <div className="hub-field" style={{ gridColumn: '1 / -1' }}>
+                          <label>参与卫星系统</label>
+                          <SatSysPicker
+                            format="letters"
+                            value={groupDraft.defaultProfile.systems}
+                            onChange={(systems) =>
                               setGroupDraft({
                                 ...groupDraft,
-                                defaultProfile: { ...groupDraft.defaultProfile, motion },
+                                defaultProfile: { ...groupDraft.defaultProfile, systems },
                               })
                             }
-                            options={[
-                              { value: 'static', label: '静态 (Static)' },
-                              { value: 'kinematic', label: '动态 (Kinematic)' },
-                            ]}
                           />
                         </div>
-                        <div className="hub-field" style={{ gridColumn: 'span 2' }}>
-                          <label>参与卫星系统</label>
-                          <div className="hub-chip-row">
-                            {(Object.keys(CONSTELLATION_META) as ConstellationCode[]).map((code) => {
-                              const cur = parseConstellations(groupDraft.defaultProfile.systems);
-                              const on = cur.includes(code);
-                              return (
-                                <button
-                                  key={code}
-                                  type="button"
-                                  className={`hub-filter-chip ${on ? 'active' : ''}`}
-                                  onClick={() => {
-                                    const next = on ? cur.filter((c) => c !== code) : [...cur, code];
-                                    if (!next.length) return;
-                                    setGroupDraft({
-                                      ...groupDraft,
-                                      defaultProfile: { ...groupDraft.defaultProfile, systems: next.join(',') },
-                                    });
-                                  }}
-                                >
-                                  {CONSTELLATION_META[code].label}
-                                </button>
-                              );
-                            })}
-                          </div>
+                        <div className="hub-field" style={{ gridColumn: '1 / -1' }}>
+                          <label>四维解算档位</label>
+                          <SolverTierSliders
+                            value={{
+                              obsQuality: groupDraft.defaultProfile.obsQuality ?? 'DEFAULT',
+                              dynamics:
+                                groupDraft.defaultProfile.dynamics ||
+                                (groupDraft.defaultProfile.motion === 'static' ? 'STATIC' : 'DEFAULT'),
+                              domain: groupDraft.defaultProfile.domain ?? 'DEFAULT',
+                              environment: groupDraft.defaultProfile.environment ?? 'DEFAULT',
+                            }}
+                            onChange={(patch: Partial<SolverTiersValue>) => {
+                              const nextProfile: HubSolverProfile = {
+                                ...groupDraft.defaultProfile,
+                                ...patch,
+                                ...(patch.dynamics
+                                  ? { motion: patch.dynamics === 'STATIC' ? 'static' : 'kinematic' }
+                                  : {}),
+                              };
+                              setGroupDraft({ ...groupDraft, defaultProfile: nextProfile });
+                            }}
+                          />
                         </div>
                         <div className="hub-field">
                           <label>截止高度角 (°)</label>
@@ -4384,51 +4614,59 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                           <label>独立 OSB 偏差流 (可选)</label>
                           <Select
                             allowClear
+                            showSearch
+                            optionFilterProp="label"
                             style={{ width: '100%' }}
                             placeholder="可选独立 BIAS/OSB 流"
                             value={groupDraft.defaultBiasStreamId ?? undefined}
                             onChange={(v) => setGroupDraft({ ...groupDraft, defaultBiasStreamId: v ?? null })}
                             options={(hub?.streams ?? [])
-                              .filter((s) => s.kind === 'BIAS')
-                              .map((s) => ({ value: s.id, label: s.mountpoint }))}
+                              .filter((s) => isBiasStreamCandidate(s))
+                              .map((s) => ({ value: s.id, label: formatProductStreamOptionLabel(s) }))}
                           />
                         </div>
                         <div className="hub-field">
                           <label>区域大气流 (PPP-RTK 可选)</label>
                           <Select
                             allowClear
+                            showSearch
+                            optionFilterProp="label"
                             style={{ width: '100%' }}
                             placeholder="可选 ATMO 大气流"
                             value={groupDraft.defaultAtmoStreamId ?? undefined}
                             onChange={(v) => setGroupDraft({ ...groupDraft, defaultAtmoStreamId: v ?? null })}
                             options={(hub?.streams ?? [])
-                              .filter((s) => s.kind === 'ATMO')
-                              .map((s) => ({ value: s.id, label: s.mountpoint }))}
+                              .filter((s) => isAtmoStreamCandidate(s))
+                              .map((s) => ({ value: s.id, label: formatProductStreamOptionLabel(s) }))}
                           />
                         </div>
                         <div className="hub-field">
                           <label>共享广播星历流 (可选)</label>
                           <Select
                             allowClear
+                            showSearch
+                            optionFilterProp="label"
                             style={{ width: '100%' }}
                             placeholder="可选独立 EPH 流"
                             value={groupDraft.defaultEphStreamId ?? undefined}
                             onChange={(v) => setGroupDraft({ ...groupDraft, defaultEphStreamId: v ?? null })}
                             options={(hub?.streams ?? [])
-                              .filter((s) => s.kind === 'EPH')
-                              .map((s) => ({ value: s.id, label: s.mountpoint }))}
+                              .filter((s) => isEphStreamCandidate(s))
+                              .map((s) => ({ value: s.id, label: formatProductStreamOptionLabel(s) }))}
                           />
                         </div>
                         <div className="hub-field">
-                          <label>RTK 基准站流 (RTK 可选)</label>
+                          <label>RTD/RTK 基准站流 (可选)</label>
                           <Select
                             allowClear
+                            showSearch
+                            optionFilterProp="label"
                             style={{ width: '100%' }}
-                            placeholder="RTK 模式基准站 OBS"
+                            placeholder="RTD/RTK 模式基准站 OBS"
                             value={groupDraft.defaultBaseObsStreamId ?? undefined}
                             onChange={(v) => setGroupDraft({ ...groupDraft, defaultBaseObsStreamId: v ?? null })}
                             options={(hub?.streams ?? [])
-                              .filter((s) => s.kind === 'OBS')
+                              .filter((s) => isObsStreamCandidate(s))
                               .map((s) => ({ value: s.id, label: `${s.stationCode} (${s.mountpoint})` }))}
                           />
                         </div>
@@ -4452,8 +4690,8 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                             onChange={(v) => setGroupDraft({ ...groupDraft, workerThreads: Number(v) || 6 })}
                           />
                         </div>
-                        <div className="hub-field" style={{ gridColumn: 'span 2' }}>
-                          <label>默认 ANTEX 天线文件路径 (.atx，加载接收机 PCO/PCV，留空使用内置卫星天线表)</label>
+                        <div className="hub-field" style={{ gridColumn: '1 / -1' }}>
+                          <label>默认 ANTEX 天线文件路径 (.atx，留空自动使用引擎内置天线改正表)</label>
                           <Input
                             allowClear
                             placeholder="可选，如 D:/igs20.atx"
@@ -4464,23 +4702,6 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                                 defaultProfile: {
                                   ...groupDraft.defaultProfile,
                                   atxFilePath: e.target.value || null,
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                        <div className="hub-field" style={{ gridColumn: 'span 2' }}>
-                          <label>默认卫星码 DCB 文件路径 (.BIA Bias-SINEX，可选频点桥接)</label>
-                          <Input
-                            allowClear
-                            placeholder="可选，如 D:/CAS0MGXRAP_20262600000_01D_01D_DCB.BIA"
-                            value={groupDraft.defaultProfile.dcbFilePath ?? ''}
-                            onChange={(e) =>
-                              setGroupDraft({
-                                ...groupDraft,
-                                defaultProfile: {
-                                  ...groupDraft.defaultProfile,
-                                  dcbFilePath: e.target.value || null,
                                 },
                               })
                             }
@@ -4749,6 +4970,20 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                               一键实时对比 ({Math.min(checkedInstIndices.length, capacity.comparisonResults)})
                             </Button>
                           )}
+                          {editingGroupId && (
+                            <BatchHistoryCompareButton
+                              size="small"
+                              items={checkedInstIndices
+                                .map((idx) => groupDraft.instances[idx])
+                                .filter((i): i is HubInstanceInput & { id: string } => Boolean(i?.id))
+                                .map((i) => ({
+                                  groupId: editingGroupId,
+                                  instanceId: i.id,
+                                  label: i.label || i.station,
+                                }))}
+                              onResults={onResults}
+                            />
+                          )}
                           <Button
                             size="small"
                             onClick={() => {
@@ -4930,11 +5165,14 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                                       自定义
                                     </Tag>
                                     <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                                      {eff.mode} · {eff.motion === 'static' ? '静' : '动'} · {eff.elevMaskDeg}°
+                                      {normalizeHubMode(eff.mode)} · {dynamicsShortLabel(eff.dynamics, eff.motion)} ·{' '}
+                                      {eff.elevMaskDeg}°
                                     </span>
                                   </>
                                 ) : (
-                                  <Tag style={{ marginRight: 0 }}>继承组默认 ({groupDraft.defaultProfile.mode})</Tag>
+                                  <Tag style={{ marginRight: 0 }}>
+                                    继承组默认 ({normalizeHubMode(groupDraft.defaultProfile.mode)})
+                                  </Tag>
                                 )}
                                 {streamOverrides.map((sid) => {
                                   const stm = streams.find((s) => s.id === sid);
@@ -4995,7 +5233,7 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                         {
                           title: '操作',
                           key: 'ops',
-                          width: 218,
+                          width: 248,
                           render: (_, { inst, idx, rt }) => (
                             <Space size={8}>
                               <Tooltip
@@ -5024,6 +5262,28 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
                               >
                                 配置
                               </Button>
+                              <Tooltip
+                                title={
+                                  inst.id && editingGroupId
+                                    ? '打开该测站解算输出文件夹（直接定位最新 SOL.log）'
+                                    : '保存并启动解算后可查看解算文件'
+                                }
+                              >
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  icon={<FolderOpenOutlined />}
+                                  style={{ padding: 0 }}
+                                  disabled={!inst.id || !editingGroupId}
+                                  onClick={() => {
+                                    if (inst.id && editingGroupId) {
+                                      void handleOpenInstanceFolder(editingGroupId, inst.id);
+                                    }
+                                  }}
+                                >
+                                  文件
+                                </Button>
+                              </Tooltip>
                               <Tooltip title="复用同一路观测流复制为新方案，可配置不同算法或不同产品流对比">
                                 <Button
                                   size="small"
@@ -5158,4 +5418,4 @@ export default function StreamHub({ active = true, onOpenMonitor, onResults }: S
       {stoppedStreamsModal}
     </div>
   );
-}
+});

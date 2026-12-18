@@ -77,11 +77,17 @@ class Sources:
         # 1. Curated high-availability no-login HTTPS & domestic fast mirrors first
         if dtype == 'GCRE_brdc':
             urls.extend([
+                # Geoscience Australia AWS S3 (no-login HTTPS, direct & proxy friendly, fast globally)
+                f'https://ga-gnss-data-rinex-v1.s3.amazonaws.com/public/daily/{yyyy}/{doy}/BRDC00IGS_R_{yyyy}{doy}0000_01D_MN.rnx.gz',
+                f'https://ga-gnss-data-rinex-v1.s3.amazonaws.com/public/daily/{yyyy}/{doy}/BRDM00DLR_S_{yyyy}{doy}0000_01D_MN.rnx.gz',
+                # BKG HTTPS mirrors (Europe)
                 f'https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{yyyy}/{doy}/BRDC00IGS_R_{yyyy}{doy}0000_01D_MN.rnx.gz',
                 f'https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{yyyy}/{doy}/BRDC00WRD_R_{yyyy}{doy}0000_01D_MN.rnx.gz',
                 f'https://igs.bkg.bund.de/root_ftp/IGS/BRDC/{yyyy}/{doy}/BRDM00DLR_S_{yyyy}{doy}0000_01D_MN.rnx.gz',
                 f'https://igs.bkg.bund.de/root_ftp/EUREF/BRDC/{yyyy}/{doy}/BRDC00IGS_R_{yyyy}{doy}0000_01D_MN.rnx.gz',
+                # WHU legacy FTP fallback
                 f'ftp://igs.gnsswhu.cn/pub/gps/data/daily/{yyyy}/{doy}/{yy}p/BRDC00IGS_R_{yyyy}{doy}0000_01D_MN.rnx.gz',
+                f'ftp://igs.gnsswhu.cn/pub/gps/data/daily/{yyyy}/{doy}/brdc/BRDC00IGS_R_{yyyy}{doy}0000_01D_MN.rnx.gz',
             ])
 
         for raw in self.table.get(dtype, []):
@@ -103,15 +109,15 @@ class Sources:
                 continue
             urls.append(expanded)
 
-        # PRIDE domestic mirror for WHU Rapid & RTS (0.4s Tencent Cloud node)
-        if '_WHU_R_' in dtype or '_WHU_RTS_' in dtype:
-            if week >= 2427:
-                pride_urls = []
-                for u in list(urls):
-                    name = Path(urlsplit(u).path).name
-                    if name.startswith(('WUM0MGXRAP_', 'WUM0MGXRTS_')):
-                        pride_urls.append(f'ftps://bdspride.com/wum/{week}/{name}')
-                urls = pride_urls + urls
+        # PRIDE domestic mirror (0.25s Tencent Cloud node):
+        # WUM0MGXRAP is archived back through 2020+ (week >= 2086); WUM0MGXRTS starts at week 2427 (2026-07-16).
+        if ('_WHU_R_' in dtype and week >= 2086) or ('_WHU_RTS_' in dtype and week >= 2427):
+            pride_urls = []
+            for u in list(urls):
+                name = Path(urlsplit(u).path).name
+                if name.startswith(('WUM0MGXRAP_', 'WUM0MGXRTS_')):
+                    pride_urls.append(f'ftps://bdspride.com/wum/{week}/{name}')
+            urls = pride_urls + urls
 
         # BKG HTTPS mirror for IGS Final / Rapid / Ultra products
         if dtype.startswith(('GPS_IGS_', 'GPS_IGR_', 'GPS_IGU_')):
@@ -143,7 +149,7 @@ class Sources:
         urls: list[str] = []
         if prefix in ('WUM0MGXRAP', 'WUM0MGXRTS'):
             name = f'{prefix}_{yyyy}{doy}0000_01D_01D_ERP.ERP.gz'
-            if week >= 2427:
+            if (prefix == 'WUM0MGXRAP' and week >= 2086) or (prefix == 'WUM0MGXRTS' and week >= 2427):
                 urls.append(f'ftps://bdspride.com/wum/{week}/{name}')
             urls.append(f'ftp://igs.gnsswhu.cn/pub/whu/phasebias/{yyyy}/orbit/{name}')
         elif prefix == 'WUM0MGXFIN':

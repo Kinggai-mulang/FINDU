@@ -292,16 +292,23 @@ export function convergence(
   if (!reference || !horizontal || !vertical || hold === undefined || hold <= 0) return null;
   const keys = epochKeys(epochs);
   let start: number | undefined;
+  let lastValidKey: number | undefined;
   for (let i = 0; i < epochs.length; i++) {
     const e = epochs[i];
+    // Skip epochs without a matched dynamic reference truth instead of falsely resetting convergence on rate mismatch.
+    if (!Number.isFinite(e.e) || !Number.isFinite(e.n) || !Number.isFinite(e.u)) {
+      continue;
+    }
+    const maxStepGap = Math.max(interval * 1.5, 2.5);
     if (
       !carrier(e) ||
       Math.hypot(e.e, e.n) > horizontal ||
       Math.abs(e.u) > vertical ||
-      (i > 0 && (keys[i] - keys[i - 1]) / 1000 > interval * 1.5)
+      (lastValidKey !== undefined && (keys[i] - lastValidKey) / 1000 > maxStepGap)
     ) {
       start = undefined;
     }
+    lastValidKey = keys[i];
     if (carrier(e) && Math.hypot(e.e, e.n) <= horizontal && Math.abs(e.u) <= vertical) {
       start ??= i;
       if ((keys[i] - keys[start]) / 1000 >= hold) return epochs[start].time;
@@ -311,7 +318,13 @@ export function convergence(
 }
 // Zooming changes only the window; the reprojection of every epoch is reused until the inputs change.
 let sharedCache: { inputs: unknown[]; full: ResultSet[] } | undefined;
-function cachedShared(results: ResultSet[], baselineId: string, reference: [number, number, number] | null) {
+function cachedShared(
+  results: ResultSet[],
+  baselineId: string,
+  reference: [number, number, number] | null,
+  dynamicReference = false,
+) {
+  if (dynamicReference) return results;
   const inputs = [baselineId, reference?.join(','), ...results];
   if (sharedCache && sharedCache.inputs.length === inputs.length && sharedCache.inputs.every((v, i) => v === inputs[i]))
     return sharedCache.full;
@@ -325,19 +338,21 @@ export function buildAnalysis(
     cohort: Cohort;
     baselineId: string;
     reference: [number, number, number] | null;
+    dynamicReference?: boolean;
     motion: Motion;
     horizontal?: number;
     vertical?: number;
     hold?: number;
   },
 ) {
-  const full = cachedShared(results, options.baselineId, options.reference);
+  const full = cachedShared(results, options.baselineId, options.reference, Boolean(options.dynamicReference));
   const extent = ['e', 'n', 'u'].map((k) => {
     let lo = Infinity,
       hi = -Infinity;
     for (const r of full)
       for (const e of r.epochs) {
         const v = e[k as 'e' | 'n' | 'u'];
+        if (!Number.isFinite(v)) continue;
         lo = Math.min(lo, v);
         hi = Math.max(hi, v);
       }
@@ -401,7 +416,7 @@ export function buildAnalysis(
       firstFixed: r.epochs.find(fixed)?.time,
       convergence: convergence(
         r.epochs,
-        !!options.reference,
+        Boolean(options.reference || options.dynamicReference),
         options.horizontal,
         options.vertical,
         options.hold,

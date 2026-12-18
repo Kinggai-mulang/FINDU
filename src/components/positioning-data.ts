@@ -42,7 +42,7 @@ export function positionTooltip(params: unknown, trajectory: boolean): string {
   return `${escape(items.find((p) => Array.isArray(p.value))?.value?.[3])} UTC<br/>${rows.join('<br/>')}`;
 }
 
-export type PositionEventKind = 'reset' | 'fix' | 'unfix' | 'slip';
+export type PositionEventKind = 'reset' | 'slip';
 
 export type PositionEvent = {
   timeMs: number;
@@ -107,8 +107,8 @@ function selectAcrossTimeline(
 
 /**
  * Extract positioning state & cycle-slip markers across `[timeDomain.start, timeDomain.end]`.
- * Critical transitions (filter reset, fix entry/exit) take priority; cycle-slip bursts are bucketed
- * evenly across the visible timeline so long logs never cluster all markers at the beginning.
+ * Filter resets take priority; cycle-slip bursts are bucketed evenly across the visible timeline
+ * so long logs never cluster all markers at the beginning.
  */
 export function extractPositionEvents(
   datasets: { diagnostics?: RealtimeMetrics[] }[],
@@ -128,7 +128,7 @@ export function extractPositionEvents(
     if (!rows?.length) return;
     const { times } = rowTimes(rows);
     const prefix = multi ? `${shortNames[di] ?? `#${di + 1}`}·` : '';
-    let prevFixed: boolean | null = null;
+    let seenValid = false;
     let lastSlipMs = -Infinity;
 
     for (let i = 0; i < rows.length; i++) {
@@ -147,7 +147,6 @@ export function extractPositionEvents(
       if (t < minTime) minTime = t;
       if (t > maxTime) maxTime = t;
 
-      const isFixed = m.solution === 'FIX' || m.solution === 'HOLD' || m.Q === 7 || m.Q === 8;
       if (typeof m.FltR === 'number' && m.FltR > 0) {
         if (!enabledKinds || enabledKinds.has('reset')) {
           critical.push({
@@ -159,29 +158,7 @@ export function extractPositionEvents(
             magnitude: m.FltR,
           });
         }
-      } else if (prevFixed === false && isFixed) {
-        if (!enabledKinds || enabledKinds.has('fix')) {
-          critical.push({
-            timeMs: t,
-            kind: 'fix',
-            color: eventMarkerColors.fix,
-            shortTag: `${prefix}固定`,
-            priority: 300,
-            magnitude: 1,
-          });
-        }
-      } else if (prevFixed === true && !isFixed) {
-        if (!enabledKinds || enabledKinds.has('unfix')) {
-          critical.push({
-            timeMs: t,
-            kind: 'unfix',
-            color: eventMarkerColors.unfix,
-            shortTag: `${prefix}失固`,
-            priority: 320,
-            magnitude: 1,
-          });
-        }
-      } else if (prevFixed !== null && typeof m.SlS === 'number' && m.SlS > 0 && t - lastSlipMs >= 15_000) {
+      } else if (seenValid && typeof m.SlS === 'number' && m.SlS > 0 && t - lastSlipMs >= 15_000) {
         lastSlipMs = t;
         if (!enabledKinds || enabledKinds.has('slip')) {
           slips.push({
@@ -194,7 +171,7 @@ export function extractPositionEvents(
           });
         }
       }
-      prevFixed = isFixed;
+      seenValid = true;
     }
   });
 

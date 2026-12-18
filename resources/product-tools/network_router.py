@@ -19,10 +19,11 @@ HERE = Path(__file__).resolve().parent
 DOMESTIC_HOSTS = {'igs.gnsswhu.cn', 'www.igs.gnsswhu.cn', 'bdspride.com', 'data.bdsmart.cn'}
 
 CLUSTER_RULES = {
-    'whu': ({'igs.gnsswhu.cn', 'www.igs.gnsswhu.cn'}, 2, 0.35),
-    'pride': ({'bdspride.com'}, 2, 0.25),
+    'whu_web': ({'www.igs.gnsswhu.cn'}, 3, 0.20),
+    'whu_ftp': ({'igs.gnsswhu.cn'}, 1, 0.15),
+    'pride': ({'bdspride.com'}, 2, 0.10),
     'bkg': ({'igs.bkg.bund.de'}, 3, 0.18),
-    'gfz': ({'ftp.gfz-potsdam.de'}, 2, 0.30),
+    'gfz': ({'ftp.gfz-potsdam.de'}, 1, 0.25),
     'ga_s3': ({'ga-gnss-data-rinex-v1.s3.amazonaws.com'}, 4, 0.10),
     'igs_org': ({'files.igs.org'}, 2, 0.25),
     'esa': ({'navigation-office.esa.int'}, 2, 0.25),
@@ -152,51 +153,222 @@ def pride_list_dir(remote_dir: str, timeout: float = 8.0) -> list[str]:
     return names
 
 
-def pride_download(url: str, target_part: Path, timeout: float = 45.0) -> tuple[bool, str, str]:
-    parsed = urlsplit(url)
-    remote_path = parsed.path
-    ctx, pin = _pride_ssl_context()
-    resume_from = target_part.stat().st_size if target_part.is_file() else 0
-    try:
-        with ImplicitFTP_TLS(ctx, pinned_sha256=pin, timeout=min(15.0, max(5.0, timeout))) as ftp:
-            ftp.connect('bdspride.com', 990, timeout=min(8.0, timeout))
+class _FtpSlot:
+    """One reusable persistent FTP or implicit-FTPS connection guarded by its own lock."""
+
+    def __init__(self, scheme: str, host: str, port: int):
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.lock = threading.Lock()
+        self.conn: ftplib.FTP | None = None
+        self.last_used = 0.0
+        self._is_binary = False
+
+    def _close_quiet(self):
+        if self.conn is not None:
+            try:
+                self.conn.quit()
+            except Exception:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+            self.conn = None
+        self._is_binary = False
+
+    def _ensure_connected(self, timeout: float) -> ftplib.FTP:
+        now = time.monotonic()
+        if self.conn is not None and (now - self.last_used) > 75.0:
+            self._close_quiet()
+        if self.conn is not None:
+            try:
+                if self.conn.sock is not None:
+                    self.conn.sock.settimeout(min(15.0, max(5.0, timeout)))
+                return self.conn
+            except Exception:
+                self._close_quiet()
+        eff_conn_to = min(10.0, max(4.0, timeout))
+        if self.scheme == 'ftps' and self.host == 'bdspride.com':
+            ctx, pin = _pride_ssl_context()
+            ftp = ImplicitFTP_TLS(ctx, pinned_sha256=pin, timeout=min(15.0, max(6.0, timeout)))
+            ftp.connect(self.host, self.port, timeout=eff_conn_to)
             ftp.login('anonymous', 'findu@example.com')
             ftp.prot_p()
             ftp.voidcmd('TYPE I')
-            deadline = time.monotonic() + timeout
-            mode = 'ab' if resume_from > 0 else 'wb'
-            try:
-                conn, _ = ftp.ntransfercmd(f'RETR {remote_path}', rest=resume_from if resume_from > 0 else None)
-            except ftplib.error_perm as exc:
-                msg = str(exc)
-                if '550' in msg:
-                    return False, '550', '未找到文件'
-                if resume_from > 0:
-                    target_part.unlink(missing_ok=True)
-                    resume_from = 0
-                    mode = 'wb'
-                    conn, _ = ftp.ntransfercmd(f'RETR {remote_path}', rest=None)
-                else:
-                    return False, msg[:3], msg
-            with conn, target_part.open(mode) as out:
-                while True:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError('PRIDE FTPS 传输超时')
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-            ftp.voidresp()
-        return True, '226', ''
-    except ftplib.error_temp as exc:
-        msg = str(exc)
-        code = '421' if '421' in msg else msg[:3]
-        return False, code, msg
-    except ftplib.error_perm as exc:
-        msg = str(exc)
-        return False, ('550' if '550' in msg else '530' if '530' in msg else '500'), msg
-    except (OSError, ssl.SSLError, TimeoutError, EOFError) as exc:
-        return False, '000', str(exc)
+        else:
+            ftp = ftplib.FTP(timeout=min(15.0, max(6.0, timeout)))
+            ftp.connect(self.host, self.port, timeout=eff_conn_to)
+            ftp.login('anonymous', 'findu@example.com')
+            ftp.set_pasv(True)
+            ftp.voidcmd('TYPE I')
+        self.conn = ftp
+        self.last_used = time.monotonic()
+        self._is_binary = True
+        return ftp
+
+    def list_dir(self, remote_dir: str, timeout: float = 12.0) -> tuple[bool, list[str], str]:
+        """Return (ok, filenames, code). 550 directory-not-found returns (True, [], '550') so callers know it is empty."""
+        with self.lock:
+            for reconnect_round in range(2):
+                had_warm = self.conn is not None
+                try:
+                    ftp = self._ensure_connected(timeout)
+                    # ftplib.retrlines() / nlst() switch the control session to TYPE A (ASCII);
+                    # mark binary=False so the next binary RETR always restores TYPE I first.
+                    self._is_binary = False
+                    names: list[str] = []
+                    if self.host == 'bdspride.com':
+                        ftp.cwd(remote_dir)
+                        lines: list[str] = []
+                        ftp.retrlines('LIST', lines.append)
+                        for line in lines:
+                            parts = line.split()
+                            if parts:
+                                names.append(parts[-1])
+                    else:
+                        raw_items = ftp.nlst(remote_dir)
+                        for item in raw_items:
+                            base = item.rstrip('/').rsplit('/', 1)[-1]
+                            if base and base not in ('.', '..'):
+                                names.append(base)
+                    self.last_used = time.monotonic()
+                    return True, list(dict.fromkeys(names)), '226'
+                except ftplib.error_perm as exc:
+                    msg = str(exc)
+                    self.last_used = time.monotonic()
+                    if '550' in msg:
+                        return True, [], '550'
+                    return False, [], ('530' if '530' in msg else msg[:3])
+                except (ftplib.error_temp, OSError, ssl.SSLError, TimeoutError, EOFError) as exc:
+                    self._close_quiet()
+                    if had_warm and reconnect_round == 0:
+                        continue
+                    msg = str(exc)
+                    code = '421' if '421' in msg else '000'
+                    return False, [], code
+            return False, [], '000'
+
+    def download(self, remote_path: str, target_part: Path, timeout: float = 45.0) -> tuple[bool, str, str]:
+        with self.lock:
+            for reconnect_round in range(2):
+                had_warm = self.conn is not None
+                resume_from = target_part.stat().st_size if target_part.is_file() else 0
+                try:
+                    ftp = self._ensure_connected(timeout)
+                    if not self._is_binary:
+                        ftp.voidcmd('TYPE I')
+                        self._is_binary = True
+                    deadline = time.monotonic() + timeout
+                    mode = 'ab' if resume_from > 0 else 'wb'
+                    try:
+                        conn, _ = ftp.ntransfercmd(f'RETR {remote_path}', rest=resume_from if resume_from > 0 else None)
+                    except ftplib.error_perm as exc:
+                        msg = str(exc)
+                        self.last_used = time.monotonic()
+                        if '550' in msg:
+                            return False, '550', '未找到文件'
+                        if resume_from > 0:
+                            target_part.unlink(missing_ok=True)
+                            resume_from = 0
+                            mode = 'wb'
+                            conn, _ = ftp.ntransfercmd(f'RETR {remote_path}', rest=None)
+                        else:
+                            return False, ('530' if '530' in msg else msg[:3]), msg
+                    with conn, target_part.open(mode) as out:
+                        conn.settimeout(min(15.0, max(5.0, timeout)))
+                        while True:
+                            if time.monotonic() > deadline:
+                                raise TimeoutError(f'{self.host} FTP 传输超时')
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                    ftp.voidresp()
+                    self.last_used = time.monotonic()
+                    return True, '226', ''
+                except ftplib.error_perm as exc:
+                    msg = str(exc)
+                    self.last_used = time.monotonic()
+                    return False, ('550' if '550' in msg else '530' if '530' in msg else '500'), msg
+                except (ftplib.error_temp, OSError, ssl.SSLError, TimeoutError, EOFError) as exc:
+                    self._close_quiet()
+                    if had_warm and reconnect_round == 0:
+                        continue
+                    msg = str(exc)
+                    code = '421' if '421' in msg else '000'
+                    return False, code, msg
+            return False, '000', 'FTP 连接重试失败'
+
+    def close(self):
+        with self.lock:
+            self._close_quiet()
+
+
+class PersistentFtpPool:
+    """Keeps 1-2 persistent FTP/FTPS sessions per host to prevent IP login-rate bans on batch downloads."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._slots: dict[tuple[str, str, int], list[_FtpSlot]] = {}
+        self._rr: dict[tuple[str, str, int], int] = {}
+
+    def _capacity(self, scheme: str, host: str) -> int:
+        # bdspride.com (Tencent Cloud FTPS) comfortably serves 2 warm streams;
+        # legacy FTP servers (e.g. igs.gnsswhu.cn, GFZ) stay strictly at 1 persistent connection
+        # so hundreds of files reuse a single login and never trip IP connection-rate firewalls.
+        if scheme == 'ftps' and host == 'bdspride.com':
+            return 2
+        return 1
+
+    def _pick_slot(self, scheme: str, host: str, port: int) -> _FtpSlot:
+        key = (scheme, host, port)
+        with self._lock:
+            slots = self._slots.get(key)
+            if slots is None:
+                cap = self._capacity(scheme, host)
+                slots = [_FtpSlot(scheme, host, port) for _ in range(cap)]
+                self._slots[key] = slots
+                self._rr[key] = 0
+            # Prefer an unlocked slot first; otherwise round-robin across slots.
+            for slot in slots:
+                if not slot.lock.locked():
+                    return slot
+            idx = self._rr[key] % len(slots)
+            self._rr[key] = idx + 1
+            return slots[idx]
+
+    def list_dir(self, url: str, timeout: float = 12.0) -> tuple[bool, list[str], str]:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or '').lower()
+        port = parsed.port or (990 if scheme == 'ftps' else 21)
+        slot = self._pick_slot(scheme, host, port)
+        return slot.list_dir(parsed.path or '/', timeout=timeout)
+
+    def download(self, url: str, target_part: Path, timeout: float = 45.0) -> tuple[bool, str, str]:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or '').lower()
+        port = parsed.port or (990 if scheme == 'ftps' else 21)
+        slot = self._pick_slot(scheme, host, port)
+        return slot.download(parsed.path, target_part, timeout=timeout)
+
+    def close_all(self):
+        with self._lock:
+            all_slots = [s for group in self._slots.values() for s in group]
+            self._slots.clear()
+            self._rr.clear()
+        for slot in all_slots:
+            slot.close()
+
+
+def pride_download(url: str, target_part: Path, timeout: float = 45.0) -> tuple[bool, str, str]:
+    slot = _FtpSlot('ftps', 'bdspride.com', 990)
+    try:
+        return slot.download(urlsplit(url).path, target_part, timeout=timeout)
+    finally:
+        slot.close()
 
 
 class _ClusterGate:
@@ -255,7 +427,9 @@ class _ClusterGate:
                 self.timeouts += 1
                 if self.timeouts >= 3:
                     self.degraded = True
-                    self.degraded_until = time.monotonic() + 30.0
+                    # Back off long enough for IP connection-rate firewalls to clear instead of re-triggering bans.
+                    self.backoff_step = min(self.backoff_step + 1, 3)
+                    self.degraded_until = time.monotonic() + min(120.0, 60.0 * self.backoff_step)
 
 
 class HostRateLimiter:
@@ -301,6 +475,60 @@ class NetworkRouter:
         self.lock = threading.Lock()
         self.routes: dict[str, dict] = {}
         self.dir_cache: dict[str, list[str]] = {}
+        self._dir_exact: dict[str, set[str] | None] = {}
+        self._dir_locks: dict[str, threading.Lock] = {}
+        self.ftp_pool = PersistentFtpPool()
+
+    def close(self):
+        self.ftp_pool.close_all()
+
+    def ftp_dir_contains(self, url: str, timeout: float = 12.0) -> bool | None:
+        """Authoritative directory membership check for FTP/FTPS URLs using the warm session pool.
+
+        Returns True if present, False if the directory listing succeeded and the file is absent,
+        or None if listing failed (caller should fall back to direct RETR).
+        """
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or '').lower()
+        if scheme not in ('ftp', 'ftps') or (scheme == 'ftps' and host != 'bdspride.com'):
+            return None
+        path = parsed.path or ''
+        if '/' not in path:
+            return None
+        parent_path, filename = path.rsplit('/', 1)
+        if not filename:
+            return None
+        dir_url = f'{scheme}://{parsed.netloc}{parent_path or "/"}'
+        with self.lock:
+            if dir_url in self._dir_exact:
+                cached = self._dir_exact[dir_url]
+                return None if cached is None else (filename in cached)
+            dlock = self._dir_locks.setdefault(dir_url, threading.Lock())
+        with dlock:
+            with self.lock:
+                if dir_url in self._dir_exact:
+                    cached = self._dir_exact[dir_url]
+                    return None if cached is None else (filename in cached)
+            gate = self.limiter.guard(host)
+            if gate.is_degraded():
+                return None
+            gate.acquire()
+            try:
+                ok, items, code = self.ftp_pool.list_dir(dir_url, timeout=timeout)
+                gate.record_outcome(ok, code=code, timed_out=(code == '000'))
+            finally:
+                gate.release()
+            if ok:
+                exact = set(items)
+                with self.lock:
+                    self._dir_exact[dir_url] = exact
+                    self.dir_cache[dir_url] = items
+                return filename in exact
+            return None
+
+    def ftp_download(self, url: str, target_part: Path, timeout: float = 45.0) -> tuple[bool, str, str]:
+        return self.ftp_pool.download(url, target_part, timeout=timeout)
 
     def _probe_single_route(self, host: str, url: str, via_proxy: bool, timeout: float) -> tuple[bool, int]:
         t0 = time.monotonic()
@@ -317,7 +545,7 @@ class NetworkRouter:
         if not self.curl:
             return False, 99999
         scheme = urlsplit(url).scheme
-        args = [self.curl, '-sS', '-L', '--connect-timeout', f'{min(2.5, timeout):.1f}',
+        args = [self.curl, '-sS', '-L', '--connect-timeout', f'{min(3.5, timeout):.1f}',
                 '--max-time', f'{timeout:.1f}', '-o', os.devnull, '-w', '%{http_code}']
         if via_proxy and self.proxy and scheme in ('http', 'https'):
             args += ['--proxy', self.proxy]
@@ -388,7 +616,7 @@ class NetworkRouter:
             'latencyMs': None,
         }
 
-    def probe_mirrors(self, timeout: float = 3.0) -> dict:
+    def probe_mirrors(self, timeout: float = 5.0) -> dict:
         if self.offline:
             return {'checkedAt': datetime.now(timezone.utc).isoformat(), 'proxy': None, 'mirrors': []}
         results = []
@@ -421,6 +649,15 @@ class NetworkRouter:
         primary = info['route'] if info else 'proxy'
         chosen = primary if attempt == 0 else ('direct' if primary == 'proxy' else 'proxy')
         return ['--proxy', self.proxy] if chosen == 'proxy' else ['--noproxy', '*']
+
+    def mark_host_alive(self, host: str):
+        key = (host or '').lower()
+        with self.lock:
+            info = self.routes.get(key)
+            if info and not info.get('ok', True):
+                info['ok'] = True
+                if info.get('latencyMs') is None:
+                    info['latencyMs'] = 1800
 
     def host_Connect_timeout(self, host: str, base_timeout: float) -> float:
         gate = self.limiter.guard(host)
@@ -497,12 +734,15 @@ class NetworkRouter:
         host = (parsed.hostname or '').lower()
         items: list[str] = []
         try:
-            if host == 'bdspride.com':
+            if host == 'bdspride.com' or parsed.scheme == 'ftp':
                 gate = self.limiter.guard(host)
                 gate.acquire()
                 try:
-                    items = pride_list_dir(parsed.path, timeout=timeout)
-                    gate.record_outcome(True)
+                    ok, items, code = self.ftp_pool.list_dir(dir_url, timeout=timeout)
+                    gate.record_outcome(ok, code=code, timed_out=(code == '000'))
+                    if ok:
+                        with self.lock:
+                            self._dir_exact[dir_url] = set(items)
                 finally:
                     gate.release()
             elif 's3.amazonaws.com' in host:

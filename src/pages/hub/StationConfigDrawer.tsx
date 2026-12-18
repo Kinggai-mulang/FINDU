@@ -1,17 +1,5 @@
 import { useEffect, useState } from 'react';
-import {
-  App as AntApp,
-  Button,
-  Drawer,
-  Input,
-  InputNumber,
-  Segmented,
-  Select,
-  Space,
-  Switch,
-  Tag,
-  Tooltip,
-} from 'antd';
+import { App as AntApp, Button, Drawer, Input, InputNumber, Select, Space, Switch, Tag, Tooltip } from 'antd';
 import {
   ApiOutlined,
   CopyOutlined,
@@ -30,9 +18,16 @@ import type {
   StreamHubSnapshot,
 } from '../../../contracts';
 import { isDesktop, pickPath } from '../../services/files';
-import { CONSTELLATION_META, parseConstellations, type ConstellationCode } from '../../services/ntrip-meta';
 import { matchStationReference, useStationReferenceStore } from '../../services/station-reference';
-import { formatProductStreamOptionLabel, isProductStreamCandidate } from './helpers';
+import {
+  formatProductStreamOptionLabel,
+  isAtmoStreamCandidate,
+  isBiasStreamCandidate,
+  isObsStreamCandidate,
+  isProductStreamCandidate,
+} from './helpers';
+import { ArModePicker, SatSysPicker, SolverModePicker, SolverTierSliders } from '../../components/SolverControls';
+import { modeMetaByHub, normalizeHubMode, type SolverTiersValue } from '../../services/solver-meta';
 
 export interface StationConfigDrawerProps {
   open: boolean;
@@ -130,10 +125,17 @@ export function StationConfigDrawer({
   };
 
   const eff = inst && group ? (inst.profileOverride ?? group.defaultProfile) : null;
-  const mode = eff?.mode ?? 'PPP-AR';
-  const isRtk = mode === 'RTK';
+  const mode = normalizeHubMode(eff?.mode);
+  const modeMeta = modeMetaByHub(mode);
+  const isRtk = mode === 'RTK' || mode === 'RTD';
   const isSpp = mode === 'SPP';
-  const curSys = eff ? parseConstellations(eff.systems) : [];
+  const effectiveArMode = eff?.arMode ?? (eff?.mode === 'PPP' || isSpp || mode === 'RTD' ? '0' : '2');
+  const effTiers: SolverTiersValue = {
+    obsQuality: eff?.obsQuality ?? 'DEFAULT',
+    dynamics: eff?.dynamics || (eff?.motion === 'static' ? 'STATIC' : 'DEFAULT'),
+    domain: eff?.domain ?? 'DEFAULT',
+    environment: eff?.environment ?? 'DEFAULT',
+  };
   const hasProfileOverride = Boolean(inst?.profileOverride);
   const hasStreamOverride = Boolean(
     inst && (inst.productStreamId || inst.biasStreamId || inst.atmoStreamId || inst.baseObsStreamId),
@@ -142,19 +144,21 @@ export function StationConfigDrawer({
 
   const updateProfile = (patch: Partial<HubSolverProfile>) => {
     if (instanceIndex == null || !eff) return;
-    onUpdateInstance(instanceIndex, { profileOverride: { ...eff, ...patch } });
+    const merged: HubSolverProfile = { ...eff, ...patch };
+    if (patch.dynamics) {
+      merged.motion = patch.dynamics === 'STATIC' ? 'static' : 'kinematic';
+    }
+    onUpdateInstance(instanceIndex, { profileOverride: merged });
   };
 
-  const browseAuxFile = async (kind: 'atx' | 'dcb') => {
+  const browseAuxFile = async () => {
     if (!isDesktop()) {
       message.info('请在桌面端选择本地文件');
       return;
     }
-    const title = kind === 'atx' ? '选择 ANTEX 天线相位中心文件 (.atx)' : '选择卫星码 DCB 文件 (.BIA)';
-    const path = await pickPath(false, title);
+    const path = await pickPath(false, '选择 ANTEX 天线相位中心文件 (.atx)');
     if (!path) return;
-    if (kind === 'atx') updateProfile({ atxFilePath: path });
-    else updateProfile({ dcbFilePath: path });
+    updateProfile({ atxFilePath: path });
   };
 
   const defaultProdLabel = streamLabelById(group?.defaultProductStreamId);
@@ -256,7 +260,7 @@ export function StationConfigDrawer({
                 value={inst.obsStreamId}
                 onChange={(obsStreamId) => onUpdateInstance(instanceIndex, { obsStreamId })}
                 options={(hub?.streams ?? [])
-                  .filter((s) => s.kind === 'OBS')
+                  .filter((s) => isObsStreamCandidate(s))
                   .map((s) => ({
                     value: s.id,
                     label: `${s.state === 'streaming' ? '● ' : s.state === 'error' ? '✕ ' : '○ '}${s.stationCode || s.mountpoint} (${s.casterHost}:${s.casterPort}/${s.mountpoint})`,
@@ -279,56 +283,44 @@ export function StationConfigDrawer({
               <div className="hub-cfg-field-label">
                 <span>解算模式</span>
               </div>
-              <Segmented
-                block
-                value={eff.mode}
-                onChange={(nextMode) => updateProfile({ mode: nextMode as HubSolverMode })}
-                options={[
-                  { value: 'PPP-AR', label: 'PPP-AR' },
-                  { value: 'PPP-RTK', label: 'PPP-RTK' },
-                  { value: 'PPP', label: 'PPP 浮点' },
-                  { value: 'RTK', label: 'RTK' },
-                  { value: 'SPP', label: 'SPP' },
-                ]}
+              <SolverModePicker
+                useHubNames
+                size="small"
+                value={mode}
+                onChange={(nextMode) => {
+                  const nextMeta = modeMetaByHub(nextMode);
+                  updateProfile({
+                    mode: nextMode as HubSolverMode,
+                    ...(!nextMeta.usesAr
+                      ? { arMode: '0' }
+                      : { arMode: effectiveArMode === '0' ? '2' : effectiveArMode }),
+                  });
+                }}
               />
             </div>
             <div className="hub-field">
               <div className="hub-cfg-field-label">
-                <span>运动状态</span>
+                <span>模糊度固定 (AR)</span>
               </div>
-              <Segmented
-                block
-                value={eff.motion}
-                onChange={(motion) => updateProfile({ motion: motion as 'static' | 'kinematic' })}
-                options={[
-                  { value: 'kinematic', label: '动态 (Kinematic)' },
-                  { value: 'static', label: '静态 (Static)' },
-                ]}
+              <ArModePicker
+                size="small"
+                value={effectiveArMode}
+                disabled={!modeMeta.usesAr}
+                disabledReason={`${modeMeta.label} 模式无需模糊度固定`}
+                onChange={(arMode) => updateProfile({ arMode })}
               />
             </div>
             <div className="hub-field">
               <div className="hub-cfg-field-label">
                 <span>参与卫星系统</span>
               </div>
-              <div className="hub-chip-row">
-                {(Object.keys(CONSTELLATION_META) as ConstellationCode[]).map((code) => {
-                  const on = curSys.includes(code);
-                  return (
-                    <button
-                      key={code}
-                      type="button"
-                      className={`hub-filter-chip ${on ? 'active' : ''}`}
-                      onClick={() => {
-                        const nextSys = on ? curSys.filter((c) => c !== code) : [...curSys, code];
-                        if (!nextSys.length) return;
-                        updateProfile({ systems: nextSys.join(',') });
-                      }}
-                    >
-                      {CONSTELLATION_META[code].label}
-                    </button>
-                  );
-                })}
+              <SatSysPicker format="letters" value={eff.systems} onChange={(systems) => updateProfile({ systems })} />
+            </div>
+            <div className="hub-field">
+              <div className="hub-cfg-field-label">
+                <span>四维解算档位</span>
               </div>
+              <SolverTierSliders compact value={effTiers} onChange={(patch) => updateProfile(patch)} />
             </div>
             <div className="hub-cfg-grid-2">
               <div className="hub-field">
@@ -409,13 +401,15 @@ export function StationConfigDrawer({
                       </div>
                       <Select
                         allowClear
+                        showSearch
+                        optionFilterProp="label"
                         placeholder={defaultBiasLabel ? `继承：${defaultBiasLabel}` : '无独立偏差流'}
                         style={{ width: '100%' }}
                         value={inst.biasStreamId ?? undefined}
                         onChange={(v) => onUpdateInstance(instanceIndex, { biasStreamId: v ?? null })}
                         options={[
                           ...(inst.biasStreamId &&
-                          !(hub?.streams ?? []).some((s) => s.kind === 'BIAS' && s.id === inst.biasStreamId)
+                          !(hub?.streams ?? []).some((s) => isBiasStreamCandidate(s) && s.id === inst.biasStreamId)
                             ? [
                                 {
                                   value: inst.biasStreamId,
@@ -424,8 +418,8 @@ export function StationConfigDrawer({
                               ]
                             : []),
                           ...(hub?.streams ?? [])
-                            .filter((s) => s.kind === 'BIAS')
-                            .map((s) => ({ value: s.id, label: `${s.mountpoint} (${s.casterHost})` })),
+                            .filter((s) => isBiasStreamCandidate(s))
+                            .map((s) => ({ value: s.id, label: formatProductStreamOptionLabel(s) })),
                         ]}
                       />
                     </div>
@@ -436,13 +430,15 @@ export function StationConfigDrawer({
                         </div>
                         <Select
                           allowClear
+                          showSearch
+                          optionFilterProp="label"
                           placeholder={defaultAtmoLabel ? `继承：${defaultAtmoLabel}` : '选择区域大气流'}
                           style={{ width: '100%' }}
                           value={inst.atmoStreamId ?? undefined}
                           onChange={(v) => onUpdateInstance(instanceIndex, { atmoStreamId: v ?? null })}
                           options={[
                             ...(inst.atmoStreamId &&
-                            !(hub?.streams ?? []).some((s) => s.kind === 'ATMO' && s.id === inst.atmoStreamId)
+                            !(hub?.streams ?? []).some((s) => isAtmoStreamCandidate(s) && s.id === inst.atmoStreamId)
                               ? [
                                   {
                                     value: inst.atmoStreamId,
@@ -451,8 +447,8 @@ export function StationConfigDrawer({
                                 ]
                               : []),
                             ...(hub?.streams ?? [])
-                              .filter((s) => s.kind === 'ATMO')
-                              .map((s) => ({ value: s.id, label: `${s.mountpoint} (${s.casterHost})` })),
+                              .filter((s) => isAtmoStreamCandidate(s))
+                              .map((s) => ({ value: s.id, label: formatProductStreamOptionLabel(s) })),
                           ]}
                         />
                       </div>
@@ -476,29 +472,7 @@ export function StationConfigDrawer({
                           onChange={(e) => updateProfile({ atxFilePath: e.target.value || null })}
                         />
                       </Tooltip>
-                      <Button icon={<FolderOpenOutlined />} onClick={() => void browseAuxFile('atx')}>
-                        选择
-                      </Button>
-                    </div>
-                  </div>
-                  <div className="hub-field">
-                    <div className="hub-cfg-field-label">
-                      <span>卫星码 DCB 文件 (.BIA，可选)</span>
-                    </div>
-                    <div className="hub-cfg-path-row">
-                      <Tooltip title={eff.dcbFilePath || group.defaultProfile.dcbFilePath || undefined}>
-                        <Input
-                          allowClear
-                          placeholder={
-                            group.defaultProfile.dcbFilePath
-                              ? `继承组默认：${group.defaultProfile.dcbFilePath}`
-                              : '可选，用于缺失频点 SSR 码偏差桥接'
-                          }
-                          value={eff.dcbFilePath ?? ''}
-                          onChange={(e) => updateProfile({ dcbFilePath: e.target.value || null })}
-                        />
-                      </Tooltip>
-                      <Button icon={<FolderOpenOutlined />} onClick={() => void browseAuxFile('dcb')}>
+                      <Button icon={<FolderOpenOutlined />} onClick={() => void browseAuxFile()}>
                         选择
                       </Button>
                     </div>
@@ -532,7 +506,7 @@ export function StationConfigDrawer({
                       onChange={(v) => onUpdateInstance(instanceIndex, { baseObsStreamId: v ?? null })}
                       options={[
                         ...(inst.baseObsStreamId &&
-                        !(hub?.streams ?? []).some((s) => s.kind === 'OBS' && s.id === inst.baseObsStreamId)
+                        !(hub?.streams ?? []).some((s) => isObsStreamCandidate(s) && s.id === inst.baseObsStreamId)
                           ? [
                               {
                                 value: inst.baseObsStreamId,
@@ -541,7 +515,7 @@ export function StationConfigDrawer({
                             ]
                           : []),
                         ...(hub?.streams ?? [])
-                          .filter((s) => s.kind === 'OBS')
+                          .filter((s) => isObsStreamCandidate(s))
                           .map((s) => ({ value: s.id, label: `${s.stationCode} (${s.mountpoint})` })),
                       ]}
                     />

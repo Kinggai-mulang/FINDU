@@ -37,11 +37,32 @@ if (process.platform === 'linux') {
 execFileSync(python, ['-I', '-B', '-c', 'import ssl,socket,lzma,bz2,sqlite3,ctypes; print("bundled Python OK")'], {
   stdio: 'pipe',
 });
-execFileSync(
-  python,
-  ['-I', '-B', path.join(root, 'engine-tools/engine-bundle.py'), 'check', path.join(root, 'engine')],
-  { stdio: 'pipe' },
-);
+const engineManifest = JSON.parse(await readFile(path.join(root, 'engine/manifest.json'), 'utf8'));
+if (
+  engineManifest.platform !== platform.id ||
+  ![4, 5].includes(engineManifest.protocols?.gnss_log) ||
+  engineManifest.protocols?.client_status !== 1
+) {
+  throw new Error('内置引擎平台或协议不匹配');
+}
+for (const [name, key] of [
+  [platform.solver, 'solver_sha256'],
+  [platform.client, 'client_sha256'],
+]) {
+  const bytes = await readFile(path.join(root, 'engine', name));
+  if (createHash('sha256').update(bytes).digest('hex') !== engineManifest[key]) {
+    throw new Error(`内置引擎 ${name} SHA-256 不匹配`);
+  }
+  if (process.platform === 'win32' && bytes.subarray(0, 2).toString('ascii') !== 'MZ') {
+    throw new Error(`内置引擎 ${name} 不是 Windows PE 可执行文件`);
+  }
+  if (
+    process.platform === 'linux' &&
+    (bytes.subarray(0, 6).toString('hex') !== '7f454c460201' || bytes.readUInt16LE(18) !== 62)
+  ) {
+    throw new Error(`内置引擎 ${name} 不是 Linux x64 ELF 可执行文件`);
+  }
+}
 console.log(
   JSON.stringify({
     version: manifest.version,

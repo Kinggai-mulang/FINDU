@@ -185,7 +185,7 @@ describe('ambiguity charts', () => {
 describe('narrow-lane with clock', () => {
   it('is cyclic, listed right after the wide-lane and counted in the CSV as cycles', () => {
     expect(isCyclic('nlc')).toBe(true);
-    expect(kindOrder).toEqual(['wl', 'nlc', 'nl', 'code', 'codec', 'dcb', 'phase']);
+    expect(kindOrder).toEqual(['wl', 'nlc', 'code', 'dcb', 'codec', 'nl', 'phase']);
     expect(isCyclic('codec')).toBe(false);
     const csv = biasCsv([result('x', [item('G01', 'NL+CLK L1C', 0.1, { kind: 'nlc' })], [])]);
     expect(csv.trim().split('\r\n')[1].endsWith(',周')).toBe(true);

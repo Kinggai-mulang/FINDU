@@ -4,9 +4,12 @@ mod dropped_files;
 mod engine_daemon;
 mod gnss_log;
 mod input_path;
+mod lab;
 mod library;
 mod live_hub;
 mod live_log;
+mod mcp;
+mod mcp_docs;
 mod native;
 mod ntrip;
 mod ntrip_transport;
@@ -16,6 +19,7 @@ mod product_compare;
 mod product_convert;
 mod products;
 mod realtime;
+mod reference;
 mod results;
 mod sinex;
 mod status_log;
@@ -232,6 +236,12 @@ async fn realtime_satellites(
 }
 
 fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.iter().any(|a| a == "--mcp-stdio") {
+        let code = mcp::run_stdio_bridge(&cli_args);
+        std::process::exit(code);
+    }
+
     let paths = paths::RuntimePaths::new(paths::workspace(&std::env::current_exe().expect("program path")))
         .expect("FINDYOU local runtime");
     let root = std::path::PathBuf::from(&paths.root);
@@ -269,19 +279,23 @@ fn main() {
             let realtime_root = std::path::PathBuf::from(&paths.realtime);
             let daemon =
                 std::sync::Arc::new(engine_daemon::EngineDaemon::new(engine.clone(), realtime_root.clone()));
-            app.manage(
-                live_hub::LiveHub::new(engine.clone(), realtime_root)
-                    .with_daemon(daemon.clone())
-                    .with_library(library.clone()),
-            );
-            app.manage(
+            let live_hub_state = live_hub::LiveHub::new(engine.clone(), realtime_root)
+                .with_daemon(daemon.clone())
+                .with_library(library.clone());
+            let stream_hub_state =
                 stream_hub::StreamHub::new_with_user_sync(root.clone(), engine.clone(), true)
-                    .with_daemon(daemon),
+                    .with_daemon(daemon);
+            let truth_store = reference::ReferenceTruthStore::new();
+            let lab_runtime = std::sync::Arc::new(
+                lab::LabRuntime::new(engine.clone(), root.join("lab")).with_truth_store(truth_store.clone()),
             );
-            app.manage(
+            let native_runtime =
                 native::NativeRuntime::new(engine, std::path::PathBuf::from(&paths.postprocess))
-                    .with_library(library.clone()),
-            );
+                    .with_library(library.clone());
+            app.manage(live_hub_state.clone());
+            app.manage(stream_hub_state.clone());
+            app.manage(native_runtime.clone());
+            app.manage(lab_runtime);
             let locate = |name: &str| {
                 let beside = std::env::current_exe().unwrap().parent().unwrap().join(name);
                 let resource = app.path().resource_dir().unwrap().join(name);
@@ -297,11 +311,25 @@ fn main() {
             if !cfg!(windows) && !native::platform::python(&runtime).is_file() {
                 runtime = locate("product-runtime-linux");
             }
-            app.manage(products::Products::new(
+            let products_state = products::Products::new(
                 root.clone(),
                 locate("product-tools"),
                 native::platform::python(&runtime),
-            ));
+            );
+            let mcp_server = mcp::McpServer::new(
+                root.clone(),
+                stream_hub_state,
+                live_hub_state,
+                products_state.clone(),
+                native_runtime,
+                paths.clone(),
+            )
+            .with_truth_store(truth_store.clone());
+            app.manage(truth_store);
+            mcp_server.attach_app(app.handle().clone());
+            mcp_server.start_if_enabled();
+            app.manage(products_state);
+            app.manage(mcp_server);
             app.manage(paths);
             app.manage(library);
             Ok(())
@@ -328,6 +356,7 @@ fn main() {
             engine_info,
             import_opts,
             input_path::validate_input_path,
+            input_path::classify_post_files,
             submit_native,
             native_snapshot,
             native_result,
@@ -350,6 +379,9 @@ fn main() {
             open_analysis,
             forget_analysis,
             import_sinex,
+            reference::preview_reference_truth,
+            reference::load_reference_truth,
+            reference::evaluate_reference_truth,
             realtime_overview,
             stop_all_realtime,
             remove_realtime,
@@ -373,6 +405,7 @@ fn main() {
             stream_hub::maintain_hub_storage,
             stream_hub::prepare_hub_history_logs,
             stream_hub::prepare_live_history_log,
+            stream_hub::prepare_hub_batch_history_logs,
             stream_hub::open_hub_storage_root,
             stream_hub::check_hub_solver_streams,
             stream_hub::check_live_request_streams,
@@ -384,6 +417,9 @@ fn main() {
             stream_hub::stop_hub_group,
             stream_hub::stop_all_hub,
             stream_hub::start_all_hub_groups,
+            stream_hub::launch_hub_bulk,
+            stream_hub::cancel_hub_bulk_launch,
+            stream_hub::dismiss_hub_bulk_launch,
             stream_hub::toggle_hub_instance,
             stream_hub::batch_toggle_hub_instances,
             stream_hub::reset_hub_instance,
@@ -396,14 +432,41 @@ fn main() {
             stream_hub::hub_sourcetable,
             stream_hub::import_legacy_opt_to_hub,
             stream_hub::export_hub_config,
-            stream_hub::import_hub_config
+            stream_hub::import_hub_config,
+            lab::lab_status,
+            lab::lab_create_case,
+            lab::lab_run_baseline,
+            lab::lab_run_branch,
+            lab::lab_capture_anchor,
+            lab::lab_delete_anchor,
+            lab::lab_cancel_run,
+            lab::lab_poll_case,
+            lab::lab_branch_overview,
+            lab::lab_branch_compare,
+            lab::lab_branch_window,
+            lab::lab_branch_data,
+            lab::lab_branch_bundle,
+            lab::lab_warm_worker,
+            lab::lab_epoch_detail,
+            lab::lab_manage_branch,
+            lab::lab_update_case,
+            lab::lab_run_sweep,
+            lab::lab_capture_ulog,
+            lab::lab_open_folder,
+            lab::lab_delete_case,
+            mcp::mcp_status,
+            mcp::mcp_update_config,
+            mcp::mcp_regenerate_token,
+            mcp::mcp_clear_logs
         ])
         .build(context)
         .expect("FINDYOU desktop startup failed")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<mcp::McpServer>().stop();
                 app.state::<products::Products>().stop_all();
                 app.state::<native::NativeRuntime>().cancel_all();
+                app.state::<std::sync::Arc<lab::LabRuntime>>().cancel_all();
                 let live_hub = app.state::<live_hub::LiveHub>();
                 app.state::<stream_hub::StreamHub>().shutdown_all(&live_hub);
                 live_hub.stop_all();

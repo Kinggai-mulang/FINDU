@@ -15,12 +15,21 @@ import {
 } from '../components/bias-charts';
 import { fileColors } from '../components/chart-data';
 import { NoData } from '../components/common';
-import { fixed, isCyclic, isReferenceOnly, kindNames, kindNotes, kindOrder, unitLabel } from '../services/bias-compare';
+import {
+  fixed,
+  isCyclic,
+  isReferenceOnly,
+  kindNames,
+  kindNotes,
+  kindOrder,
+  primaryBiasKinds,
+  unitLabel,
+} from '../services/bias-compare';
 import { systemNames } from '../services/product-compare';
 import '../product-compare.css';
 
 /** Signals drawn as histogram cards before "show all". */
-const CARD_LIMIT = 6;
+const CARD_LIMIT = 12;
 /** Hints shown before "show the rest". */
 const HINT_LIMIT = 4;
 
@@ -49,7 +58,11 @@ function headline(result: BiasComparison, kind: BiasKind) {
 }
 
 export const BiasResults = memo(function BiasResults({ results }: { results: BiasComparison[] }) {
-  const present = kindOrder.filter((k) => results.some((r) => r.rows.some((row) => row.kind === k)));
+  const [showRawPhase, setShowRawPhase] = useState(false);
+  const allPresent = kindOrder.filter((k) => results.some((r) => r.rows.some((row) => row.kind === k)));
+  const hasRawPhase = allPresent.some((k) => k === 'phase' || k === 'nl');
+  const visibleOrder = showRawPhase ? kindOrder : primaryBiasKinds;
+  const present = visibleOrder.filter((k) => k === 'nlc' || results.some((r) => r.rows.some((row) => row.kind === k)));
   const [tab, setTab] = useState('overview');
   const [chosen, setKind] = useState<BiasKind>('wl');
   const [pick, setPick] = useState<string | undefined>();
@@ -113,19 +126,45 @@ export const BiasResults = memo(function BiasResults({ results }: { results: Bia
             children: (
               <>
                 <Space direction="vertical" size={6} style={{ width: '100%', marginBottom: 12 }}>
-                  <Segmented
-                    aria-label="偏差类型"
-                    value={kind}
-                    onChange={(v) => {
-                      setKind(v as BiasKind);
-                      setShowAll(false);
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 8,
                     }}
-                    options={present.map((k) => ({ value: k, label: kindNames[k] }))}
-                  />
+                  >
+                    <Segmented
+                      aria-label="偏差类型"
+                      value={kind}
+                      onChange={(v) => {
+                        setKind(v as BiasKind);
+                        setShowAll(false);
+                      }}
+                      options={present.map((k) => ({ value: k, label: kindNames[k] }))}
+                    />
+                    {hasRawPhase && (
+                      <Button
+                        size="small"
+                        type="link"
+                        style={{ paddingInline: 4, color: 'var(--muted)' }}
+                        onClick={() => setShowRawPhase((v) => !v)}
+                      >
+                        {showRawPhase ? '隐藏原始单频相位' : '显示原始单频相位'}
+                      </Button>
+                    )}
+                  </div>
                   <span className="chart-note">{kindNotes[kind]}</span>
                 </Space>
                 {rows.length === 0 ? (
-                  <NoData text="两份产品里没有这一类可以比较的偏差" />
+                  <NoData
+                    text={
+                      kind === 'nlc'
+                        ? '窄巷（NL）需同时提供参考与对比产品的钟差（.CLK）文件；建议一并导入 .SP3 轨道以抵消径向轨道/PCO 偏差'
+                        : '两份产品里没有这一类可以比较的偏差'
+                    }
+                  />
                 ) : (
                   <>
                     <div className="bias-tiles">
@@ -167,11 +206,11 @@ export const BiasResults = memo(function BiasResults({ results }: { results: Bia
                       option={rmsBarOption(results, kind)}
                     />
                     <div className="bias-section-title">
-                      差的分布
+                      残差分布
                       <span className="chart-note">
                         {isCyclic(kind)
                           ? '小数周的直方图，虚线为 ±0.1 周；越集中在中间越好'
-                          : '各卫星各历元的差，越窄越好'}
+                          : '各卫星各历元的残差分布，越窄越好'}
                       </span>
                     </div>
                     <div className="bias-grid">

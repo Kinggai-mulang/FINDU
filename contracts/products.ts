@@ -120,7 +120,7 @@ export interface ProductRecord {
     sharedProductsRoot?: string;
     optsRoot?: string;
     sharedProductCount?: number;
-    counts?: { total: number; ok: number; failed: number };
+    counts?: { total: number; ok: number; failed: number; missing?: number; invalid?: number; network?: number };
     warnings?: string[];
     skipped?: { bundle?: string; reason: string }[];
     results: {

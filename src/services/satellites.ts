@@ -77,27 +77,116 @@ export interface SatelliteSnapshot {
   publishedAt: number;
   satellites: Satellite[];
 }
-export const systemColors: Record<string, string> = {
-  GPS: '#69A8FF',
-  BDS: '#D8323A',
-  GAL: '#E7BD66',
-  GLO: '#B49AF5',
-  QZSS: '#62CDB8',
-};
-export const systemInk: Record<string, string> = {
-  GPS: '#0B1730',
-  BDS: '#FFFFFF',
-  GAL: '#271E0B',
-  GLO: '#211835',
-  QZSS: '#08261F',
-};
-export const systemNames: Record<string, string> = {
-  GPS: 'GPS',
-  BDS: '北斗',
-  GAL: 'Galileo',
-  GLO: 'GLONASS',
-  QZSS: 'QZSS',
-};
+export interface SatelliteSystemSpec {
+  key: 'GPS' | 'BDS' | 'GAL' | 'QZSS' | 'GLO';
+  letter: 'G' | 'C' | 'E' | 'J' | 'R';
+  optToken: string;
+  label: string;
+  color: string;
+  ink: string;
+  engineSupported: boolean;
+  note?: string;
+}
+
+/** Single source of truth for GNSS constellations across Skyplot, diagnostics, and solver setup. */
+export const SATELLITE_SYSTEM_REGISTRY: readonly SatelliteSystemSpec[] = [
+  {
+    key: 'GPS',
+    letter: 'G',
+    optToken: 'SYSGPS',
+    label: 'GPS',
+    color: '#69A8FF',
+    ink: '#0B1730',
+    engineSupported: true,
+  },
+  {
+    key: 'BDS',
+    letter: 'C',
+    optToken: 'SYSBDS',
+    label: '北斗',
+    color: '#D8323A',
+    ink: '#FFFFFF',
+    engineSupported: true,
+  },
+  {
+    key: 'GAL',
+    letter: 'E',
+    optToken: 'SYSGAL',
+    label: 'Galileo',
+    color: '#E7BD66',
+    ink: '#271E0B',
+    engineSupported: true,
+  },
+  {
+    key: 'QZSS',
+    letter: 'J',
+    optToken: 'SYSQZS',
+    label: 'QZSS',
+    color: '#62CDB8',
+    ink: '#08261F',
+    engineSupported: true,
+  },
+  {
+    key: 'GLO',
+    letter: 'R',
+    optToken: 'SYSGLO',
+    label: 'GLONASS',
+    color: '#B49AF5',
+    ink: '#211835',
+    engineSupported: false,
+    note: '引擎暂未开放（显示兼容已预留）',
+  },
+];
+
+export const SATELLITE_SYSTEM_ORDER: readonly string[] = SATELLITE_SYSTEM_REGISTRY.map((s) => s.key);
+
+export const systemColors: Record<string, string> = Object.fromEntries(
+  SATELLITE_SYSTEM_REGISTRY.map((s) => [s.key, s.color]),
+);
+export const systemInk: Record<string, string> = Object.fromEntries(
+  SATELLITE_SYSTEM_REGISTRY.map((s) => [s.key, s.ink]),
+);
+export const systemNames: Record<string, string> = Object.fromEntries(
+  SATELLITE_SYSTEM_REGISTRY.map((s) => [s.key, s.label]),
+);
+
+export function parseSatSys(raw?: string): ('GPS' | 'BDS' | 'GAL' | 'QZSS' | 'GLO')[] {
+  const text = (raw ?? '').trim().toUpperCase();
+  if (!text) return ['GPS', 'BDS', 'GAL', 'QZSS'];
+  if (text.includes('SYSALL')) {
+    return SATELLITE_SYSTEM_REGISTRY.filter((s) => s.engineSupported).map((s) => s.key);
+  }
+  const tokens = new Set(text.split(/[^A-Z0-9]+/).filter(Boolean));
+  const out: ('GPS' | 'BDS' | 'GAL' | 'QZSS' | 'GLO')[] = [];
+  for (const spec of SATELLITE_SYSTEM_REGISTRY) {
+    const has =
+      tokens.has(spec.letter) ||
+      tokens.has(spec.key) ||
+      tokens.has(spec.optToken) ||
+      (spec.key === 'BDS' &&
+        (tokens.has('SYSBD2') || tokens.has('SYSBD3') || tokens.has('BD2') || tokens.has('BD3'))) ||
+      (spec.key === 'QZSS' && (tokens.has('QZS') || tokens.has('SYSQZ')));
+    if (has) out.push(spec.key);
+  }
+  return out.length ? out : ['GPS', 'BDS', 'GAL', 'QZSS'];
+}
+
+export function formatSatSysOpt(keys: readonly string[]): string {
+  const set = new Set(keys);
+  const tokens = SATELLITE_SYSTEM_REGISTRY.filter((s) => set.has(s.key)).map((s) => s.optToken);
+  return tokens.length ? tokens.join('|') : 'SYSGPS|SYSGAL|SYSBDS|SYSQZS';
+}
+
+export function formatSatSysLetters(keys: readonly string[]): string {
+  const set = new Set(keys);
+  const letters = SATELLITE_SYSTEM_REGISTRY.filter((s) => set.has(s.key)).map((s) => s.letter);
+  return letters.length ? letters.join(',') : 'G,E,C,J';
+}
+
+export function systemSortIndex(system: string): number {
+  const idx = SATELLITE_SYSTEM_ORDER.indexOf(system);
+  return idx >= 0 ? idx : SATELLITE_SYSTEM_ORDER.length;
+}
 const star = (x: number, y: number, size: number, color: string) =>
   `<use href="#s" fill="${color}" transform="translate(${x} ${y}) scale(${size})"/>`;
 const flags: Record<string, string> = {
@@ -137,6 +226,8 @@ export function satelliteCounts(satellites: Satellite[]) {
     total: unique.length,
     used: unique.filter((s) => s.used === true).length,
     unknown: unique.filter((s) => s.used === null).length,
-    bands: [...bands.values()].sort((a, b) => a.system.localeCompare(b.system) || a.band.localeCompare(b.band)),
+    bands: [...bands.values()].sort(
+      (a, b) => systemSortIndex(a.system) - systemSortIndex(b.system) || a.band.localeCompare(b.band),
+    ),
   };
 }

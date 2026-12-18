@@ -20,8 +20,24 @@ import {
   Segmented,
   Tooltip,
 } from 'antd';
-import { DownloadOutlined, FolderOpenOutlined, HistoryOutlined, UploadOutlined } from '@ant-design/icons';
-import type { ResultEntry } from '../../contracts';
+import {
+  AimOutlined,
+  ClockCircleOutlined,
+  DownloadOutlined,
+  ExpandOutlined,
+  ExperimentOutlined,
+  FolderOpenOutlined,
+  HistoryOutlined,
+  UploadOutlined,
+} from '@ant-design/icons';
+import {
+  TRUTH_FORMAT_LABELS,
+  type EvaluateTruthResponse,
+  type LabLaunchIntent,
+  type ResultEntry,
+  type TruthSourceConfig,
+  type TruthTrajectorySummary,
+} from '../../contracts';
 import {
   buildAnalysis,
   resultGroupKey,
@@ -62,6 +78,8 @@ import {
   EpochInspector,
 } from '../components/SolverDiagnostics';
 import { fileColors } from '../components/chart-data';
+import ReferenceTruthModal, { TruthAlignStatsBar } from '../components/ReferenceTruthModal';
+import { referenceTruthClient } from '../services/reference-truth';
 import '../analysis.css';
 import { chartInteractionHint } from '../components/chart-theme';
 import { utcRangeSummary } from '../time';
@@ -69,6 +87,8 @@ import { utcRangeSummary } from '../time';
 type Settings = {
   referenceText: string;
   useReference: boolean;
+  useDynamicTruth?: boolean;
+  dynamicTruth?: TruthSourceConfig | null;
   motion: Motion;
   horizontal?: number;
   vertical?: number;
@@ -85,12 +105,18 @@ const time = (s: string | undefined | null) => (s ? s.replace('T', ' ').replace(
 function Analysis({
   selected,
   onSelected,
+  onOpenLab,
+  incomingTruth,
+  onConsumeIncomingTruth,
   browseOrder,
   onBrowse,
   onExitBrowse,
 }: {
   selected: string[];
   onSelected: (ids: string[]) => void;
+  onOpenLab?: (intent: LabLaunchIntent) => void;
+  incomingTruth?: TruthSourceConfig | null;
+  onConsumeIncomingTruth?: () => void;
   browseOrder?: string[];
   onBrowse?: (id: string) => void;
   onExitBrowse?: () => void;
@@ -118,6 +144,10 @@ function Analysis({
   const [positionSection, setPositionSection] = useState('position');
   const [observationSection, setObservationSection] = useState('support');
   const [showImportBar, setShowImportBar] = useState(false);
+  const [truthModalOpen, setTruthModalOpen] = useState(false);
+  const [truthBusy, setTruthBusy] = useState(false);
+  const [truthError, setTruthError] = useState<string | null>(null);
+  const [truthEvalMap, setTruthEvalMap] = useState<Record<string, EvaluateTruthResponse>>({});
   const [syncCrosshair, setSyncCrosshair] = useState(() => Boolean(readStored('syncCrosshair', false)));
   const [crosshairBus] = useState(() => new CrosshairBus(Boolean(readStored('syncCrosshair', false))));
   const toggleCrosshair = (checked: boolean) => {
@@ -166,6 +196,33 @@ function Analysis({
     setPreferences(next);
     writeStored('analysisPreferences', next);
   };
+  useEffect(() => {
+    if (!incomingTruth || !currentGroup) return;
+    onConsumeIncomingTruth?.();
+    setPreferences((prev) => {
+      const cur = prev[currentGroup] ?? {
+        referenceText: '',
+        useReference: false,
+        motion: 'dynamic' as Motion,
+      };
+      const next = {
+        ...prev,
+        [currentGroup]: {
+          ...cur,
+          useDynamicTruth: true,
+          dynamicTruth: incomingTruth,
+          useReference: false,
+          motion: 'dynamic' as Motion,
+          horizontal: cur.horizontal ?? 0.1,
+          vertical: cur.vertical ?? 0.2,
+          hold: cur.hold ?? 60,
+        },
+      };
+      writeStored('analysisPreferences', next);
+      return next;
+    });
+    message.success('已自动继承后处理绑定的动态轨迹真值');
+  }, [incomingTruth, currentGroup, onConsumeIncomingTruth, message]);
   const reference = useMemo(
     () => (settings.useReference ? validReference(settings.referenceText) : null),
     [settings.useReference, settings.referenceText],
@@ -233,8 +290,101 @@ function Analysis({
     }
     return opts;
   }, [igsStations, sinex]);
-  const referenceLabel = reference ? '独立参考误差' : '共用原点相对位置';
   const live = active.some((r) => r.isLiveCache);
+  const dynamicTruthActive = Boolean(!live && settings.useDynamicTruth && settings.dynamicTruth?.path);
+  const dynamicTruthKey = useMemo(
+    () => (dynamicTruthActive && settings.dynamicTruth ? JSON.stringify(settings.dynamicTruth) : ''),
+    [dynamicTruthActive, settings.dynamicTruth],
+  );
+
+  // Evaluate bound dynamic kinematic truth against each post-processing result in Rust (cached per result+config).
+  useEffect(() => {
+    if (!dynamicTruthActive || !settings.dynamicTruth || !isDesktop() || active.length === 0) {
+      setTruthError(null);
+      return;
+    }
+    const source = settings.dynamicTruth;
+    const missing = active.filter((r) => !truthEvalMap[`${r.id}::${dynamicTruthKey}::${r.epochs.length}`]);
+    if (!missing.length) return;
+
+    let cancelled = false;
+    setTruthBusy(true);
+    setTruthError(null);
+
+    void Promise.all(
+      missing.map(async (r) => {
+        const n = r.epochs.length;
+        const weeks = new Array<number>(n);
+        const tows = new Array<number>(n);
+        const xs = new Array<number>(n);
+        const ys = new Array<number>(n);
+        const zs = new Array<number>(n);
+        for (let i = 0; i < n; i++) {
+          const ep = r.epochs[i];
+          weeks[i] = ep.gpsWeek ?? 0;
+          tows[i] = ep.tow ?? 0;
+          xs[i] = ep.x ?? Number.NaN;
+          ys[i] = ep.y ?? Number.NaN;
+          zs[i] = ep.z ?? Number.NaN;
+        }
+        const resp = await referenceTruthClient.evaluate({ source, weeks, tows, xs, ys, zs });
+        return [`${r.id}::${dynamicTruthKey}::${r.epochs.length}`, resp] as const;
+      }),
+    )
+      .then((entries) => {
+        if (cancelled) return;
+        setTruthEvalMap((prev) => {
+          const next = { ...prev };
+          for (const [k, v] of entries) next[k] = v;
+          return next;
+        });
+      })
+      .catch((e) => {
+        if (!cancelled) setTruthError(String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setTruthBusy(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [dynamicTruthActive, settings.dynamicTruth, dynamicTruthKey, active, truthEvalMap]);
+
+  const primaryTruthEval = useMemo(() => {
+    if (!dynamicTruthActive || !dynamicTruthKey) return null;
+    const base = active.find((r) => r.id === baselineId) ?? active[0];
+    if (!base) return null;
+    return truthEvalMap[`${base.id}::${dynamicTruthKey}::${base.epochs.length}`] ?? null;
+  }, [dynamicTruthActive, dynamicTruthKey, active, baselineId, truthEvalMap]);
+
+  // Project active results onto per-epoch dynamic truth ENU (unmatched epochs use NaN so RMS never dilutes with 0).
+  // When dynamic truth is inactive, returns `active` directly to preserve WeakMap/memo identity.
+  const evaluatedActive = useMemo(() => {
+    if (!dynamicTruthActive || !dynamicTruthKey) return active;
+    let anyApplied = false;
+    const next = active.map((r) => {
+      const resp = truthEvalMap[`${r.id}::${dynamicTruthKey}::${r.epochs.length}`];
+      if (!resp || resp.status.length !== r.epochs.length) return r;
+      anyApplied = true;
+      return {
+        ...r,
+        epochs: r.epochs.map((ep, i) =>
+          resp.status[i] > 0
+            ? { ...ep, e: resp.e[i], n: resp.n[i], u: resp.u[i] }
+            : { ...ep, e: Number.NaN, n: Number.NaN, u: Number.NaN },
+        ),
+      };
+    });
+    return anyApplied ? next : active;
+  }, [active, dynamicTruthActive, dynamicTruthKey, truthEvalMap]);
+
+  const dynamicTruthReady = dynamicTruthActive && evaluatedActive !== active;
+  const referenceLabel = dynamicTruthReady ? '动态轨迹真值误差' : reference ? '独立参考误差' : '共用原点相对位置';
+  const defaultFallbackDateUtc = useMemo(() => {
+    const t = active[0]?.epochs[0]?.time;
+    return t && t.length >= 10 ? t.slice(0, 10) : null;
+  }, [active]);
   // Realtime buffers (≤ 3600 epochs) are always drawn in full; the switch appears only for long results.
   const long = active.some((r) => isThinned(r.epochs.length) || isThinned(r.diagnostics?.length ?? 0));
   const following = live && !start && !end;
@@ -260,22 +410,24 @@ function Analysis({
 
   const analysis = useMemo(
     () =>
-      buildAnalysis(active, {
+      buildAnalysis(evaluatedActive, {
         window: invalidRange ? { start: 1, end: 0 } : range,
         cohort,
         baselineId,
-        reference,
+        reference: dynamicTruthReady ? null : reference,
+        dynamicReference: dynamicTruthReady,
         motion: settings.motion,
         horizontal: settings.horizontal,
         vertical: settings.vertical,
         hold: settings.hold,
       }),
     [
-      active,
+      evaluatedActive,
       range,
       cohort,
       baselineId,
       reference,
+      dynamicTruthReady,
       settings.motion,
       settings.horizontal,
       settings.vertical,
@@ -287,6 +439,87 @@ function Analysis({
     setStart(utcValue(a));
     setEnd(utcValue(b));
   }, []);
+  const restoreFullRange = useCallback(() => {
+    setStart('');
+    setEnd('');
+    setRevision((r) => r + 1);
+  }, []);
+  const isCustomRange = Boolean(start || end);
+  const startInputValue = start || (min !== undefined ? utcValue(min) : '');
+  const endInputValue = end || (max !== undefined ? utcValue(max) : '');
+  const compactSpan = useMemo(() => {
+    if (range.start === undefined || range.end === undefined || range.end < range.start) return '';
+    const totalSec = Math.round((range.end - range.start) / 1000);
+    const d = Math.floor(totalSec / 86400);
+    const h = Math.floor((totalSec % 86400) / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+    if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+    return `${s}s`;
+  }, [range.start, range.end]);
+  const fullRangeTitle = live ? '恢复实时跟随' : '恢复全时段';
+  const enuTimebarKey = `${startInputValue}|${endInputValue}|${isCustomRange}|${live}|${compactSpan}`;
+  const enuTimebar = (
+    <div className={`analysis-time-pill${isCustomRange ? ' is-trimmed' : ''}`} role="group" aria-label="快捷时间窗调整">
+      <Tooltip title="分析时间窗 (UTC)，与上方分析条件双向联动">
+        <span className="analysis-time-pill-icon">
+          <ClockCircleOutlined />
+        </span>
+      </Tooltip>
+      <Tooltip title="开始时间 (UTC)">
+        <label className="analysis-time-pill-field">
+          <svg className="analysis-timebar-glyph" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M3 3v10M6.5 8h6.5M10 5l3 3-3 3"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <input
+            aria-label="快捷分析开始 UTC"
+            type="datetime-local"
+            step="0.001"
+            value={startInputValue}
+            onChange={(e) => setStart(e.target.value)}
+          />
+        </label>
+      </Tooltip>
+      <span className="analysis-timebar-sep" aria-hidden="true">
+        →
+      </span>
+      <Tooltip title="结束时间 (UTC)">
+        <label className="analysis-time-pill-field">
+          <svg className="analysis-timebar-glyph" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M13 3v10M9.5 8H3M6 5L3 8l3 3"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <input
+            aria-label="快捷分析结束 UTC"
+            type="datetime-local"
+            step="0.001"
+            value={endInputValue}
+            onChange={(e) => setEnd(e.target.value)}
+          />
+        </label>
+      </Tooltip>
+      {compactSpan && (
+        <Tooltip title={utcRangeSummary(range.start, range.end)}>
+          <span className={`analysis-timebar-span${isCustomRange ? ' is-trimmed' : ''}`}>{compactSpan}</span>
+        </Tooltip>
+      )}
+    </div>
+  );
   const modes = [...new Set(active.map(solverMode))].filter((m) => m === 'PPP' || m === 'RTK');
   const diagnosticMode = modes.includes(modeChoice as 'PPP' | 'RTK') ? modeChoice : modes[0];
   const diagnosticResults = useMemo(
@@ -520,8 +753,14 @@ function Analysis({
         <Metric label="基线记录时间集合" value={analysis.universe} detail="无诊断时使用有效输出时间并集" />
         <Metric
           label="坐标口径"
-          value={reference ? '参考误差' : '相对变化'}
-          detail={reference ? '参考坐标由用户核验' : '共用基线坐标原点，未启用独立参考'}
+          value={dynamicTruthReady ? '动态真值误差' : reference ? '参考误差' : '相对变化'}
+          detail={
+            dynamicTruthReady
+              ? `逐历元比对 ${primaryTruthEval?.summary.name ?? '动态参考轨迹'}`
+              : reference
+                ? '参考坐标由用户核验'
+                : '共用基线坐标原点，未启用独立参考'
+          }
         />
       </div>
       <Panel title="精度、重复性与输出覆盖" extra={<Tag>统计随上方时间窗与样本集合更新</Tag>}>
@@ -566,7 +805,7 @@ function Analysis({
   const position = (
     <>
       <Panel
-        title={reference ? 'ENU 参考误差' : 'ENU 共用原点位置变化'}
+        title={dynamicTruthReady ? 'ENU 动态真值误差' : reference ? 'ENU 参考误差' : 'ENU 共用原点位置变化'}
         extra={
           <Segmented
             size="small"
@@ -587,6 +826,12 @@ function Analysis({
             onTimeRange={onTimeRange}
             timeDomain={range}
             coordinateExtent={analysis.extent}
+            toolbarCenter={enuTimebar}
+            toolbarCenterKey={enuTimebarKey}
+            onRestoreFullRange={restoreFullRange}
+            isCustomRange={isCustomRange}
+            fullRangeTitle={fullRangeTitle}
+            isDynamicError={dynamicTruthReady}
           />
         ) : (
           <NoData text="请选择结果" />
@@ -932,15 +1177,83 @@ function Analysis({
                 {following ? '实时跟随更新' : '固定时间窗 · 新数据仍在接收'}
               </Tag>
             )}
-            <Button
-              onClick={() => {
-                setStart('');
-                setEnd('');
-                setRevision((r) => r + 1);
-              }}
-            >
-              {live ? '恢复实时跟随' : '恢复全时段'}
-            </Button>
+            {!live && active.length > 0 && isDesktop() && (
+              <Tooltip
+                title={
+                  dynamicTruthActive && settings.dynamicTruth
+                    ? `当前已绑定动态参考真值：${settings.dynamicTruth.path}（点击调整对齐/插值或更换）`
+                    : '导入动态轨迹真值（HW_TRJ .ref / RTKLIB .pos / NMEA / IPSPOS .log / 自定义 CSV）'
+                }
+              >
+                <Button
+                  size="small"
+                  type={dynamicTruthActive ? 'primary' : 'default'}
+                  ghost={dynamicTruthActive}
+                  loading={truthBusy}
+                  icon={<AimOutlined />}
+                  onClick={() => setTruthModalOpen(true)}
+                >
+                  {dynamicTruthActive && primaryTruthEval
+                    ? `动态真值 · ${primaryTruthEval.stats.coveragePct.toFixed(1)}%`
+                    : dynamicTruthActive
+                      ? '动态真值已启用'
+                      : '动态轨迹真值'}
+                </Button>
+              </Tooltip>
+            )}
+            {onOpenLab && active.length > 0 && !live && (
+              <Tooltip title="将当前分析结果与所选时间窗送入实验台进行逐历元参数干预排查">
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  icon={<ExperimentOutlined />}
+                  onClick={() => {
+                    const primary = active.find((r) => r.id === baselineId) ?? active[0];
+                    const snapTasks = workbenchEngine.getSnapshot().tasks;
+                    const matchedTask = snapTasks.find((t) => t.resultId === primary.id || t.id === primary.id);
+                    const focusMs =
+                      inspectAt ??
+                      (range.start !== undefined && range.end !== undefined
+                        ? (range.start + range.end) * 0.5
+                        : undefined);
+                    let focusWeek: number | undefined;
+                    let focusTow: number | undefined;
+                    let windowBeforeSec: number | undefined;
+                    let windowAfterSec: number | undefined;
+                    if (focusMs !== undefined && Number.isFinite(focusMs)) {
+                      const gpsSec = focusMs / 1000 - 315964800 + 18;
+                      if (gpsSec > 0) {
+                        focusWeek = Math.floor(gpsSec / 604800);
+                        focusTow = gpsSec - focusWeek * 604800;
+                        if (range.start !== undefined && range.end !== undefined && range.end > range.start) {
+                          const half = Math.min(600, Math.max(45, (range.end - range.start) / 2000));
+                          windowBeforeSec = Math.round(half);
+                          windowAfterSec = Math.round(half);
+                        }
+                      }
+                    }
+                    const fallbackOpt = primary.outputDir ? `${primary.outputDir}/original.opt` : undefined;
+                    onOpenLab({
+                      optPath: matchedTask?.runOpt ?? fallbackOpt,
+                      referenceXyz: reference
+                        ? [reference[0], reference[1], reference[2]]
+                        : primary.referenceXyz && primary.referenceXyz.length === 3
+                          ? [primary.referenceXyz[0], primary.referenceXyz[1], primary.referenceXyz[2]]
+                          : null,
+                      referenceTruth: dynamicTruthActive ? (settings.dynamicTruth ?? null) : null,
+                      focusWeek,
+                      focusTow,
+                      windowBeforeSec,
+                      windowAfterSec,
+                      label: primary.name,
+                    });
+                  }}
+                >
+                  送入实验台
+                </Button>
+              </Tooltip>
+            )}
           </Space>
         }
       >
@@ -987,19 +1300,29 @@ function Analysis({
               aria-label="分析开始 UTC"
               type="datetime-local"
               step="0.001"
-              value={start || (min !== undefined ? utcValue(min) : '')}
+              value={startInputValue}
               onChange={(e) => setStart(e.target.value)}
             />
           </label>
           <label>
             结束 / UTC
-            <input
-              aria-label="分析结束 UTC"
-              type="datetime-local"
-              step="0.001"
-              value={end || (max !== undefined ? utcValue(max) : '')}
-              onChange={(e) => setEnd(e.target.value)}
-            />
+            <div className="analysis-end-row">
+              <input
+                aria-label="分析结束 UTC"
+                type="datetime-local"
+                step="0.001"
+                value={endInputValue}
+                onChange={(e) => setEnd(e.target.value)}
+              />
+              <Tooltip title={fullRangeTitle}>
+                <Button
+                  className={`analysis-fullrange-btn${isCustomRange ? ' is-active' : ''}`}
+                  icon={<ExpandOutlined />}
+                  aria-label={fullRangeTitle}
+                  onClick={restoreFullRange}
+                />
+              </Tooltip>
+            </div>
           </label>
         </div>
         <Collapse
@@ -1007,9 +1330,65 @@ function Analysis({
           items={[
             {
               key: 'reference',
-              label: `参考、运动状态与收敛条件 · ${reference ? '独立参考已启用' : '当前为相对位置分析'}`,
+              label: `参考、运动状态与收敛条件 · ${
+                dynamicTruthReady
+                  ? `动态轨迹真值已启用 (${primaryTruthEval ? `覆盖 ${primaryTruthEval.stats.coveragePct.toFixed(1)}%` : '计算中'})`
+                  : reference
+                    ? '静态独立参考已启用'
+                    : '当前为相对位置分析'
+              }`,
               children: (
                 <div className="analysis-reference">
+                  {!live && dynamicTruthActive && settings.dynamicTruth && (
+                    <div className="rt-inline-banner" style={{ gridColumn: '1 / -1' }}>
+                      <div className="rt-inline-left">
+                        <AimOutlined style={{ color: '#38d9a9' }} />
+                        <strong>
+                          {primaryTruthEval?.summary.name ?? settings.dynamicTruth.path.split(/[\\/]/).pop()}
+                        </strong>
+                        <Tag color="cyan" style={{ margin: 0 }}>
+                          {TRUTH_FORMAT_LABELS[primaryTruthEval?.summary.format ?? settings.dynamicTruth.format]}
+                        </Tag>
+                        <Tag color="blue" style={{ margin: 0 }}>
+                          {settings.dynamicTruth.align.mode === 'interpolate' ? '门控插值' : '精确对齐'} · ±
+                          {Math.round(settings.dynamicTruth.align.toleranceSec * 1000)}ms
+                        </Tag>
+                        {settings.dynamicTruth.align.fixedOnly && (
+                          <Tag color="green" style={{ margin: 0 }}>
+                            仅固定解真值
+                          </Tag>
+                        )}
+                      </div>
+                      <div className="rt-inline-actions">
+                        <Button size="small" onClick={() => setTruthModalOpen(true)}>
+                          调整配置
+                        </Button>
+                        <Button
+                          size="small"
+                          danger
+                          onClick={() => updateSettings({ useDynamicTruth: false, dynamicTruth: null })}
+                        >
+                          解除
+                        </Button>
+                      </div>
+                      {primaryTruthEval && (
+                        <div style={{ width: '100%' }}>
+                          <TruthAlignStatsBar
+                            stats={primaryTruthEval.stats}
+                            onApplyLeapOffset={(off) =>
+                              settings.dynamicTruth &&
+                              updateSettings({
+                                dynamicTruth: {
+                                  ...settings.dynamicTruth,
+                                  align: { ...settings.dynamicTruth.align, timeOffsetSec: off },
+                                },
+                              })
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <label>
                     接收机实际运动
                     <Select
@@ -1048,6 +1427,18 @@ function Analysis({
                       <Button size="small" disabled={!isDesktop()} onClick={importSinexFile}>
                         导入 SINEX 真值 (.snx)
                       </Button>
+                      {!live && (
+                        <Button
+                          size="small"
+                          type="primary"
+                          ghost
+                          icon={<AimOutlined />}
+                          disabled={!isDesktop()}
+                          onClick={() => setTruthModalOpen(true)}
+                        >
+                          {dynamicTruthActive ? '管理动态真值' : '导入动态真值 (HW_TRJ / POS / NMEA / Log)'}
+                        </Button>
+                      )}
                       {sinex && (
                         <Tag closable onClose={() => clearSinexReference()}>
                           SINEX: {sinex.fileName} ({sinex.count}站)
@@ -1105,20 +1496,75 @@ function Analysis({
                     />
                   </label>
                   <div className="chart-note">
-                    阈值达标时间在已选参考、水平/垂向阈值及持续时间全部明确后计算；要求连续载波解，首次固定不替代收敛。当前版本支持静态
-                    ECEF 参考，动态真值轨迹后续适配。
+                    阈值达标时间在已选参考、水平/垂向阈值及持续时间全部明确后计算；要求连续载波解，首次固定不替代收敛。支持静态
+                    ECEF / SINEX 与动态轨迹真值（HW_TRJ / RTKLIB .pos / NMEA / IPSPOS .log / 自定义 CSV）。
                   </div>
                 </div>
               ),
             },
           ]}
         />
-        <div className="chart-note" aria-label="分析时间跨度">
-          {utcRangeSummary(range.start, range.end)}
+        <div
+          className="chart-note"
+          aria-label="分析时间跨度"
+          style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+        >
+          <span>{utcRangeSummary(range.start, range.end)}</span>
+          {!live && min !== undefined && max !== undefined && max > min && (
+            <Space size={4} wrap>
+              <Button
+                size="small"
+                type={!isCustomRange ? 'primary' : 'default'}
+                ghost={!isCustomRange}
+                onClick={restoreFullRange}
+              >
+                全时段
+              </Button>
+              {max - min > 3600_000 && (
+                <Button size="small" onClick={() => onTimeRange(min, Math.min(max, min + 3600_000))}>
+                  前 1h
+                </Button>
+              )}
+              {(() => {
+                const baseRow = analysis.rows.find((r) => r.id === baselineId) ?? analysis.rows[0];
+                const worst = baseRow?.samples.reduce<{ t: number; v: number } | null>((best, ep) => {
+                  if (!Number.isFinite(ep.e) || !Number.isFinite(ep.n) || !Number.isFinite(ep.u)) return best;
+                  const mag = Math.hypot(ep.e, ep.n, ep.u);
+                  if (!best || mag > best.v) return { t: Date.parse(ep.time), v: mag };
+                  return best;
+                }, null);
+                const unfixEp = baseRow?.samples.find((ep) => ep.solution !== 'FIX' && ep.solution !== 'HOLD');
+                return (
+                  <>
+                    {worst && Number.isFinite(worst.t) && (
+                      <Button
+                        size="small"
+                        onClick={() => onTimeRange(Math.max(min, worst.t - 60_000), Math.min(max, worst.t + 60_000))}
+                      >
+                        最大峰值 (±1m)
+                      </Button>
+                    )}
+                    {unfixEp && (
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          const t = Date.parse(unfixEp.time);
+                          if (Number.isFinite(t)) onTimeRange(Math.max(min, t - 60_000), Math.min(max, t + 60_000));
+                        }}
+                      >
+                        首个非固定段
+                      </Button>
+                    )}
+                  </>
+                );
+              })()}
+            </Space>
+          )}
         </div>
       </Panel>
       {invalidRange && <Alert type="error" showIcon title="开始时间不能晚于结束时间" />}
-      {settings.useReference && !reference && (
+      {truthError && <Alert type="error" showIcon title="动态参考真值计算失败" description={truthError} />}
+      {settings.useReference && !reference && !dynamicTruthActive && (
         <Alert type="warning" showIcon title="参考坐标无效，当前仍按相对位置分析" />
       )}
       <div className="mode-context">
@@ -1401,6 +1847,32 @@ function Analysis({
         />
         <p className="subtle">仅保存文件索引；移除记录不会删除原始日志。程序重启后不会自动连接或重新解算。</p>
       </Modal>
+      <ReferenceTruthModal
+        open={truthModalOpen}
+        title="后处理分析 · 动态轨迹参考真值"
+        initialConfig={settings.dynamicTruth ?? null}
+        defaultFallbackDateUtc={defaultFallbackDateUtc}
+        alignStats={primaryTruthEval?.stats ?? null}
+        onCancel={() => setTruthModalOpen(false)}
+        onApply={(config: TruthSourceConfig, summary: TruthTrajectorySummary) => {
+          updateSettings({
+            useDynamicTruth: true,
+            dynamicTruth: config,
+            useReference: false,
+            motion: 'dynamic',
+            horizontal: settings.horizontal ?? 0.1,
+            vertical: settings.vertical ?? 0.2,
+            hold: settings.hold ?? 60,
+          });
+          setTruthModalOpen(false);
+          message.success(`已绑定动态真值 ${summary.name}（${summary.epochCount} 历元），正在计算轨迹误差`);
+        }}
+        onClear={() => {
+          updateSettings({ useDynamicTruth: false, dynamicTruth: null });
+          setTruthModalOpen(false);
+          message.info('已解除动态参考真值');
+        }}
+      />
     </div>
   );
 }

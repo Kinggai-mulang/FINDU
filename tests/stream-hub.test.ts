@@ -4,9 +4,15 @@ import type { HubGroupView, HubInstanceRuntimeView, NtripMountpoint } from '../c
 import {
   groupToDraft,
   hasInstanceOverride,
+  inferDataTypeForRoles,
   instanceSubtitle,
+  isAtmoStreamCandidate,
+  isBiasStreamCandidate,
   isGroupDraftDirty,
+  isObsStreamCandidate,
+  isProductStreamCandidate,
   streamGroupMemberships,
+  streamRoles,
 } from '../src/pages/hub/helpers';
 import {
   computeSolarPosition,
@@ -169,7 +175,7 @@ describe('StreamHub capacity, NTRIP metadata, and DayNightGlobe solar geometry',
     } satisfies HubInstanceRuntimeView;
 
     expect(stationDotColor({ ...base, state: 'idle' })).toBe(globePalette.dotIdle);
-    expect(stationPillMeta({ ...base, state: 'idle' })).toEqual({ cls: 'none', text: '待启动' });
+    expect(stationPillMeta({ ...base, state: 'idle' })).toEqual({ cls: 'none', text: '未开启' });
 
     expect(stationDotColor({ ...base, state: 'starting' })).toBe(globePalette.dotConnecting);
     expect(stationPillMeta({ ...base, state: 'starting' })).toEqual({ cls: 'starting', text: '建连等待' });
@@ -178,9 +184,40 @@ describe('StreamHub capacity, NTRIP metadata, and DayNightGlobe solar geometry',
       text: '等待开启流',
     });
 
+    expect(stationDotColor({ ...base, state: 'running', solution: 'NONE' })).toBe(globePalette.dotConnecting);
+    expect(stationPillMeta({ ...base, state: 'running', solution: 'NONE' })).toEqual({ cls: 'warn', text: 'NONE' });
+    expect(stationDotColor({ ...base, state: 'running', solution: 'SPP' })).toBe(globePalette.dotConnecting);
+    expect(stationPillMeta({ ...base, state: 'running', solution: 'SPP' })).toEqual({ cls: 'warn', text: 'SPP' });
+
     expect(stationDotColor({ ...base, state: 'running', solution: 'FLOAT' })).toBe(globePalette.dotFloat);
     expect(stationDotColor({ ...base, state: 'running', solution: 'FIX' })).toBe(globePalette.dotFix);
     expect(stationDotColor({ ...base, state: 'error' })).toBe(globePalette.dotError);
+    expect(stationPillMeta({ ...base, state: 'error' })).toEqual({ cls: 'error', text: '断流异常' });
+  });
+
+  it('supports multi-role hybrid streams such as PLANET (BIAS+ATMO) and UBX (OBS+SSR)', () => {
+    const planet = {
+      kind: 'ATMO' as const,
+      roles: ['BIAS', 'ATMO'] as ('OBS' | 'SSR' | 'BIAS' | 'ATMO' | 'EPH')[],
+      dataType: inferDataTypeForRoles(['BIAS', 'ATMO']),
+      productType: 'SSR' as const,
+    };
+    expect(streamRoles(planet)).toEqual(['BIAS', 'ATMO']);
+    expect(planet.dataType).toBe('CODE_OSB|PHASE_OSB|TROP|ION');
+    expect(isBiasStreamCandidate(planet)).toBe(true);
+    expect(isAtmoStreamCandidate(planet)).toBe(true);
+    expect(isObsStreamCandidate(planet)).toBe(false);
+
+    const ubxHybrid = {
+      kind: 'OBS' as const,
+      roles: ['OBS', 'SSR'] as ('OBS' | 'SSR' | 'BIAS' | 'ATMO' | 'EPH')[],
+      dataType: inferDataTypeForRoles(['OBS', 'SSR']),
+      productType: 'SSR' as const,
+    };
+    expect(streamRoles(ubxHybrid)).toEqual(['OBS', 'SSR']);
+    expect(isObsStreamCandidate(ubxHybrid)).toBe(true);
+    expect(isProductStreamCandidate(ubxHybrid)).toBe(true);
+    expect(isAtmoStreamCandidate(ubxHybrid)).toBe(false);
   });
 
   it('tracks group draft dirty state, preserves inherited overrides, and maps stream memberships', () => {

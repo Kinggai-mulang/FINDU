@@ -39,6 +39,7 @@ import RealtimeMonitor, { defaultRealtimeChartView, type StationNav } from './Re
 import { RealtimeComparePanel, type CompareTargetMeta } from './realtime/RealtimeComparePanel';
 import { groupToDraft, instanceSubtitle } from './hub/helpers';
 import { StationConfigDrawer } from './hub/StationConfigDrawer';
+import { BatchHistoryCompareButton } from '../components/BatchHistoryCompareButton';
 import { stationPillMeta } from '../components/DayNightGlobe';
 import {
   forgetRealtimeDraft,
@@ -98,7 +99,11 @@ export default function RealtimeWorkspace({
   const liveComparison = useEngine((s) => s.liveComparison);
   const streamHub = useEngine((s) => s.streamHub);
   const { message } = App.useApp();
-  const { confirmStoppedStreams, modalElement: stoppedStreamsModal } = useStoppedStreamsPrompt();
+  const {
+    confirmStoppedStreams,
+    confirmStoppedStreamsChoice,
+    modalElement: stoppedStreamsModal,
+  } = useStoppedStreamsPrompt();
 
   const [pending, setPendingState] = useState(savedPending);
   const [focus, setFocusState] = useState(() => workbenchEngine.getLiveSelection() ?? savedFocus);
@@ -115,7 +120,9 @@ export default function RealtimeWorkspace({
 
   const [filter, setFilter] = useState('all');
   const [hubGroupFilter, setHubGroupFilter] = useState('all');
-  const [hubStatusFilter, setHubStatusFilter] = useState<'all' | 'running' | 'fix' | 'float' | 'error' | 'idle'>('all');
+  const [hubStatusFilter, setHubStatusFilter] = useState<
+    'all' | 'running' | 'fix' | 'float' | 'spp' | 'error' | 'idle'
+  >('all');
   const [hubSearch, setHubSearch] = useState('');
   const [hubTablePage, setHubTablePage] = useState(1);
   const [overviewCollapsed, setOverviewCollapsed] = useState(false);
@@ -207,10 +214,18 @@ export default function RealtimeWorkspace({
       if (hubGroupFilter !== 'all' && group.id !== hubGroupFilter) return false;
       if (hubStatusFilter === 'running' && !running) return false;
       if (hubStatusFilter === 'idle' && running) return false;
-      if (hubStatusFilter === 'fix' && (!running || (inst.solution !== 'FIX' && inst.solution !== 'HOLD'))) {
+      if (
+        hubStatusFilter === 'fix' &&
+        (!running || inst.state !== 'running' || (inst.solution !== 'FIX' && inst.solution !== 'HOLD'))
+      ) {
         return false;
       }
-      if (hubStatusFilter === 'float' && (!running || inst.solution !== 'FLOAT')) return false;
+      if (hubStatusFilter === 'float' && (!running || inst.state !== 'running' || inst.solution !== 'FLOAT')) {
+        return false;
+      }
+      if (hubStatusFilter === 'spp' && (!running || inst.state !== 'running' || inst.solution !== 'SPP')) {
+        return false;
+      }
       if (hubStatusFilter === 'error' && inst.state !== 'error') return false;
       if (!q) return true;
       return (
@@ -246,18 +261,28 @@ export default function RealtimeWorkspace({
   const currentHubInst = currentHubGroup?.instances.find((instance) => instance.liveSessionKey === focusKey);
   const isCurrentHubRunning = Boolean(currentHubGroup?.state === 'running' && currentHubInst?.enabled);
 
-  // Auto-paginate the cluster overview table to the page containing the focused station.
+  // Auto-paginate the cluster overview table ONLY when focusKey actively changes
+  // (e.g. jumping from StreamHub or switching station via SequenceSwitcher), never on 1 Hz row refreshes.
+  const lastAutoPagedFocusKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (effectiveWorkspaceMode !== 'cluster' || !focusKey.startsWith('hub-')) return;
+    if (effectiveWorkspaceMode !== 'cluster' || !focusKey.startsWith('hub-')) {
+      lastAutoPagedFocusKeyRef.current = null;
+      return;
+    }
+    if (displayedHubRows.length === 0) return;
+    if (lastAutoPagedFocusKeyRef.current === focusKey) return;
+    lastAutoPagedFocusKeyRef.current = focusKey;
     const idx = displayedHubRows.findIndex((r) => r.inst.liveSessionKey === focusKey);
     if (idx >= 0) {
       const targetPage = Math.floor(idx / 6) + 1;
       setHubTablePage((prev) => (prev === targetPage ? prev : targetPage));
-    } else {
-      const maxPage = Math.max(1, Math.ceil(displayedHubRows.length / 6));
-      setHubTablePage((prev) => (prev > maxPage ? maxPage : prev));
     }
   }, [displayedHubRows, effectiveWorkspaceMode, focusKey]);
+
+  const hubMaxPage = Math.max(1, Math.ceil(displayedHubRows.length / 6));
+  useEffect(() => {
+    setHubTablePage((prev) => (prev > hubMaxPage ? hubMaxPage : prev));
+  }, [hubMaxPage]);
 
   const hubBrowseOptions = useMemo(() => {
     if (!currentHubGroup) return [];
@@ -847,6 +872,30 @@ export default function RealtimeWorkspace({
           title={`集群测站总览 (${displayedHubRows.length}/${hubRows.length})`}
           extra={
             <Space wrap size={8}>
+              {(() => {
+                const displayedIds = displayedHubRows.map((r) => r.inst.id);
+                const allDisplayedSelected =
+                  displayedIds.length > 0 && displayedIds.every((id) => checkedHubIds.includes(id));
+                return (
+                  <Tooltip
+                    title={
+                      allDisplayedSelected
+                        ? '取消勾选当前筛选下的全部测站'
+                        : `勾选当前筛选条件下的全部 ${displayedIds.length} 个测站（可配合历史对比/实时对比批量发送）`
+                    }
+                  >
+                    <Button
+                      size="small"
+                      type={allDisplayedSelected ? 'primary' : 'default'}
+                      ghost={allDisplayedSelected}
+                      disabled={!displayedIds.length}
+                      onClick={() => setCheckedHubIds(allDisplayedSelected ? [] : displayedIds)}
+                    >
+                      {allDisplayedSelected ? `取消全选 (${displayedIds.length})` : `全选 (${displayedIds.length})`}
+                    </Button>
+                  </Tooltip>
+                );
+              })()}
               <Select
                 size="small"
                 style={{ minWidth: 165 }}
@@ -884,6 +933,7 @@ export default function RealtimeWorkspace({
                   { value: 'running', label: '运行中' },
                   { value: 'fix', label: '固定解' },
                   { value: 'float', label: '浮点解' },
+                  { value: 'spp', label: 'SPP 单点' },
                   { value: 'error', label: '异常' },
                   { value: 'idle', label: '已关闭' },
                 ]}
@@ -1083,9 +1133,22 @@ export default function RealtimeWorkspace({
                         const stopped = await workbenchEngine
                           .checkHubSolverStreams([], checkedIdleHubIds)
                           .catch(() => []);
-                        if (!(await confirmStoppedStreams(stopped, `所选 ${checkedIdleHubIds.length} 个测站`))) return;
-                        const n = await workbenchEngine.batchToggleHubInstances(checkedIdleHubIds, true);
-                        message.success(`已开启 ${n} 个测站解算`);
+                        const choice = await confirmStoppedStreamsChoice(
+                          stopped,
+                          `所选 ${checkedIdleHubIds.length} 个测站`,
+                        );
+                        if (choice.action === 'cancel') return;
+                        const res = await workbenchEngine.launchHubBulk({
+                          label: `开启所选 ${checkedIdleHubIds.length} 站`,
+                          mode: 'instances',
+                          instanceIds: checkedIdleHubIds,
+                          streamIds: choice.action === 'start-with-streams' ? choice.streamIds : [],
+                        });
+                        if (res.accepted) {
+                          message.success(`已在后台高速拉起 ${checkedIdleHubIds.length} 个测站解算`);
+                        } else {
+                          message.info(res.message);
+                        }
                       })().catch((e) => message.error(String(e)))
                     }
                   >
@@ -1114,6 +1177,14 @@ export default function RealtimeWorkspace({
                       ? `收起实时对比 · ${Math.min(checkedHubRows.length, capacity.comparisonResults)} 路`
                       : `实时对比所选 · ${Math.min(checkedHubRows.length, capacity.comparisonResults)} 路`}
                   </Button>
+                  <BatchHistoryCompareButton
+                    items={checkedHubRows.map((r) => ({
+                      groupId: r.group.id,
+                      instanceId: r.inst.id,
+                      label: r.inst.label || r.inst.station,
+                    }))}
+                    onResults={onResults}
+                  />
                   {selected.length > 0 && checkedHubRows.length > 0 && mixedCompareKeys.length >= 2 && (
                     <Button
                       icon={<SwapOutlined />}
@@ -1484,6 +1555,24 @@ export default function RealtimeWorkspace({
           }}
           onClose={() => workbenchEngine.clearRealtimeCompare()}
           onExportToAnalysis={() => void exportCompareToAnalysis(compareKeys)}
+          historyAction={(() => {
+            const hubCompareItems = compareKeys
+              .map((k) => hubRows.find((r) => r.inst.liveSessionKey === k))
+              .filter((r): r is HubRow => Boolean(r))
+              .map((r) => ({
+                groupId: r.group.id,
+                instanceId: r.inst.id,
+                label: r.inst.label || r.inst.station,
+              }));
+            return hubCompareItems.length > 0 ? (
+              <BatchHistoryCompareButton
+                size="small"
+                label={`完整历史对比 (${hubCompareItems.length})`}
+                items={hubCompareItems}
+                onResults={onResults}
+              />
+            ) : null;
+          })()}
         />
       )}
 

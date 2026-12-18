@@ -61,6 +61,14 @@ import { readStored, writeStored } from '../services/storage';
 import { useOptDrop } from '../services/opt-drop';
 import { PathInput } from '../components/PathInput';
 import { MountpointInput } from '../components/SourceTable';
+import { ArModePicker, SatSysPicker, SolverModePicker, SolverTierSliders } from '../components/SolverControls';
+import {
+  arShortLabel,
+  dynamicsShortLabel,
+  modeMetaByCode,
+  tiersFromOpt,
+  type SolverTiersValue,
+} from '../services/solver-meta';
 import { defaultConfig } from '../domain';
 import { timeRows, geometryDiagnostics, diagnosticsCsv } from '../diagnostics';
 import { AtmosphereDiagnostics } from '../components/AtmosphereDiagnostics';
@@ -167,15 +175,25 @@ export default function RealtimeMonitor({
   const productType = Form.useWatch('PRODUCT_NTRIP_Type', { form, preserve: true });
   const quickMode = Form.useWatch('GNSS_PMode', { form, preserve: true });
   const quickAr = Form.useWatch('GNSS_ARMode', { form, preserve: true });
-  const quickIono = Form.useWatch('GNSS_bUsePPPRTKIono', { form, preserve: true });
-  const quickTrop = Form.useWatch('GNSS_bUsePPPRTKTrop', { form, preserve: true });
-  const isRtk = ['6', '7', '8'].includes(
-    quickMode ?? draft?.values.GNSS_PMode ?? snapshot?.analysisConfig?.GNSS_PMode ?? '',
-  );
+  const quickSatSys = Form.useWatch('GNSS_SatSYS', { form, preserve: true });
+  const quickObsQuality = Form.useWatch('GNSS_ObsQuality', { form, preserve: true });
+  const quickDynamics = Form.useWatch('GNSS_Dynamics', { form, preserve: true });
+  const quickDomain = Form.useWatch('GNSS_Domain', { form, preserve: true });
+  const quickEnvironment = Form.useWatch('GNSS_Environment', { form, preserve: true });
+  const currentPMode = quickMode ?? draft?.values.GNSS_PMode ?? snapshot?.analysisConfig?.GNSS_PMode ?? '2';
+  const currentModeMeta = modeMetaByCode(currentPMode);
+  const isRtk = currentPMode === '5' || currentPMode === '6';
+  const isSpp = currentPMode === '1';
   const recordOnly =
     snapshot && ['starting', 'running', 'paused', 'stopping'].includes(snapshot.state)
       ? snapshot.solutionMode === 'RECORD'
-      : (quickMode ?? draft?.values.GNSS_PMode ?? snapshot?.analysisConfig?.GNSS_PMode) === '0';
+      : currentPMode === '0';
+  const currentTiers: SolverTiersValue = tiersFromOpt({
+    GNSS_ObsQuality: quickObsQuality ?? draft?.values.GNSS_ObsQuality ?? 'DEFAULT',
+    GNSS_Dynamics: quickDynamics ?? draft?.values.GNSS_Dynamics ?? 'STATIC',
+    GNSS_Domain: quickDomain ?? draft?.values.GNSS_Domain ?? 'DEFAULT',
+    GNSS_Environment: quickEnvironment ?? draft?.values.GNSS_Environment ?? 'DEFAULT',
+  });
   const [diagnosticWindow, setDiagnosticWindow] = useState<{ start?: number; end?: number }>({});
   const [inspectAt, setInspectAt] = useState<number | null>(null);
   const [source, setSource] = useState(
@@ -587,11 +605,8 @@ export default function RealtimeMonitor({
           ...defaults,
           ...normalized,
           ...(normalized.GNSS_PMode === '0' ? { GNSS_bRecordRTCM3: 'ON' } : {}),
-          ...(!['6', '7', '8'].includes(normalized.GNSS_PMode) && ['HAS', 'B2B'].includes(normalized.PRODUCT_NTRIP_Type)
+          ...(!['5', '6'].includes(normalized.GNSS_PMode) && ['HAS', 'B2B'].includes(normalized.PRODUCT_NTRIP_Type)
             ? { GNSS_ARMode: '0' }
-            : {}),
-          ...(normalized.PRODUCT_NTRIP_Type === 'B2B' && !normalized.ROVE_NTRIP_Format
-            ? { ROVE_NTRIP_Format: 'UNICORE' }
             : {}),
         },
       };
@@ -638,7 +653,18 @@ export default function RealtimeMonitor({
       ...form.getFieldsValue(true),
       [key]: value,
       ...(key === 'GNSS_PMode' && value === '0' ? { GNSS_bRecordRTCM3: 'ON' } : {}),
+      ...(key === 'GNSS_PMode' && !modeMetaByCode(value).usesAr ? { GNSS_ARMode: '0' } : {}),
     };
+    form.setFieldsValue(values);
+    draft = editor.document = { sourcePath: documentPath, name, values };
+  };
+  const updateQuickTiers = (patch: Partial<SolverTiersValue>) => {
+    const changes: Record<string, string> = {};
+    if (patch.obsQuality) changes.GNSS_ObsQuality = patch.obsQuality;
+    if (patch.dynamics) changes.GNSS_Dynamics = patch.dynamics;
+    if (patch.domain) changes.GNSS_Domain = patch.domain;
+    if (patch.environment) changes.GNSS_Environment = patch.environment;
+    const values = { ...(draft?.values ?? defaults), ...form.getFieldsValue(true), ...changes };
     form.setFieldsValue(values);
     draft = editor.document = { sourcePath: documentPath, name, values };
   };
@@ -742,9 +768,11 @@ export default function RealtimeMonitor({
           ) : f.name.endsWith('_DataType') ? (
             <Select
               mode="multiple"
-              options={(isRtk
-                ? ['OBS', 'EPH']
-                : ['OBS', 'EPH', 'ORB', 'CLK', 'CODE_OSB', 'PHASE_OSB', 'TROP', 'ION']
+              options={(prefix === 'EPH'
+                ? ['EPH']
+                : isRtk || isSpp
+                  ? ['OBS', 'EPH']
+                  : ['OBS', 'EPH', 'ORB', 'CLK', 'CODE_OSB', 'PHASE_OSB', 'TROP', 'ION']
               ).map((value) => ({ value, label: value }))}
             />
           ) : f.secret ? (
@@ -798,28 +826,38 @@ export default function RealtimeMonitor({
         }}
       >
         <Panel
-          title={recordOnly ? '原始数据录制' : isRtk ? 'RTK 定位设置' : 'PPP 定位与产品'}
-          extra={<Tag color="blue">{recordOnly ? 'IPSPOS · 模式 0' : 'IPSPOS · PPP / RTK'}</Tag>}
+          title={
+            recordOnly
+              ? '原始数据录制'
+              : isRtk
+                ? `${currentModeMeta.label} 双站设置`
+                : isSpp
+                  ? 'SPP 单点设置'
+                  : `${currentModeMeta.label} 定位与产品`
+          }
+          extra={<Tag color="blue">{currentModeMeta.label}</Tag>}
         >
           <div className="live-form-grid">
-            <Form.Item name="GNSS_PMode" label="解算模式">
-              <Select
-                options={[
-                  { value: '0', label: '仅录制数据' },
-                  { value: '2', label: 'PPP 动态' },
-                  { value: '3', label: 'PPP 静态' },
-                  { value: '6', label: 'RTK 动态' },
-                  { value: '7', label: 'RTK 静态' },
-                  { value: '8', label: 'RTK 移动基线' },
-                ]}
+            <Form.Item name="GNSS_PMode" label="解算模式" className="span-two">
+              <SolverModePicker
+                includeRecord
+                disabled={!draft || active}
+                value={currentPMode}
+                onChange={(v) => updateQuick('GNSS_PMode', v)}
               />
             </Form.Item>
-            <Form.Item hidden={isRtk || recordOnly} name="PRODUCT_NTRIP_Type" label="主产品类型">
+            <Form.Item hidden={recordOnly} name="GNSS_SatSYS" label="卫星系统" className="span-two">
+              <SatSysPicker
+                format="opt"
+                disabled={!draft || active}
+                value={quickSatSys ?? draft?.values.GNSS_SatSYS}
+                onChange={(v) => updateQuick('GNSS_SatSYS', v)}
+              />
+            </Form.Item>
+            <Form.Item hidden={isRtk || isSpp || recordOnly} name="PRODUCT_NTRIP_Type" label="主产品类型">
               <Select
                 onChange={(v) => {
                   if (!isRtk && (v === 'HAS' || v === 'B2B')) form.setFieldValue('GNSS_ARMode', '0');
-                  if (v === 'B2B' && !form.getFieldValue('ROVE_NTRIP_Format'))
-                    form.setFieldValue('ROVE_NTRIP_Format', 'UNICORE');
                   if (draft) draft = editor.document = { ...draft, values: form.getFieldsValue(true) };
                 }}
                 options={[
@@ -834,23 +872,35 @@ export default function RealtimeMonitor({
             <Form.Item
               hidden={recordOnly}
               name="GNSS_ARMode"
-              label="模糊度模式"
+              label="模糊度固定 (AR)"
               extra={
-                !recordOnly && !isRtk && ['HAS', 'B2B'].includes(productType)
+                !recordOnly && !isRtk && !isSpp && ['HAS', 'B2B'].includes(productType)
                   ? '本版 IPSClient 对 HAS / B2b 关闭 AR，按浮点模式解算'
                   : undefined
               }
             >
-              <Select
-                disabled={!draft || active || (!isRtk && ['HAS', 'B2B'].includes(productType))}
-                options={[
-                  { value: '0', label: '关闭 AR' },
-                  { value: '1', label: '单历元' },
-                  { value: '2', label: '连续' },
-                  { value: '3', label: '固定保持' },
-                ]}
+              <ArModePicker
+                value={quickAr ?? draft?.values.GNSS_ARMode ?? '2'}
+                disabled={
+                  !draft ||
+                  active ||
+                  !currentModeMeta.usesAr ||
+                  (!isRtk && !isSpp && ['HAS', 'B2B'].includes(productType))
+                }
+                disabledReason={
+                  !currentModeMeta.usesAr
+                    ? `${currentModeMeta.label} 模式无需模糊度固定`
+                    : 'HAS / B2b 暂不启用模糊度固定'
+                }
+                onChange={(v) => updateQuick('GNSS_ARMode', v)}
               />
             </Form.Item>
+            {!recordOnly && (
+              <div className="span-two" style={{ marginBottom: 10 }}>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 6 }}>四维解算档位</div>
+                <SolverTierSliders disabled={!draft || active} value={currentTiers} onChange={updateQuickTiers} />
+              </div>
+            )}
             <Form.Item
               hidden={recordOnly}
               name="GNSS_RoveSampleTime"
@@ -879,12 +929,6 @@ export default function RealtimeMonitor({
             >
               <Input placeholder="X, Y, Z" />
             </Form.Item>
-            <Form.Item hidden={recordOnly} name="ROVE_NTRIP_Format" label="流动站输入格式">
-              <Select options={['RTCM3', 'UNICORE'].map((value) => ({ value, label: value }))} />
-            </Form.Item>
-            <Form.Item hidden={!isRtk} name="BASE_NTRIP_Format" label="基站输入格式">
-              <Select options={['RTCM3', 'UNICORE'].map((value) => ({ value, label: value }))} />
-            </Form.Item>
             <Form.Item name="NTRIP_RequestMode" label="NTRIP 版本">
               <Select
                 options={[
@@ -894,7 +938,7 @@ export default function RealtimeMonitor({
               />
             </Form.Item>
             <Form.Item
-              hidden={isRtk || recordOnly}
+              hidden={isRtk || isSpp || recordOnly}
               name="GNSS_bSSRCodeOSB"
               label="SSR 码偏差约定"
               extra="沿用提供方约定，不按产品名称自动推断"
@@ -907,7 +951,7 @@ export default function RealtimeMonitor({
                 ]}
               />
             </Form.Item>
-            <Form.Item hidden={isRtk || recordOnly} name="GNSS_bUsePPPAntenna" label="天线改正">
+            <Form.Item hidden={isRtk || isSpp || recordOnly} name="GNSS_bUsePPPAntenna" label="天线改正">
               <Select
                 options={[
                   { value: 'ON', label: builtinAntenna ? '启用内置卫星天线改正' : '启用 ANTEX' },
@@ -915,37 +959,13 @@ export default function RealtimeMonitor({
                 ]}
               />
             </Form.Item>
-            <Form.Item hidden={isRtk || recordOnly} name="GNSS_bUsePPPRTKIono" label="区域电离层增强">
-              <Select
-                options={[
-                  { value: 'OFF', label: '关闭' },
-                  { value: 'ON', label: '开启' },
-                ]}
-              />
-            </Form.Item>
-            <Form.Item hidden={isRtk || recordOnly} name="GNSS_bUsePPPRTKTrop" label="区域对流层增强">
-              <Select
-                options={[
-                  { value: 'OFF', label: '关闭' },
-                  { value: 'ON', label: '开启' },
-                ]}
-              />
-            </Form.Item>
-            <Form.Item hidden={isRtk || recordOnly} name="GNSS_DCBFile" label="DCB（可选）" className="span-two">
-              <PathInput
-                field="GNSS_DCBFile"
-                label="DCB"
-                hint="已解压卫星码 DSB 文件；留空或不可用时自动关闭"
-                disabled={active}
-              />
-            </Form.Item>
-            {builtinAntenna && !isRtk && !recordOnly && (
+            {builtinAntenna && !isRtk && !isSpp && !recordOnly && (
               <div className="chart-note span-two">
                 实时卫星天线使用引擎内置标定表，旧 OPT 中的外部 ATX 路径不会用于本次实时解算。
               </div>
             )}
             <Form.Item
-              hidden={builtinAntenna || isRtk || recordOnly}
+              hidden={builtinAntenna || isRtk || isSpp || recordOnly}
               name="GNSS_ATXFile"
               label="天线模型"
               className="span-two"
@@ -980,19 +1000,21 @@ export default function RealtimeMonitor({
         </Panel>
         <Panel
           title="NTRIP 数据源"
-          extra={<span className="subtle">可选流留空挂载点即停用；偏差 / 大气流的空地址继承主产品流</span>}
+          extra={
+            <span className="subtle">可选流留空挂载点即停用；偏差 / 大气 / 星历流的空地址继承主产品流或观测流</span>
+          }
         >
-          {!recordOnly && !isRtk && ['HAS', 'B2B'].includes(productType) && (
+          {!recordOnly && !isRtk && !isSpp && ['HAS', 'B2B'].includes(productType) && (
             <div className="mixed-stream-guide">
               <Alert
                 showIcon
                 type="info"
                 title={
                   productType === 'B2B'
-                    ? 'B2b 可使用 HX10 混合流，也可与独立 RTCM3 观测配对'
-                    : 'HAS 产品流由引擎解析 UBX/SBF，观测仍按所选输入格式解析'
+                    ? 'B2b 可使用 HX10 混合流，也可与独立观测流配对，引擎自动识别流协议'
+                    : 'HAS 与观测流均由引擎自动识别 RTCM3 / Unicore / UBX / SBF 协议，无需手动选择帧格式'
                 }
-                description="混合流无需手工拆分，可将同一挂载点分别配置为观测和产品源；当前使用两条独立接收连接。独立 BIAS 流若仅用于广播星历，请只启用 EPH，勿混入 SSR 码/相位改正。"
+                description="混合流无需手工拆分，可将同一挂载点分别配置为观测和产品源；如需独立广播星历流，请在下方展开「共享广播星历流 (EPH)」单独配置。"
               />
               <Button
                 disabled={active}
@@ -1014,24 +1036,34 @@ export default function RealtimeMonitor({
               </h4>
               <div className="live-endpoint-grid">{fields('ROVE')}</div>
             </section>
-            <section className="source-card">
-              <h4>
-                <i className="mint-dot" />
-                {isRtk ? '基站观测流' : '主产品流'} <small>{isRtk ? 'BASE' : 'CORRECTIONS'}</small>
-              </h4>
-              <div className="live-endpoint-grid">{fields(isRtk ? 'BASE' : 'PRODUCT')}</div>
-            </section>
+            {!isSpp && (
+              <section className="source-card">
+                <h4>
+                  <i className="mint-dot" />
+                  {isRtk ? '基站观测流' : '主产品流'} <small>{isRtk ? 'BASE' : 'CORRECTIONS'}</small>
+                </h4>
+                <div className="live-endpoint-grid">{fields(isRtk ? 'BASE' : 'PRODUCT')}</div>
+              </section>
+            )}
           </div>
           <Collapse
-            style={{ display: isRtk ? 'none' : undefined }}
             ghost
             items={[
               {
                 key: 'extra',
-                label: recordOnly ? '基站、偏差与大气流（可选）' : '独立偏差与大气流（可选）',
+                label: recordOnly
+                  ? '基站、偏差、大气与广播星历流（可选）'
+                  : isRtk || isSpp
+                    ? '独立广播星历流（可选）'
+                    : '独立偏差、大气与广播星历流（可选）',
                 children: (
                   <div className="source-cards">
-                    {(recordOnly ? ['BASE', 'BIAS', 'ATMO'] : ['BIAS', 'ATMO']).map((role) => (
+                    {(recordOnly
+                      ? ['BASE', 'BIAS', 'ATMO', 'EPH']
+                      : isRtk || isSpp
+                        ? ['EPH']
+                        : ['BIAS', 'ATMO', 'EPH']
+                    ).map((role) => (
                       <section className="source-card" key={role}>
                         <h4>
                           {roleNames[role]} <small>{role}</small>
@@ -1470,34 +1502,11 @@ export default function RealtimeMonitor({
           </div>
           <Space wrap size={6} className="live-compact-tags">
             <Tag color="blue">测站 · {live?.station || station || '未指定'}</Tag>
-            <Tag>
-              {{
-                '0': '仅录制',
-                '2': 'PPP 动态',
-                '3': 'PPP 静态',
-                '6': 'RTK 动态',
-                '7': 'RTK 静态',
-                '8': 'RTK 移动基线',
-              }[quickMode ?? draft?.values.GNSS_PMode ?? '3'] ?? mode}
-            </Tag>
+            <Tag>{currentModeMeta.label}</Tag>
             {!recordOnly && (
-              <Tag>
-                {{
-                  '0': 'AR 关闭',
-                  '1': 'AR 单历元',
-                  '2': 'AR 连续',
-                  '3': 'AR 保持',
-                }[quickAr ?? draft?.values.GNSS_ARMode ?? '0'] ?? 'AR'}
-              </Tag>
-            )}
-            {!recordOnly && !isRtk && (
               <>
-                <Tag color={(quickIono ?? draft?.values.GNSS_bUsePPPRTKIono ?? 'OFF') === 'ON' ? 'cyan' : 'default'}>
-                  电离层 {(quickIono ?? draft?.values.GNSS_bUsePPPRTKIono ?? 'OFF') === 'ON' ? 'ON' : 'OFF'}
-                </Tag>
-                <Tag color={(quickTrop ?? draft?.values.GNSS_bUsePPPRTKTrop ?? 'OFF') === 'ON' ? 'gold' : 'default'}>
-                  对流层 {(quickTrop ?? draft?.values.GNSS_bUsePPPRTKTrop ?? 'OFF') === 'ON' ? 'ON' : 'OFF'}
-                </Tag>
+                <Tag>{dynamicsShortLabel(currentTiers.dynamics)}</Tag>
+                {currentModeMeta.usesAr && <Tag>AR · {arShortLabel(quickAr ?? draft?.values.GNSS_ARMode ?? '2')}</Tag>}
               </>
             )}
           </Space>
@@ -1549,59 +1558,31 @@ export default function RealtimeMonitor({
           </div>
           <div className="live-quick-controls">
             <span>下次启动配置</span>
-            <Space wrap>
-              <label>解算类型</label>
-              <Select
-                aria-label="实时快捷解算类型"
-                value={quickMode ?? draft?.values.GNSS_PMode ?? '3'}
+            <Space wrap size={10}>
+              <SolverModePicker
+                includeRecord
+                size="small"
+                value={currentPMode}
                 disabled={!draft || active}
                 onChange={(v) => updateQuick('GNSS_PMode', v)}
-                options={[
-                  { value: '0', label: '仅录制数据' },
-                  { value: '2', label: 'PPP 动态' },
-                  { value: '3', label: 'PPP 静态' },
-                  { value: '6', label: 'RTK 动态' },
-                  { value: '7', label: 'RTK 静态' },
-                  { value: '8', label: 'RTK 移动基线' },
-                ]}
               />
-              <label style={{ display: recordOnly ? 'none' : undefined }}>GNSS_ARMode</label>
-              <Select
-                style={{ display: recordOnly ? 'none' : undefined }}
-                aria-label="实时快捷 AR 模式"
-                value={quickAr ?? draft?.values.GNSS_ARMode ?? '0'}
-                disabled={
-                  !draft ||
-                  active ||
-                  (!isRtk && ['HAS', 'B2B'].includes(productType ?? draft?.values.PRODUCT_NTRIP_Type ?? 'SSR'))
-                }
-                onChange={(v) => updateQuick('GNSS_ARMode', v)}
-                options={[
-                  { value: '0', label: '0 · 关闭 AR' },
-                  { value: '1', label: '1 · 单历元' },
-                  { value: '2', label: '2 · 连续' },
-                  { value: '3', label: '3 · 固定保持' },
-                ]}
-              />
-              {!recordOnly && !isRtk && (
-                <>
-                  <Checkbox
-                    disabled={!draft || active}
-                    checked={(quickIono ?? draft?.values.GNSS_bUsePPPRTKIono ?? 'OFF') === 'ON'}
-                    onChange={(e) => updateQuick('GNSS_bUsePPPRTKIono', e.target.checked ? 'ON' : 'OFF')}
-                  >
-                    区域电离层
-                  </Checkbox>
-                  <Checkbox
-                    disabled={!draft || active}
-                    checked={(quickTrop ?? draft?.values.GNSS_bUsePPPRTKTrop ?? 'OFF') === 'ON'}
-                    onChange={(e) => updateQuick('GNSS_bUsePPPRTKTrop', e.target.checked ? 'ON' : 'OFF')}
-                  >
-                    区域对流层
-                  </Checkbox>
-                </>
+              {!recordOnly && currentModeMeta.usesAr && (
+                <ArModePicker
+                  size="small"
+                  value={quickAr ?? draft?.values.GNSS_ARMode ?? '2'}
+                  disabled={
+                    !draft ||
+                    active ||
+                    (!isRtk &&
+                      !isSpp &&
+                      ['HAS', 'B2B'].includes(productType ?? draft?.values.PRODUCT_NTRIP_Type ?? 'SSR'))
+                  }
+                  onChange={(v) => updateQuick('GNSS_ARMode', v)}
+                />
               )}
-              <Button onClick={() => setTab('settings')}>配置 / 拖入 OPT</Button>
+              <Button size="small" onClick={() => setTab('settings')}>
+                配置 / 拖入 OPT
+              </Button>
               {active && (
                 <Button type="text" size="small" onClick={() => setShowRunConfig(false)}>
                   收起配置

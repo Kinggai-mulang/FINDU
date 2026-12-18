@@ -4,11 +4,25 @@
  */
 export type Solution = 'NONE' | 'SPP' | 'SPP_EKF' | 'PRE' | 'CODE' | 'FLOAT' | 'FLOFIX' | 'FIX' | 'HOLD' | 'REFERENCE';
 export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+export type SatelliteSystem = 'GPS' | 'BDS' | 'GAL' | 'QZSS' | 'GLO';
+export type ObsQualityTier = 'SURVEY' | 'DEFAULT' | 'NAVIGATION' | 'HANDHELD';
+export type DynamicsTier = 'STATIC' | 'SMOOTH' | 'DEFAULT' | 'VEHICLE' | 'AGILE';
+export type DomainTier = 'LAND' | 'DEFAULT' | 'AIR';
+export type EnvironmentTier = 'OPEN' | 'DEFAULT' | 'OBSTRUCTED';
+export type SolverPModeCode = '0' | '1' | '2' | '3' | '4' | '5' | '6';
+
+export interface ClassifiedPostFiles {
+  assigned: Record<string, string>;
+  detectedProductSource?: 'precise' | 'replay' | null;
+  detectedProductType?: string | null;
+  unmatched: string[];
+}
+
 export interface SolverConfig {
   schemaVersion: 1;
   name: string;
   mode: 'SPP' | 'RTK' | 'PPP';
-  systems: ('GPS' | 'BDS' | 'GAL' | 'GLO')[];
+  systems: SatelliteSystem[];
   elevationDeg: number;
   intervalSec: number;
   productPath: string;
@@ -348,12 +362,16 @@ export interface ProductComparison {
   excluded: string[];
   /** GEO / IGSO / MEO per satellite of the reference orbit, by orbit shape. */
   orbitClasses: Record<string, string>;
-  hourly: { system: string; time: number; d3Rms: number }[];
+  hourly: { system: string; time: number; d3Rms: number; clockStd?: number | null; sisre?: number | null }[];
   hints: string[];
   testOnly: string[];
   referenceOnly: string[];
   /** Raw file availability on each product's nominal cadence, within the reference orbit window. */
   availability?: ProductAvailability[];
+  /** True when the comparison ran on clock files alone without SP3 orbits. */
+  clockOnly?: boolean;
+  /** True when every test product was evaluated on their common satellite-epoch intersection. */
+  commonSamples?: boolean;
 }
 
 export interface ProductAvailability {
@@ -452,3 +470,6 @@ export interface BiasComparison {
 }
 
 export * from './stream-hub';
+export * from './lab';
+export * from './mcp';
+export * from './reference';

@@ -1,10 +1,12 @@
 import { Button, Checkbox, Space, Tag } from 'antd';
 import {
   ApartmentOutlined,
+  ApiOutlined,
   ArrowRightOutlined,
   CloudDownloadOutlined,
   CompassOutlined,
   DiffOutlined,
+  ExperimentOutlined,
   GlobalOutlined,
   LineChartOutlined,
   RadarChartOutlined,
@@ -15,7 +17,7 @@ import mark from '../../resources/mark.png';
 import { isDesktop } from '../services/files';
 import '../intro-guide.css';
 
-export type WorkPageId = 'hub' | 'monitor' | 'post' | 'config' | 'analysis' | 'compare';
+export type WorkPageId = 'hub' | 'monitor' | 'post' | 'lab' | 'config' | 'analysis' | 'compare';
 
 export interface IntroGuideProps {
   version: string;
@@ -23,6 +25,8 @@ export interface IntroGuideProps {
   skipOnLaunch: boolean;
   onToggleSkipOnLaunch: (skip: boolean) => void;
   onNavigate: (page: WorkPageId) => void;
+  mcpRunning?: boolean;
+  onOpenMcp?: () => void;
 }
 
 const MODULES: {
@@ -58,6 +62,15 @@ const MODULES: {
     tag: '批量解算',
   },
   {
+    id: 'lab',
+    title: '实验台',
+    english: 'Surgical Lab',
+    icon: <ExperimentOutlined />,
+    summary:
+      '基于快照锚点与逐历元干预的 GNSS 算法实验台：干预规则轨、多视图卫星时空矩阵、单历元观测明细、因果对比与实验报告导出。',
+    tag: '原子调试',
+  },
+  {
     id: 'config',
     title: '数据与下载',
     english: 'Data & Products',
@@ -89,6 +102,8 @@ export default function IntroGuide({
   skipOnLaunch,
   onToggleSkipOnLaunch,
   onNavigate,
+  mcpRunning,
+  onOpenMcp,
 }: IntroGuideProps) {
   return (
     <div className="page intro-guide">
@@ -166,6 +181,11 @@ export default function IntroGuide({
             <Button size="large" icon={<ApartmentOutlined />} onClick={() => onNavigate('post')}>
               进入后处理
             </Button>
+            {onOpenMcp && (
+              <Button size="large" icon={<ApiOutlined />} onClick={onOpenMcp}>
+                {mcpRunning ? 'MCP 已就绪 · 管理接入' : '接入大模型 · MCP'}
+              </Button>
+            )}
           </div>
         </div>
       </section>
@@ -234,7 +254,7 @@ export default function IntroGuide({
       {/* Section 3: Six Workbench Modules */}
       <section>
         <div className="intro-section-title" style={{ marginBottom: 10 }}>
-          <h2>六大功能板块导览</h2>
+          <h2>七大功能板块导览</h2>
           <span>点击任意卡片直达对应工作区</span>
         </div>
         <div className="intro-modules-grid">

@@ -6,8 +6,8 @@ import type { ResultSet } from '../contracts';
 import { defaultConfig } from '../src/domain';
 
 describe('mode-specific configuration and regional drop ownership', () => {
-  it('keeps PPP products out of all RTK modes and base observations out of PPP', () => {
-    for (const mode of ['6', '7', '8']) {
+  it('keeps PPP products out of double-station and SPP modes and atmosphere files in PPP-RTK only', () => {
+    for (const mode of ['5', '6']) {
       const keys = fieldsForMode(mode).map((f) => f.key);
       expect(keys).toContain('GNSS_BaseFile');
       for (const k of [
@@ -17,11 +17,25 @@ describe('mode-specific configuration and regional drop ownership', () => {
         'GNSS_ATXFile',
         'GNSS_ProductFile',
         'GNSS_BIASFile',
+        'GNSS_PolyFile',
+        'GNSS_ATMOFile',
       ])
         expect(keys).not.toContain(k);
     }
-    expect(fieldsForMode('3').map((f) => f.key)).toContain('GNSS_SP3File');
-    expect(fieldsForMode('2').map((f) => f.key)).not.toContain('GNSS_BaseFile');
+    const sppKeys = fieldsForMode('1').map((f) => f.key);
+    expect(sppKeys).not.toContain('GNSS_BaseFile');
+    expect(sppKeys).not.toContain('GNSS_SP3File');
+
+    const pppKeys = fieldsForMode('2').map((f) => f.key);
+    expect(pppKeys).toContain('GNSS_SP3File');
+    expect(pppKeys).not.toContain('GNSS_BaseFile');
+    expect(pppKeys).not.toContain('GNSS_PolyFile');
+    expect(pppKeys).not.toContain('GNSS_ATMOFile');
+
+    const pppRtkKeys = fieldsForMode('3').map((f) => f.key);
+    expect(pppRtkKeys).toContain('GNSS_SP3File');
+    expect(pppRtkKeys).toContain('GNSS_PolyFile');
+    expect(pppRtkKeys).toContain('GNSS_ATMOFile');
   });
   it('routes one drop only, using physical pixels and the most specific compatible target', () => {
     const rect = { left: 10, right: 150, top: 10, bottom: 100 };

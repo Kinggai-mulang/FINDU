@@ -7,27 +7,28 @@ export function signText(sign: BiasSign | undefined): string {
   return `${what}已取反${sign.auto ? '（自动判断）' : ''}`;
 }
 
-/** Display order: the ambiguity-fixing quantities first. */
-export const kindOrder: BiasKind[] = ['wl', 'nlc', 'nl', 'code', 'codec', 'dcb', 'phase'];
+/** Display order: ambiguity-fixing wide-lane & physical narrow-lane first, then code biases and DCBs. */
+export const kindOrder: BiasKind[] = ['wl', 'nlc', 'code', 'dcb', 'codec', 'nl', 'phase'];
+/** Primary tabs shown by default; raw single-frequency phase & uncoupled NL are hidden behind an optional toggle. */
+export const primaryBiasKinds: BiasKind[] = ['wl', 'nlc', 'code', 'dcb', 'codec'];
 export const kindNames: Record<BiasKind, string> = {
   wl: '宽巷（WL）',
-  nl: '窄巷（NL）',
-  nlc: '窄巷+钟差（实验）',
-  code: '码偏差',
-  codec: '码偏差+钟差',
+  nlc: '窄巷（NL）',
+  code: '码偏差（OSB）',
   dcb: '码间差（DCB）',
-  phase: '相位偏差',
+  codec: '码偏差+钟差',
+  nl: '单频相位波动（无钟差）',
+  phase: '原始单频相位',
 };
 export const kindNotes: Record<BiasKind, string> = {
-  wl: '比较同卫星、同信号对的码与相位组合差，去公共基准后取小数周。±0.1 周仅为差异统计门限，不是固定成功率；须确认原始产品的整数标志、宽巷分组及 MW 一致性。Bias-SINEX 通常不保留这些 SSR 标志，不能单凭此图判断产品能否固定。',
-  nl: '窄巷：宽巷固定后第一频率相位偏差的小数周。每颗卫星的常数取决于整周和各产品自己的钟差基准，不可比，已经去掉；这里比较的是它在一天里的波动，越小越稳。波动里包含两份产品钟差的差异。',
-  nlc: '窄巷+钟差：把两份产品的卫星钟差之差一并算进窄巷（电离层无关相位偏差减去钟差，再减去带码的宽巷），同样去掉每颗卫星的常数，只看日内波动。需要两份产品都给钟差文件。实验性功能：和窄巷对照，能看出波动有多少来自钟差。',
-  code: '产品间 OSB 差值，已扣除每历元、每系统、每信号的星间中位数，单位 ns（1 ns ≈ 0.30 m）。仍可能包含逐星钟差及频率相关基准差异，不等于产品精度误差；FINAL 也不一定更小。须结合文件基准、DCB 和配套钟差核查。',
-  codec:
-    '比较两份产品的“码偏差 − 卫星钟差”，单位 ns，需各自配套的钟差文件。可消除一致定义下的共同钟差基准项，但不能保证消除频率相关基准差异；差值变大或变小均不能单独判定产品优劣。',
-  dcb: '比较同一颗卫星两个码信号的偏差之差，再扣除每历元、每系统、每信号对的星间中位数，单位 ns。可消除同星共同偏移，但跨频 DCB 仍受电离层基准及参考信号置零约定影响，并非天然无基准。',
+  wl: '各双频组合的宽巷偏差分布（如 GPS L1-L2/L1-L5、Galileo E1-E5a/E5b/E6、BDS B1I-B3I/B1C-B2a 等）：同星码相组合天然消除卫星钟差，去历元公共基准后取小数周。±0.1 周为跨产品一致性门限。',
+  nlc: '物理窄巷（NL）：联合两份产品的无电离层相位偏差、卫星钟差（CLK）与 SP3 径向轨道补偿，并按整周宽巷对齐，直接评估跨产品相位模糊度一致性（单位：周，±0.1 周内越高越一致）。',
+  code: '单频码 OSB 差值，已扣除每历元、每系统、每信号的星间中位数，单位 ns（1 ns ≈ 0.30 m）。受各机构钟差参考信号约定影响，建议结合 DCB 与「码偏差+钟差」综合核查。',
+  dcb: '同星双频码偏差之差（频间偏差 DCB），已扣除每历元星间中位数，单位 ns；可消除同星共同钟差基准偏移。',
+  codec: '比较两份产品的“码偏差 − 卫星钟差”，单位 ns，需各自配套钟差文件，用于消除一致定义下的共同钟差基准项。',
+  nl: '仅参考：未联合卫星钟差的单频相位 OSB 日内波动（去掉逐星常量），波动里仍混有两份产品的卫星钟差差异。',
   phase:
-    '单个相位信号的小数周差，未联合消除两份产品各自的卫星钟差。差值较大不能单独证明整数特性或解码有误；需结合配套钟差、信号交集和原始 SSR 整数/连续性标志检查。',
+    '仅参考：原始单频相位 OSB 小数周差，未联合卫星钟差（0.1 ns 钟差即对应约 0.5 周），跨产品直接比较无独立物理意义。',
 };
 
 export const unitLabel = (unit: BiasRow['unit']) => (unit === 'ns' ? 'ns' : '周');
@@ -35,8 +36,8 @@ export const digits = (unit: BiasRow['unit']) => (unit === 'ns' ? 3 : 3);
 export const fixed = (value: number | null | undefined, unit: BiasRow['unit']) =>
   value === null || value === undefined || !Number.isFinite(value) ? '—' : value.toFixed(digits(unit));
 
-/** Rows with no meaningful comparison across analysis centres get a lighter treatment in the table. */
-export const isReferenceOnly = (kind: BiasKind) => kind === 'phase';
+/** Rows with no meaningful standalone comparison across analysis centres get a lighter treatment. */
+export const isReferenceOnly = (kind: BiasKind) => kind === 'phase' || kind === 'nl';
 export const isCyclic = (kind: BiasKind) => kind === 'phase' || kind === 'wl' || kind === 'nl' || kind === 'nlc';
 
 /** Label of grid epoch `k`, e.g. `09-19 17:35`; the products' own time system, no zone shift. */

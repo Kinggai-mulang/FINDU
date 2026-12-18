@@ -362,8 +362,13 @@
   background: var(--accent-blue);
 }
 
-.hub-ratio-bar .seg-spp {
+.hub-ratio-bar .seg-spp,
+.hub-ratio-bar .seg-warn {
   background: var(--accent-amber);
+}
+
+.hub-ratio-bar .seg-error {
+  background: var(--accent-red);
 }
 
 .hub-ratio-bar .seg-other {
@@ -828,12 +833,8 @@
   background: rgba(101, 159, 255, 0.14);
 }
 
-.sol-pill.sol-spp {
-  color: var(--accent-blue);
-  border-color: rgba(101, 159, 255, 0.45);
-  background: rgba(101, 159, 255, 0.14);
-}
-
+.sol-pill.sol-spp,
+.sol-pill.sol-warn,
 .sol-pill.sol-starting {
   color: var(--accent-amber);
   border-color: rgba(236, 182, 92, 0.5);
@@ -1407,4 +1408,41 @@
 }
 .hub-status-inline.is-idle i {
   background: #5b6d86;
+}
+
+.hub-bulk-banner {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 42;
+  width: min(640px, calc(100% - 48px));
+  padding: 8px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(101, 159, 255, 0.38);
+  box-shadow: 0 10px 30px rgba(4, 10, 24, 0.55);
+}
+
+.hub-bulk-banner.is-done {
+  border-color: rgba(76, 217, 160, 0.45);
+}
+
+.hub-bulk-banner.is-warn {
+  border-color: rgba(236, 182, 92, 0.45);
+}
+
+.hub-bulk-banner.is-error {
+  border-color: rgba(242, 125, 144, 0.55);
+}
+
+.hub-bulk-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hub-bulk-banner-meta {
+  font-size: 12.5px;
+  color: var(--muted);
 }

@@ -27,10 +27,11 @@ export interface Inputs {
 
 export const kindLabels: Record<InputKind, string> = { bia: 'BIA', clk: 'CLK', sp3: 'SP3' };
 
-/** Bias-SINEX, RINEX clock and SP3 orbit files are told apart by name; compressed files are reported, not guessed at. */
+/** Bias-SINEX, RINEX clock and SP3 orbit files (including `.gz`) are told apart by name; legacy `.Z` is rejected. */
 export function classifyInputPath(path: string): InputKind | 'compressed' | null {
-  const name = path.replaceAll('\\', '/').split('/').pop()?.toLowerCase() ?? '';
-  if (/\.(gz|z)$/.test(name)) return 'compressed';
+  const raw = path.replaceAll('\\', '/').split('/').pop()?.toLowerCase() ?? '';
+  if (/\.z$/.test(raw)) return 'compressed';
+  const name = raw.endsWith('.gz') ? raw.slice(0, -3) : raw;
   if (/\.clk(_\d+s?)?$/.test(name) || /\.clock$/.test(name)) return 'clk';
   if (/\.(sp3|eph|orb)$/.test(name)) return 'sp3';
   return /\.(bia|bsx|bias)$/.test(name) ? 'bia' : null;
@@ -103,6 +104,117 @@ export function problem(inputs: Inputs, need: 'sp3' | 'bia'): string {
   if (!inputs.reference[need].length) return `参考产品里还没有 ${what}`;
   if (!inputs.tests.some((t) => t[need].length)) return `还没有带 ${what}的对比产品`;
   return '';
+}
+
+/** Orbit/clock comparison can run when both sides have SP3 orbits, OR both sides have CLK clocks (clock-only mode). */
+export function orbitClockProblem(inputs: Inputs): string {
+  const hasOrbitRef = inputs.reference.sp3.length > 0;
+  const hasClockRef = inputs.reference.clk.length > 0;
+  if (!hasOrbitRef && !hasClockRef) return '参考产品里还没有 SP3 轨道或 CLK 钟差文件';
+  const canOrbit = hasOrbitRef && inputs.tests.some((t) => t.sp3.length > 0);
+  const canClock = hasClockRef && inputs.tests.some((t) => t.clk.length > 0);
+  if (canOrbit || canClock) return '';
+  if (hasOrbitRef) return '还没有带 SP3 轨道文件的对比产品';
+  return '还没有带 CLK 钟差文件的对比产品';
+}
+
+/** Test products that cannot participate in the orbit/clock comparison. */
+export function withoutOrbitClock(inputs: Inputs): string[] {
+  const refOrbit = inputs.reference.sp3.length > 0;
+  const refClock = inputs.reference.clk.length > 0;
+  return inputs.tests.flatMap((t, i) => {
+    const ok = (refOrbit && t.sp3.length > 0) || (refClock && t.clk.length > 0);
+    return ok ? [] : [testName(t, i)];
+  });
+}
+
+/** Structural fingerprint of comparison inputs, deliberately excluding display `name` so renaming keeps results intact. */
+export function inputsComputeKey(inputs: Inputs): string {
+  const part = (s: InputSet) => ({
+    bia: s.bia,
+    clk: s.clk,
+    sp3: s.sp3,
+    apc: !!s.apc,
+    orbitMode: orbitMode(s),
+    orbitSource: s.orbitSource ?? '',
+    sign: s.sign ?? 'auto',
+  });
+  return JSON.stringify({
+    reference: part(inputs.reference),
+    tests: inputs.tests.map(part),
+  });
+}
+
+const KNOWN_CENTERS: [RegExp, string][] = [
+  [/^(IGS|IGR|IGU)/, 'IGS'],
+  [/^(WUM|WHU)/, 'WHU'],
+  [/^(COD|COF|COR)/, 'COD'],
+  [/^(GFZ|GBM)/, 'GFZ'],
+  [/^(GRG|GRM)/, 'GRG'],
+  [/^(ESA|ESM)/, 'ESA'],
+  [/^(JAX|JXA)/, 'JAX'],
+  [/^(CNT)/, 'CNT'],
+  [/^(CAS)/, 'CAS'],
+  [/^(SHA)/, 'SHA'],
+  [/^(IAC)/, 'IAC'],
+  [/^(MIT)/, 'MIT'],
+  [/^(JPL)/, 'JPL'],
+  [/^(HAS)/, 'HAS'],
+  [/^(B2B)/, 'B2B'],
+];
+
+/** Infer a clean product-group label (e.g. `WHU-FIN`, `COD-RAP`, `IGS-FIN`) from a GNSS product filename. */
+export function detectProductGroupLabel(path: string): string {
+  const raw = path.replaceAll('\\', '/').split('/').pop() ?? path;
+  const stem = raw.replace(/\.gz$/i, '').toUpperCase();
+  const prefix = stem.split(/[_.\-\s]/)[0] ?? stem;
+  let center = '';
+  for (const [re, label] of KNOWN_CENTERS) {
+    if (re.test(prefix)) {
+      center = label;
+      break;
+    }
+  }
+  if (!center) {
+    const alpha = prefix.match(/^[A-Z]{2,5}/)?.[0];
+    center = alpha || 'PRODUCT';
+  }
+  let grade = '';
+  if (/FIN/.test(prefix)) grade = 'FIN';
+  else if (/RAP/.test(prefix)) grade = 'RAP';
+  else if (/ULT/.test(prefix)) grade = 'ULT';
+  else if (/RTS|CNT|SSR/.test(prefix)) grade = 'RTS';
+  else if (/HAS/.test(stem)) grade = 'HAS';
+  else if (/B2B/.test(stem)) grade = 'B2B';
+  return grade && grade !== center ? `${center}-${grade}` : center;
+}
+
+/** Auto-group mixed SP3/CLK/BIA files into distinct product sets by analysis center & grade. */
+export function autoGroupProductFiles(paths: string[], maxGroups = 9): { groups: InputSet[]; rejected: string[] } {
+  const byLabel = new Map<string, string[]>();
+  const rejected: string[] = [];
+  for (const path of paths) {
+    const kind = classifyInputPath(path);
+    if (kind === null || kind === 'compressed') {
+      rejected.push(path);
+      continue;
+    }
+    const label = detectProductGroupLabel(path);
+    const list = byLabel.get(label) ?? [];
+    list.push(path);
+    byLabel.set(label, list);
+  }
+  const rank = (label: string) => {
+    if (label.startsWith('IGS-FIN')) return 0;
+    if (label === 'IGS') return 1;
+    if (label.startsWith('WHU-FIN')) return 2;
+    if (label.startsWith('COD-FIN')) return 3;
+    if (label.endsWith('-FIN')) return 4;
+    return 10;
+  };
+  const ordered = [...byLabel.entries()].sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]));
+  const groups = ordered.slice(0, maxGroups).map(([label, files]) => addInputPaths(emptySet(label), files).set);
+  return { groups, rejected };
 }
 
 const KEY = 'compareInputs';

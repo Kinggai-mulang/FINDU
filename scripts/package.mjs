@@ -65,11 +65,7 @@ execFileSync(
   ],
   { windowsHide: true, stdio: 'pipe' },
 );
-execFileSync(python, ['-I', '-B', 'scripts/engine-bundle.py', 'check', path.join(output, 'engine')], { stdio: 'pipe' });
-await mkdir(path.join(output, 'engine-tools'), { recursive: true });
-await copyFile('scripts/engine-bundle.py', path.join(output, 'engine-tools/engine-bundle.py'));
 for (const [source, name] of [
-  ['docs/ENGINE-UPDATE.md', '引擎更换说明.md'],
   [`docs/RELEASE-${version}.md`, '使用与版本说明.md'],
   ['THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_NOTICES.md'],
   [`docs/VALIDATION-${version}.md`, `VALIDATION-${version}.md`],
@@ -113,8 +109,6 @@ const entries = [
   'engine',
   'product-tools',
   'product-runtime',
-  'engine-tools',
-  '引擎更换说明.md',
   '使用与版本说明.md',
   'THIRD_PARTY_NOTICES.md',
   `VALIDATION-${version}.md`,

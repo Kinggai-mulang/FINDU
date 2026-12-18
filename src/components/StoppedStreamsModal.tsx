@@ -43,6 +43,11 @@ function groupStoppedStreams(items: StoppedStreamPromptItem[]): GroupedStoppedSt
   return [...byEndpoint.values()];
 }
 
+export interface StoppedStreamsChoice {
+  action: 'cancel' | 'solvers-only' | 'start-with-streams';
+  streamIds: string[];
+}
+
 /**
  * Lightweight confirmation modal shown when starting a solver whose required stream(s) in `StreamPool`
  * are currently `STOPPED`. Preserves strict StreamPool/SolverPool separation: the engine never implicitly
@@ -53,30 +58,47 @@ export function useStoppedStreamsPrompt() {
   const [promptState, setPromptState] = useState<{
     items: GroupedStoppedStream[];
     targetLabel?: string;
+    deferred: boolean;
   } | null>(null);
   const [startingStreams, setStartingStreams] = useState(false);
-  const resolverRef = useRef<((proceed: boolean) => void) | null>(null);
+  const resolverRef = useRef<((choice: StoppedStreamsChoice) => void) | null>(null);
 
-  const settle = useCallback((proceed: boolean) => {
+  const settle = useCallback((choice: StoppedStreamsChoice) => {
     const resolve = resolverRef.current;
     resolverRef.current = null;
     setStartingStreams(false);
     setPromptState(null);
-    resolve?.(proceed);
+    resolve?.(choice);
   }, []);
+
+  /**
+   * Deferred mode: closes the modal immediately on confirmation and returns `streamIds`
+   * so the caller can hand solvers + streams to `launchHubBulk` (solvers-first, streams-second).
+   */
+  const confirmStoppedStreamsChoice = useCallback(
+    (rawItems: StoppedStreamPromptItem[], targetLabel?: string): Promise<StoppedStreamsChoice> => {
+      const grouped = groupStoppedStreams(rawItems);
+      if (grouped.length === 0) return Promise.resolve({ action: 'solvers-only', streamIds: [] });
+      return new Promise<StoppedStreamsChoice>((resolve) => {
+        resolverRef.current = resolve;
+        setPromptState({ items: grouped, targetLabel, deferred: true });
+      });
+    },
+    [],
+  );
 
   const confirmStoppedStreams = useCallback((rawItems: StoppedStreamPromptItem[], targetLabel?: string) => {
     const grouped = groupStoppedStreams(rawItems);
     if (grouped.length === 0) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
+    return new Promise<StoppedStreamsChoice>((resolve) => {
       resolverRef.current = resolve;
-      setPromptState({ items: grouped, targetLabel });
-    });
+      setPromptState({ items: grouped, targetLabel, deferred: false });
+    }).then((c) => c.action !== 'cancel');
   }, []);
 
   const modalElement = useMemo(() => {
     if (!promptState) return null;
-    const { items, targetLabel } = promptState;
+    const { items, targetLabel, deferred } = promptState;
     const streamIds = [...new Set(items.map((i) => i.streamId))];
     return (
       <Modal
@@ -90,23 +112,27 @@ export function useStoppedStreamsPrompt() {
         }
         closable={!startingStreams}
         maskClosable={!startingStreams}
-        onCancel={() => !startingStreams && settle(false)}
+        onCancel={() => !startingStreams && settle({ action: 'cancel', streamIds: [] })}
         footer={
           <Space wrap style={{ width: '100%', justifyContent: 'flex-end' }}>
-            <Button disabled={startingStreams} onClick={() => settle(false)}>
+            <Button disabled={startingStreams} onClick={() => settle({ action: 'cancel', streamIds: [] })}>
               取消
             </Button>
-            <Button disabled={startingStreams} onClick={() => settle(true)}>
+            <Button disabled={startingStreams} onClick={() => settle({ action: 'solvers-only', streamIds: [] })}>
               仅启动解算（挂起等待流）
             </Button>
             <Button
               type="primary"
               loading={startingStreams}
               onClick={async () => {
+                if (deferred) {
+                  settle({ action: 'start-with-streams', streamIds });
+                  return;
+                }
                 setStartingStreams(true);
                 try {
                   await workbenchEngine.batchToggleHubStreams(streamIds, true);
-                  settle(true);
+                  settle({ action: 'start-with-streams', streamIds });
                 } catch (err) {
                   setStartingStreams(false);
                   message.error(String(err));
@@ -167,5 +193,5 @@ export function useStoppedStreamsPrompt() {
     );
   }, [message, promptState, settle, startingStreams]);
 
-  return { confirmStoppedStreams, modalElement };
+  return { confirmStoppedStreams, confirmStoppedStreamsChoice, modalElement };
 }

@@ -1,9 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import {
   formatSatelliteProducts,
+  formatSatSysLetters,
+  formatSatSysOpt,
+  parseSatSys,
   satelliteCounts,
   satelliteDiagnosticCounts,
   satelliteStatusNames,
+  SATELLITE_SYSTEM_REGISTRY,
   type Satellite,
 } from '../src/services/satellites';
 import { normalizeRealtimeBooleans } from '../src/services/realtime-drafts';
@@ -73,16 +77,24 @@ describe('latest satellite counts', () => {
   });
   it('normalizes numeric 1/0 boolean OPT fields into ON/OFF for realtime toggles', () => {
     const normalized = normalizeRealtimeBooleans({
-      GNSS_bUsePPPRTKIono: '1',
-      GNSS_bUsePPPRTKTrop: '0',
+      GNSS_bSSRCodeOSB: '1',
+      GNSS_bOutputNMEA: '0',
       GNSS_bUsePPPAntenna: 'true',
-      GNSS_PMode: '3',
+      GNSS_PMode: '2',
     });
     expect(normalized).toEqual({
-      GNSS_bUsePPPRTKIono: 'ON',
-      GNSS_bUsePPPRTKTrop: 'OFF',
+      GNSS_bSSRCodeOSB: 'ON',
+      GNSS_bOutputNMEA: 'OFF',
       GNSS_bUsePPPAntenna: 'ON',
-      GNSS_PMode: '3',
+      GNSS_PMode: '2',
     });
+  });
+  it('supports QZSS and reserves GLONASS in the unified satellite registry', () => {
+    expect(SATELLITE_SYSTEM_REGISTRY.find((s) => s.key === 'QZSS')?.engineSupported).toBe(true);
+    expect(SATELLITE_SYSTEM_REGISTRY.find((s) => s.key === 'GLO')?.engineSupported).toBe(false);
+    expect(parseSatSys('SYSGPS|SYSGAL|SYSBDS|SYSQZS')).toEqual(['GPS', 'BDS', 'GAL', 'QZSS']);
+    expect(parseSatSys('G,E,C,J,R')).toEqual(['GPS', 'BDS', 'GAL', 'QZSS', 'GLO']);
+    expect(formatSatSysOpt(['GPS', 'QZSS'])).toBe('SYSGPS|SYSQZS');
+    expect(formatSatSysLetters(['GPS', 'BDS', 'GAL', 'QZSS'])).toBe('G,C,E,J');
   });
 });

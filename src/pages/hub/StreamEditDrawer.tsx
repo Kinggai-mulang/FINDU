@@ -4,7 +4,6 @@ import { EyeInvisibleOutlined, EyeOutlined } from '@ant-design/icons';
 import type {
   HubProductType,
   HubRequestMode,
-  HubStreamFormat,
   HubStreamInput,
   HubStreamKind,
   HubStreamView,
@@ -12,7 +11,7 @@ import type {
 } from '../../../contracts';
 import { workbenchEngine as engine } from '../../services/native-engine';
 import { inferContinentFromGeo } from '../../services/ntrip-meta';
-import { inferDataTypeForKind } from './helpers';
+import { inferDataTypeForRoles, STREAM_ROLE_OPTIONS, streamRoles } from './helpers';
 
 export interface StreamEditDrawerProps {
   stream: HubStreamView | null;
@@ -42,6 +41,7 @@ export function StreamEditDrawer({ stream, accounts, onClose }: StreamEditDrawer
       id: stream.id,
       name: stream.name,
       kind: stream.kind,
+      roles: streamRoles(stream),
       casterHost: stream.casterHost,
       casterPort: stream.casterPort,
       mountpoint: stream.mountpoint,
@@ -49,7 +49,6 @@ export function StreamEditDrawer({ stream, accounts, onClose }: StreamEditDrawer
       anonymous: stream.anonymous,
       nmea: stream.nmea ?? false,
       details: stream.details,
-      format: stream.format ?? 'RTCM3',
       dataType: stream.dataType,
       productType: stream.productType,
       requestMode: stream.requestMode ?? null,
@@ -80,7 +79,6 @@ export function StreamEditDrawer({ stream, accounts, onClose }: StreamEditDrawer
         nmea: draft.nmea,
         latitude: draft.latitude,
         longitude: draft.longitude,
-        format: draft.format,
         productType: draft.productType,
         requestMode: draft.requestMode ?? null,
       });
@@ -159,46 +157,79 @@ export function StreamEditDrawer({ stream, accounts, onClose }: StreamEditDrawer
             <label>显示名称</label>
             <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            <div className="hub-field">
-              <label>角色类型</label>
-              <Select
-                style={{ width: '100%' }}
-                value={draft.kind}
-                onChange={(kind: HubStreamKind) => setDraft({ ...draft, kind, dataType: inferDataTypeForKind(kind) })}
-                options={[
-                  { value: 'OBS', label: 'OBS 测站观测流' },
-                  { value: 'SSR', label: 'SSR 轨道钟差/OSB' },
-                  { value: 'BIAS', label: 'BIAS 独立偏差流' },
-                  { value: 'EPH', label: 'EPH 广播星历流' },
-                  { value: 'ATMO', label: 'ATMO 区域大气流' },
-                ]}
-              />
-            </div>
-            {draft.kind === 'SSR' ? (
-              <div className="hub-field">
-                <label>产品制式</label>
-                <Select
-                  style={{ width: '100%' }}
-                  value={draft.productType ?? 'SSR'}
-                  onChange={(productType: HubProductType) => setDraft({ ...draft, productType })}
-                  options={[
-                    { value: 'SSR', label: 'RTCM SSR' },
-                    { value: 'HAS', label: 'Galileo HAS' },
-                    { value: 'B2B', label: 'BDS PPP-B2b' },
-                  ]}
-                />
-              </div>
-            ) : (
-              <div className="hub-field">
-                <label>测站代码</label>
-                <Input
-                  value={draft.stationCode ?? ''}
-                  onChange={(e) => setDraft({ ...draft, stationCode: e.target.value })}
-                />
-              </div>
-            )}
-          </div>
+          {(() => {
+            const draftRoles = draft.roles?.length ? draft.roles : [draft.kind];
+            const hasObs = draftRoles.includes('OBS');
+            const hasSsr = draftRoles.includes('SSR');
+            return (
+              <>
+                <div className="hub-field">
+                  <label>流角色标签 (可多选：OBS / EPH / SSR / OSB / ATMO)</label>
+                  <Select
+                    mode="multiple"
+                    style={{ width: '100%' }}
+                    value={draftRoles}
+                    onChange={(nextRoles: HubStreamKind[]) => {
+                      const roles = nextRoles.length ? nextRoles : [draft.kind];
+                      const nextKind = roles.includes(draft.kind) ? draft.kind : roles[0];
+                      setDraft({
+                        ...draft,
+                        kind: nextKind,
+                        roles,
+                        dataType: inferDataTypeForRoles(roles),
+                      });
+                    }}
+                    options={STREAM_ROLE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                  />
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  {hasSsr && !hasObs ? (
+                    <div className="hub-field">
+                      <label>产品制式</label>
+                      <Select
+                        style={{ width: '100%' }}
+                        value={draft.productType ?? 'SSR'}
+                        onChange={(productType: HubProductType) => setDraft({ ...draft, productType })}
+                        options={[
+                          { value: 'SSR', label: 'RTCM SSR' },
+                          { value: 'HAS', label: 'Galileo HAS' },
+                          { value: 'B2B', label: 'BDS PPP-B2b' },
+                        ]}
+                      />
+                    </div>
+                  ) : (
+                    <div className="hub-field">
+                      <label>测站代码</label>
+                      <Input
+                        value={draft.stationCode ?? ''}
+                        onChange={(e) => setDraft({ ...draft, stationCode: e.target.value })}
+                      />
+                    </div>
+                  )}
+                  <div className="hub-field">
+                    <label>NTRIP 握手协议</label>
+                    <Select
+                      style={{ width: '100%' }}
+                      value={draft.requestMode ?? 'AUTO'}
+                      onChange={(v: 'AUTO' | HubRequestMode) =>
+                        setDraft({ ...draft, requestMode: v === 'AUTO' ? null : v })
+                      }
+                      options={[
+                        { value: 'AUTO', label: '自动协商 (V2→V1)' },
+                        { value: 'V1', label: 'NTRIP v1.0' },
+                        { value: 'V2', label: 'NTRIP v2.0' },
+                      ]}
+                    />
+                  </div>
+                </div>
+                {hasObs && hasSsr && (
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: -6 }}>
+                    混合观测+产品流（如 UBX+HAS）自动使用 AUTO 多协议解码，同时作为观测流与产品流使用。
+                  </div>
+                )}
+              </>
+            );
+          })()}
           <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 10 }}>
             <div className="hub-field">
               <label>服务器地址 (Host)</label>
@@ -215,59 +246,10 @@ export function StreamEditDrawer({ stream, accounts, onClose }: StreamEditDrawer
               />
             </div>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            <div className="hub-field">
-              <label>挂载点</label>
-              <Input value={draft.mountpoint} onChange={(e) => setDraft({ ...draft, mountpoint: e.target.value })} />
-            </div>
-            <div className="hub-field">
-              <label>报文帧格式</label>
-              <Select
-                style={{ width: '100%' }}
-                value={draft.format ?? 'RTCM3'}
-                onChange={(format: HubStreamFormat) => setDraft({ ...draft, format })}
-                options={[
-                  { value: 'RTCM3', label: 'RTCM3 标准帧' },
-                  ...(draft.kind === 'OBS' ? [{ value: 'UNICORE' as const, label: 'Unicore 和芯星通原始帧' }] : []),
-                  { value: 'RAW', label: '原始二进制流 (HAS/B2b)' },
-                ]}
-              />
-            </div>
+          <div className="hub-field">
+            <label>挂载点</label>
+            <Input value={draft.mountpoint} onChange={(e) => setDraft({ ...draft, mountpoint: e.target.value })} />
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            <div className="hub-field">
-              <label>数据内容 (DataType)</label>
-              <Input value={draft.dataType} onChange={(e) => setDraft({ ...draft, dataType: e.target.value })} />
-            </div>
-            <div className="hub-field">
-              <label>NTRIP 握手协议</label>
-              <Select
-                style={{ width: '100%' }}
-                value={draft.requestMode ?? 'AUTO'}
-                onChange={(v: 'AUTO' | HubRequestMode) => setDraft({ ...draft, requestMode: v === 'AUTO' ? null : v })}
-                options={[
-                  { value: 'AUTO', label: '自动协商 (V2→V1)' },
-                  { value: 'V1', label: 'NTRIP v1.0' },
-                  { value: 'V2', label: 'NTRIP v2.0' },
-                ]}
-              />
-            </div>
-          </div>
-          {draft.kind !== 'SSR' && (draft.format === 'RAW' || draft.dataType.toUpperCase().includes('ORB')) && (
-            <div className="hub-field">
-              <label>内嵌产品制式 (混合流角色)</label>
-              <Select
-                style={{ width: '100%' }}
-                value={draft.productType ?? 'SSR'}
-                onChange={(productType: HubProductType) => setDraft({ ...draft, productType })}
-                options={[
-                  { value: 'SSR', label: 'RTCM SSR' },
-                  { value: 'HAS', label: 'Galileo HAS' },
-                  { value: 'B2B', label: 'BDS PPP-B2b' },
-                ]}
-              />
-            </div>
-          )}
           <div className="hub-field">
             <label>认证方式</label>
             <Select

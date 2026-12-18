@@ -10,7 +10,7 @@ export const defaultConfig: SolverConfig = {
   schemaVersion: 1,
   name: 'PPP 多系统标准模板',
   mode: 'PPP',
-  systems: ['GPS', 'BDS', 'GAL'],
+  systems: ['GPS', 'BDS', 'GAL', 'QZSS'],
   elevationDeg: 10,
   intervalSec: 1,
   productPath: '',

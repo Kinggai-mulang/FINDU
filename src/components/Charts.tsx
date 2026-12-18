@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Button, Dropdown, InputNumber, Popover, Segmented, Space, Tooltip } from 'antd';
+import { ExpandOutlined, ReloadOutlined } from '@ant-design/icons';
 import * as echarts from 'echarts/core';
 import { LineChart, BarChart, ScatterChart, HeatmapChart } from 'echarts/charts';
 import {
@@ -403,8 +404,6 @@ type Dataset = {
 const axes = ['e', 'n', 'u'] as const;
 const EVENT_KIND_META: { kind: PositionEventKind; label: string; color: string }[] = [
   { kind: 'reset', label: '滤波重置 (FltR)', color: eventMarkerColors.reset },
-  { kind: 'fix', label: '进入固定解', color: eventMarkerColors.fix },
-  { kind: 'unfix', label: '退出固定解', color: eventMarkerColors.unfix },
   { kind: 'slip', label: '周跳事件 (SlS)', color: eventMarkerColors.slip },
 ];
 const SYMMETRIC_PRESETS = [0.05, 0.1, 0.2, 0.5, 1, 5] as const;
@@ -453,10 +452,18 @@ function PositioningChartView({
   persistedOriginLabel,
   onPersistOrigin,
   toolbarCenter,
+  onRestoreFullRange,
+  isCustomRange,
+  fullRangeTitle,
+  isDynamicError = false,
 }: {
   datasets: Dataset[];
   toolbarCenter?: ReactNode;
   toolbarCenterKey?: string;
+  onRestoreFullRange?: () => void;
+  isCustomRange?: boolean;
+  fullRangeTitle?: string;
+  isDynamicError?: boolean;
   height?: number;
   onTimeRange?: (start: number, end: number) => void;
   timeDomain?: { start?: number; end?: number };
@@ -528,7 +535,7 @@ function PositioningChartView({
     onShowEventsChange?.(resolved);
   };
   const [originBusy, setOriginBusy] = useState(false);
-  const [enabledEventKinds, setEnabledEventKinds] = useState<PositionEventKind[]>(['reset', 'fix', 'unfix', 'slip']);
+  const [enabledEventKinds, setEnabledEventKinds] = useState<PositionEventKind[]>(['reset', 'slip']);
   const toggleEventKind = (k: PositionEventKind) => {
     setEnabledEventKinds((prev) =>
       prev.includes(k) ? (prev.length > 1 ? prev.filter((x) => x !== k) : prev) : [...prev, k],
@@ -544,6 +551,24 @@ function PositioningChartView({
     () => inputs.map((d) => ({ ...d, epochs: projectEpochs(d.epochs, origin?.xyz ?? null) })),
     [inputs, origin],
   );
+  // When dynamic reference truth is active, e/n/u hold per-epoch truth errors rather than positions.
+  // Reproject from raw ECEF coordinates onto a fixed spatial origin so EN trajectory shows the real track.
+  const trajectoryDatasets = useMemo(() => {
+    if (view !== 'trajectory' || !isDynamicError || origin) return datasets;
+    let trajOrigin: Xyz | null = null;
+    for (const d of inputs) {
+      for (const ep of d.epochs) {
+        const xyz = epochXyz(ep);
+        if (xyz) {
+          trajOrigin = xyz;
+          break;
+        }
+      }
+      if (trajOrigin) break;
+    }
+    if (!trajOrigin) return datasets;
+    return inputs.map((d) => ({ ...d, epochs: projectEpochs(d.epochs, trajOrigin) }));
+  }, [datasets, inputs, isDynamicError, origin, view]);
   const coordinateExtent = useMemo(() => {
     if (!origin || !defaultExtent) return defaultExtent;
     // Keep the domain independent of legend visibility after reprojecting an analysis result.
@@ -737,6 +762,7 @@ function PositioningChartView({
         let markAttached = false;
         for (const group of solutionGroups) {
           if (!data.epochs.some((e) => (group.states as readonly string[]).includes(e.solution))) continue;
+          const rows = coloredData(data.epochs, group.states, values);
           const itemSeries: Record<string, unknown> = {
             ...shape,
             ...softArea(group.color),
@@ -745,12 +771,20 @@ function PositioningChartView({
             name: group.name,
             lineStyle: { ...shape.lineStyle, color: group.color },
             itemStyle: { color: group.color },
-            // Per-point colours only matter while symbols are drawn.
-            data: coloredData(data.epochs, group.states, values).map((value) =>
-              symbols
-                ? { value: metadata(value), itemStyle: { color: solutionColor(value[2] as Epoch['solution']) } }
-                : metadata(value),
-            ),
+            // Per-point colours only matter while symbols are drawn; for long series, show dots on isolated 1-epoch points.
+            data: rows.map((value, idx) => {
+              const meta = metadata(value);
+              if (symbols) return { value: meta, itemStyle: { color: solutionColor(value[2] as Epoch['solution']) } };
+              if (
+                value[0] !== null &&
+                value[1] !== null &&
+                (idx === 0 || rows[idx - 1][1] === null) &&
+                (idx + 1 >= rows.length || rows[idx + 1][1] === null)
+              ) {
+                return { value: meta, showSymbol: true, symbolSize: 4 };
+              }
+              return meta;
+            }),
           };
           markAttached = true;
           series.push(itemSeries);
@@ -759,7 +793,7 @@ function PositioningChartView({
     };
     if (view === 'trajectory') {
       const extent = equalExtent(
-        datasets.flatMap((d) => d.epochs),
+        trajectoryDatasets.flatMap((d) => d.epochs),
         Math.max(size - 112, 100),
         height - 102,
       );
@@ -775,8 +809,8 @@ function PositioningChartView({
         { id: 'en-x', type: 'inside', xAxisIndex: 0, filterMode: 'none' },
         { id: 'en-y', type: 'inside', yAxisIndex: 0, filterMode: 'none' },
       ];
-      datasets.forEach((d, i) => add(d, i, 'e', 0));
-      datasets.forEach((d, di) => {
+      trajectoryDatasets.forEach((d, i) => add(d, i, 'e', 0));
+      trajectoryDatasets.forEach((d, di) => {
         const points = d.epochs.filter((e) => Number.isFinite(e.e) && Number.isFinite(e.n));
         if (!points.length) return;
         const name = compare
@@ -942,6 +976,7 @@ function PositioningChartView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     datasets,
+    trajectoryDatasets,
     view,
     colorBy,
     showEvents,
@@ -1186,14 +1221,15 @@ function PositioningChartView({
               {onPersistOrigin ? '固定选中点为原点' : '设选中点为原点'} ({selected.time.slice(11, 19)})
             </Button>
           )}
-          {allowOriginSelection && meanOptions.length === 1 && !origin && !persistedOrigin && (
-            <Button size="small" loading={originBusy} onClick={() => selectMean(meanOptions[0])}>
-              均值归零
-            </Button>
-          )}
           {allowOriginSelection && (
             <Popover trigger="click" placement="bottomRight" content={originPopover}>
-              <Tooltip title={originCoordText ? `当前原点 ECEF: ${originCoordText} m` : '点击设置显示原点'}>
+              <Tooltip
+                title={
+                  originCoordText
+                    ? `当前原点 ECEF: ${originCoordText} m（点击可均值归零、设选定点或恢复默认）`
+                    : '点击设置显示原点或均值归零'
+                }
+              >
                 <Button
                   size="small"
                   type={persistedOrigin || origin ? 'primary' : 'default'}
@@ -1205,7 +1241,7 @@ function PositioningChartView({
             </Popover>
           )}
           {view !== 'trajectory' && hasEventDiagnostics && (
-            <Tooltip title="在曲线上标出滤波重置、首次进入/退出固定解及显著周跳时刻">
+            <Tooltip title="在曲线上标出滤波重置 (FltR) 及显著周跳 (SlS) 时刻">
               <Button
                 size="small"
                 type={showEvents ? 'primary' : 'default'}
@@ -1223,15 +1259,37 @@ function PositioningChartView({
               </Button>
             </Popover>
           )}
-          <Button
-            size="small"
-            onClick={() => {
-              setBounds({});
-              setRevision((r) => r + 1);
-            }}
-          >
-            重置视图
-          </Button>
+          <span className="enu-icon-group">
+            {onRestoreFullRange && (
+              <Tooltip
+                title={
+                  isCustomRange
+                    ? `${fullRangeTitle ?? '恢复全时段'}（当前已截断时间窗）`
+                    : (fullRangeTitle ?? '恢复全时段')
+                }
+              >
+                <Button
+                  size="small"
+                  className={`enu-icon-btn${isCustomRange ? ' is-active' : ''}`}
+                  icon={<ExpandOutlined />}
+                  aria-label={fullRangeTitle ?? '恢复全时段'}
+                  onClick={onRestoreFullRange}
+                />
+              </Tooltip>
+            )}
+            <Tooltip title="重置视图（恢复默认纵轴范围与缩放）">
+              <Button
+                size="small"
+                className="enu-icon-btn"
+                icon={<ReloadOutlined />}
+                aria-label="重置视图"
+                onClick={() => {
+                  setBounds({});
+                  setRevision((r) => r + 1);
+                }}
+              />
+            </Tooltip>
+          </span>
         </Space>
       </div>
       {showEvents && view !== 'trajectory' && (
@@ -1275,12 +1333,14 @@ function PositioningChartView({
         height={height}
         onTimeRange={view === 'trajectory' ? undefined : onTimeRange}
         onPoint={pickPoint}
-        coordinateKey={origin?.xyz.join(',') ?? 'default'}
+        coordinateKey={`${origin?.xyz.join(',') ?? 'default'}:${view === 'trajectory' && isDynamicError ? 'traj' : 'enu'}`}
         label={view === 'trajectory' ? 'EN 等比例轨迹，单位米' : 'ENU 三方向曲线，时间 UTC，单位米'}
       />
       <div className="chart-note">
         {view === 'trajectory'
-          ? 'E、N 等比例 · 滚轮缩放与拖动同步作用于两轴 · 起终点按当前数据窗口更新'
+          ? isDynamicError && !origin
+            ? '已按真实 ECEF 坐标还原平面轨迹（相对首个有效点） · E、N 等比例 · 滚轮缩放与拖动同步作用于两轴 · 起终点按当前数据窗口更新'
+            : 'E、N 等比例 · 滚轮缩放与拖动同步作用于两轴 · 起终点按当前数据窗口更新'
           : `滚轮 / 拖动：纵轴缩放与平移 · Shift + 滚轮 / 拖动：时间轴 · 底部滑块：选定时间窗${allowOriginSelection ? ' · 点击曲线点可设为显示原点' : ''}`}{' '}
         ·{' '}
         {compare ? '每路方案独立配色' : byDirection ? 'E / N / U 按方向着色' : '按解状态着色（FIX / HOLD 均为固定解）'}{' '}
@@ -1295,6 +1355,10 @@ export const PositioningChart = memo(
     a.height === b.height &&
     // The centre slot is fresh JSX on every render; callers describe its content with a key string instead.
     a.toolbarCenterKey === b.toolbarCenterKey &&
+    a.onRestoreFullRange === b.onRestoreFullRange &&
+    a.isCustomRange === b.isCustomRange &&
+    a.fullRangeTitle === b.fullRangeTitle &&
+    a.isDynamicError === b.isDynamicError &&
     a.allowOriginSelection === b.allowOriginSelection &&
     a.view === b.view &&
     a.colorBy === b.colorBy &&
@@ -1402,6 +1466,12 @@ export function CompareChart({
   timeDomain,
   coordinateExtent,
   allowOriginSelection,
+  toolbarCenter,
+  toolbarCenterKey,
+  onRestoreFullRange,
+  isCustomRange,
+  fullRangeTitle,
+  isDynamicError,
 }: {
   results: (ResultSet & { meanXyz?: Xyz })[];
   axis?: 'e' | 'n' | 'u';
@@ -1409,6 +1479,12 @@ export function CompareChart({
   timeDomain?: { start?: number; end?: number };
   coordinateExtent?: number[][];
   allowOriginSelection?: boolean;
+  toolbarCenter?: ReactNode;
+  toolbarCenterKey?: string;
+  onRestoreFullRange?: () => void;
+  isCustomRange?: boolean;
+  fullRangeTitle?: string;
+  isDynamicError?: boolean;
 }) {
   return (
     <PositioningChart
@@ -1417,6 +1493,12 @@ export function CompareChart({
       timeDomain={timeDomain}
       coordinateExtent={coordinateExtent}
       allowOriginSelection={allowOriginSelection}
+      toolbarCenter={toolbarCenter}
+      toolbarCenterKey={toolbarCenterKey}
+      onRestoreFullRange={onRestoreFullRange}
+      isCustomRange={isCustomRange}
+      fullRangeTitle={fullRangeTitle}
+      isDynamicError={isDynamicError}
     />
   );
 }

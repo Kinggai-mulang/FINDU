@@ -4,8 +4,6 @@ export const atmosphereColors = [palette.textSecondary, palette.primary, palette
 
 export const eventMarkerColors = {
   reset: '#f07891',
-  fix: '#58d8af',
-  unfix: '#e5be62',
   slip: '#b49af5',
 } as const;
 

@@ -124,6 +124,7 @@ pub fn config_summary(text: &str) -> HashMap<String, String> {
                         "PRODUCT_NTRIP_DataType",
                         "BIAS_NTRIP_DataType",
                         "ATMO_NTRIP_DataType",
+                        "EPH_NTRIP_DataType",
                     ]
                     .contains(&k.as_str()))
         })

@@ -11,19 +11,20 @@ export const forgetRealtimeDraft = (key: string) => {
 
 export const manualSource = 'findyou-live-draft:';
 export const defaults: Record<string, string> = {
-  GNSS_PMode: '3',
+  GNSS_PMode: '2',
+  GNSS_SatSYS: 'SYSGPS|SYSGAL|SYSBDS|SYSQZS',
   GNSS_RoveSampleTime: '1.0',
   GNSS_ARMode: '2',
+  GNSS_ObsQuality: 'DEFAULT',
+  GNSS_Dynamics: 'STATIC',
+  GNSS_Domain: 'DEFAULT',
+  GNSS_Environment: 'DEFAULT',
   PRODUCT_NTRIP_Type: 'SSR',
-  ROVE_NTRIP_Format: 'RTCM3',
-  BASE_NTRIP_Format: 'RTCM3',
   NTRIP_RequestMode: 'V2',
   GNSS_bUsePPPAntenna: 'ON',
-  GNSS_bUsePPPRTKIono: 'OFF',
-  GNSS_bUsePPPRTKTrop: 'OFF',
   GNSS_bRecordRTCM3: 'OFF',
-  GNSS_bOutputNMEA: 'ON',
-  GNSS_bOutputULog: 'ON',
+  GNSS_bOutputNMEA: 'OFF',
+  GNSS_bOutputULog: 'OFF',
   GNSS_bOutputLOG: 'ON',
   IPSClient_bStatusLog: 'ON',
   GNSS_ULogLevel: 'INFO',
@@ -33,15 +34,15 @@ export const defaults: Record<string, string> = {
   PRODUCT_NTRIP_Port: '2101',
   BIAS_NTRIP_Port: '2101',
   ATMO_NTRIP_Port: '2101',
+  EPH_NTRIP_Port: '2101',
   ROVE_NTRIP_DataType: 'OBS|EPH',
   PRODUCT_NTRIP_DataType: 'EPH|ORB|CLK|CODE_OSB|PHASE_OSB|TROP|ION',
   BIAS_NTRIP_DataType: 'CODE_OSB|PHASE_OSB',
   ATMO_NTRIP_DataType: 'TROP|ION',
+  EPH_NTRIP_DataType: 'EPH',
 };
 const BOOLEAN_OPT_KEYS = [
   'GNSS_bUsePPPAntenna',
-  'GNSS_bUsePPPRTKIono',
-  'GNSS_bUsePPPRTKTrop',
   'GNSS_bSSRCodeOSB',
   'GNSS_bRecordRTCM3',
   'GNSS_bOutputNMEA',
@@ -71,11 +72,8 @@ export function seedRealtimeDraft(key: string, doc: RealtimeDocument, label = se
         ...defaults,
         ...normalized,
         ...(normalized.GNSS_PMode === '0' ? { GNSS_bRecordRTCM3: 'ON' } : {}),
-        ...(!['6', '7', '8'].includes(normalized.GNSS_PMode) && ['HAS', 'B2B'].includes(normalized.PRODUCT_NTRIP_Type)
+        ...(!['5', '6'].includes(normalized.GNSS_PMode) && ['HAS', 'B2B'].includes(normalized.PRODUCT_NTRIP_Type)
           ? { GNSS_ARMode: '0' }
-          : {}),
-        ...(normalized.PRODUCT_NTRIP_Type === 'B2B' && !normalized.ROVE_NTRIP_Format
-          ? { ROVE_NTRIP_Format: 'UNICORE' }
           : {}),
       },
     },

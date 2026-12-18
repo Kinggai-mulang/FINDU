@@ -135,8 +135,8 @@ impl Request {
                 if end < start {
                     return Err("结束日期不能早于开始日期".into());
                 }
-                if (end - start).num_days() > 120 {
-                    return Err("单次批量日期跨度最多 120 天".into());
+                if (end - start).num_days() > 366 {
+                    return Err("单次批量日期跨度最多 366 天".into());
                 }
                 if self.centers.is_empty()
                     || self.centers.len() > 4
@@ -167,8 +167,8 @@ impl Request {
                 if end < start {
                     return Err("结束日期不能早于开始日期".into());
                 }
-                if (end - start).num_days() > 120 {
-                    return Err("单次批量日期跨度最多 120 天".into());
+                if (end - start).num_days() > 366 {
+                    return Err("单次批量日期跨度最多 366 天".into());
                 }
                 if self.stations.is_empty() || self.stations.len() > 200 {
                     return Err("请勾选 1 至 200 个测站".into());

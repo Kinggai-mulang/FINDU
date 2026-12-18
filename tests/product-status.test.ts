@@ -95,6 +95,38 @@ describe('product readiness, batch isolation, and freshness', () => {
     expect(productStatus(partial).title).toContain('部分完成 · 已成功保存 8 / 10 项');
   });
 
+  it('distinguishes confirmed source-missing items from retryable network errors', () => {
+    const missingOnly = record({
+      job: {
+        ...record().job,
+        status: 'incomplete',
+        request: { jobKind: 'batch_products' } as ProductRecord['job']['request'],
+      },
+      manifest: {
+        jobKind: 'batch_products',
+        ready: false,
+        counts: { total: 244, ok: 239, missing: 5, network: 0, failed: 5 },
+        results: [],
+      },
+    });
+    expect(productStatus(missingOnly).title).toContain('5 项源端确认未发布');
+
+    const mixed = record({
+      job: {
+        ...record().job,
+        status: 'incomplete',
+        request: { jobKind: 'batch_products' } as ProductRecord['job']['request'],
+      },
+      manifest: {
+        jobKind: 'batch_products',
+        ready: false,
+        counts: { total: 100, ok: 90, missing: 4, network: 6, failed: 10 },
+        results: [],
+      },
+    });
+    expect(productStatus(mixed).title).toContain('源端无数据 4 · 网络/限流 6');
+  });
+
   it('reports full batch product completion as success', () => {
     const batchOk = record({
       job: {

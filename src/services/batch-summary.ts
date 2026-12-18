@@ -1,4 +1,4 @@
-import type { ResultSet, Task } from '../../contracts';
+import type { EvaluateTruthResponse, ResultSet, Task } from '../../contracts';
 import type { StationInfo } from '../../contracts/products';
 import { enu } from '../analysis';
 import {
@@ -50,9 +50,22 @@ function isCarrierSol(s: string): boolean {
   return s === 'FLOAT' || s === 'FLOFIX' || s === 'FIX' || s === 'HOLD';
 }
 
-function computeResultSummary(result: ResultSet, matched: MatchedStationReference | null): CachedMetrics | null {
+function computeResultSummary(
+  result: ResultSet,
+  matched: MatchedStationReference | null,
+  dynamicEval?: EvaluateTruthResponse | null,
+): CachedMetrics | null {
   const epochs = result.epochs;
   if (!epochs.length) return null;
+
+  const hasDynamicEval = Boolean(
+    dynamicEval &&
+    dynamicEval.status.length === epochs.length &&
+    dynamicEval.e.length === epochs.length &&
+    dynamicEval.n.length === epochs.length &&
+    dynamicEval.u.length === epochs.length &&
+    dynamicEval.stats.exactMatched + dynamicEval.stats.interpolatedHermite + dynamicEval.stats.interpolatedLinear > 0,
+  );
 
   const hasConfiguredRef =
     result.referenceKind === 'configured' &&
@@ -64,8 +77,20 @@ function computeResultSummary(result: ResultSet, matched: MatchedStationReferenc
   const refOrigin: [number, number, number] | null = hasConfiguredRef
     ? (result.referenceXyz as [number, number, number])
     : (matched?.xyz ?? null);
-  const refLabel = hasConfiguredRef ? 'OPT 配置真值' : matched ? matched.sourceLabel : '相对均值 STD';
-  const cacheKey = refOrigin ? `${refLabel}:${formatReferenceXyz(refOrigin, 4)}` : 'relative';
+  const refLabel = hasDynamicEval
+    ? dynamicEval!.summary.name
+      ? `动态真值 · ${dynamicEval!.summary.name}`
+      : '动态真值'
+    : hasConfiguredRef
+      ? 'OPT 配置真值'
+      : matched
+        ? matched.sourceLabel
+        : '相对均值 STD';
+  const cacheKey = hasDynamicEval
+    ? `dyn:${dynamicEval!.summary.id}:${dynamicEval!.stats.exactMatched}:${dynamicEval!.stats.interpolatedHermite}:${dynamicEval!.stats.interpolatedLinear}:${dynamicEval!.stats.unmatched}`
+    : refOrigin
+      ? `${refLabel}:${formatReferenceXyz(refOrigin, 4)}`
+      : 'relative';
 
   let perResult = cache.get(result);
   if (!perResult) {
@@ -76,6 +101,7 @@ function computeResultSummary(result: ResultSet, matched: MatchedStationReferenc
   if (hit) return hit;
 
   let count = 0;
+  let statCount = 0;
   let sumE = 0,
     sumN = 0,
     sumU = 0;
@@ -89,6 +115,35 @@ function computeResultSummary(result: ResultSet, matched: MatchedStationReferenc
 
   for (let i = 0; i < epochs.length; i++) {
     const ep = epochs[i];
+    const baseValid = Number.isFinite(ep.e) && Number.isFinite(ep.n) && Number.isFinite(ep.u);
+    if (hasDynamicEval) {
+      if (baseValid || (typeof ep.x === 'number' && Number.isFinite(ep.x))) {
+        count++;
+        const tMs = Date.parse(ep.time);
+        if (firstTimeMs === null && Number.isFinite(tMs)) firstTimeMs = tMs;
+        if (isCarrierSol(ep.solution)) carrierEpochs++;
+        if (isFixedSol(ep.solution)) {
+          fixedEpochs++;
+          if (firstFixMs === null && Number.isFinite(tMs)) firstFixMs = tMs;
+        }
+      }
+      if (dynamicEval!.status[i] > 0) {
+        const de = dynamicEval!.e[i];
+        const dn = dynamicEval!.n[i];
+        const du = dynamicEval!.u[i];
+        if (Number.isFinite(de) && Number.isFinite(dn) && Number.isFinite(du)) {
+          statCount++;
+          sumE += de;
+          sumN += dn;
+          sumU += du;
+          sqE += de * de;
+          sqN += dn * dn;
+          sqU += du * du;
+        }
+      }
+      continue;
+    }
+
     let e = ep.e;
     let n = ep.n;
     let u = ep.u;
@@ -105,6 +160,7 @@ function computeResultSummary(result: ResultSet, matched: MatchedStationReferenc
     }
     if (!Number.isFinite(e) || !Number.isFinite(n) || !Number.isFinite(u)) continue;
     count++;
+    statCount++;
     sumE += e;
     sumN += n;
     sumU += u;
@@ -121,19 +177,19 @@ function computeResultSummary(result: ResultSet, matched: MatchedStationReferenc
     }
   }
 
-  if (!count) return null;
+  if (!count || !statCount) return null;
 
-  const meanE = sumE / count;
-  const meanN = sumN / count;
-  const meanU = sumU / count;
-  const stdE = Math.sqrt(Math.max(0, sqE / count - meanE * meanE));
-  const stdN = Math.sqrt(Math.max(0, sqN / count - meanN * meanN));
-  const stdU = Math.sqrt(Math.max(0, sqU / count - meanU * meanU));
+  const meanE = sumE / statCount;
+  const meanN = sumN / statCount;
+  const meanU = sumU / statCount;
+  const stdE = Math.sqrt(Math.max(0, sqE / statCount - meanE * meanE));
+  const stdN = Math.sqrt(Math.max(0, sqN / statCount - meanN * meanN));
+  const stdU = Math.sqrt(Math.max(0, sqU / statCount - meanU * meanU));
 
-  const hasTrueRef = Boolean(refOrigin);
-  const rmsE = hasTrueRef ? Math.sqrt(sqE / count) : null;
-  const rmsN = hasTrueRef ? Math.sqrt(sqN / count) : null;
-  const rmsU = hasTrueRef ? Math.sqrt(sqU / count) : null;
+  const hasTrueRef = hasDynamicEval || Boolean(refOrigin);
+  const rmsE = hasTrueRef ? Math.sqrt(sqE / statCount) : null;
+  const rmsN = hasTrueRef ? Math.sqrt(sqN / statCount) : null;
+  const rmsU = hasTrueRef ? Math.sqrt(sqU / statCount) : null;
 
   const e = rmsE ?? stdE;
   const n = rmsN ?? stdN;
@@ -188,6 +244,7 @@ export function buildBatchSummaryRows(
   results: ResultSet[],
   igsStations: StationInfo[],
   sinex: SinexCatalog | null,
+  dynamicEvals?: Record<string, EvaluateTruthResponse>,
 ): BatchSummaryRow[] {
   if (!tasks.length || !results.length) return [];
   const byId = new Map<string, ResultSet>();
@@ -203,7 +260,7 @@ export function buildBatchSummaryRows(
       igsStations,
       sinex,
     );
-    const metrics = computeResultSummary(res, matched);
+    const metrics = computeResultSummary(res, matched, dynamicEvals?.[res.id]);
     if (!metrics) continue;
     rows.push({
       taskId: task.id,

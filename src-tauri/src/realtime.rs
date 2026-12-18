@@ -30,16 +30,13 @@ const LIVE_CATCHUP_CHUNKS: usize = 8;
 
 const KEYS: &[&str] = &[
     "GNSS_PMode",
+    "GNSS_SatSYS",
+    "GNSS_ExcludedPrn",
     "GNSS_RoveSampleTime",
     "GNSS_ARMode",
     "GNSS_ATXFile",
-    "GNSS_DCBFile",
-    "GNSS_bUseDCB",
-    "GNSS_DCBMaxHoldDays",
     "GNSS_ShareEPHPath",
     "GNSS_bUsePPPAntenna",
-    "GNSS_bUsePPPRTKIono",
-    "GNSS_bUsePPPRTKTrop",
     "GNSS_bSSRCodeOSB",
     "GNSS_bRecordRTCM3",
     "GNSS_bOutputNMEA",
@@ -61,7 +58,7 @@ const KEYS: &[&str] = &[
     "GNSS_Domain",
     "GNSS_Environment",
 ];
-const ROLES: &[&str] = &["ROVE", "BASE", "PRODUCT", "BIAS", "ATMO"];
+const ROLES: &[&str] = &["ROVE", "BASE", "PRODUCT", "BIAS", "ATMO", "EPH"];
 const SUFFIXES: &[&str] = &["CasterHost", "Mountpoint", "Port", "UserID", "Password", "DataType"];
 
 fn realtime_atx(
@@ -1129,13 +1126,6 @@ impl RealtimeRuntime {
         } else {
             parent
         };
-        let (dcb, warnings) = options::dcb_overrides(&values, repo);
-        for (k, v) in dcb {
-            run_text.push_str(&format!("{k} = {v};\n"));
-        }
-        for warning in warnings {
-            run_text.push_str(&format!("# {warning}\n"));
-        }
         if let Some(atx) = realtime_atx(&values, repo, builtin_antenna)? {
             run_text.push_str(&format!("GNSS_ATXFile = {atx};\n"));
         }
@@ -1233,7 +1223,7 @@ impl RealtimeRuntime {
                 state: "running".into(),
                 solution_mode: if record_only {
                     "RECORD".into()
-                } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8")) {
+                } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("5" | "6")) {
                     "RTK".into()
                 } else if values.get("GNSS_PMode").map(String::as_str) == Some("1") {
                     "SPP".into()
@@ -1245,8 +1235,14 @@ impl RealtimeRuntime {
                 config_name,
                 product_type: if record_only {
                     "RECORD".into()
-                } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8")) {
-                    "RTK".into()
+                } else if matches!(values.get("GNSS_PMode").map(String::as_str), Some("5" | "6")) {
+                    if values.get("GNSS_PMode").map(String::as_str) == Some("5") {
+                        "RTD".into()
+                    } else {
+                        "RTK".into()
+                    }
+                } else if values.get("GNSS_PMode").map(String::as_str) == Some("1") {
+                    "SPP".into()
                 } else {
                     values.get("PRODUCT_NTRIP_Type").cloned().unwrap_or_else(|| "SSR".into())
                 },
@@ -1322,16 +1318,19 @@ fn validate(v: &BTreeMap<String, String>) -> Result<(), String> {
     options::check_solver_options(v)?;
     let mode = v.get("GNSS_PMode").map(String::as_str).unwrap_or("");
     let record_only = mode == "0";
-    let rtk = matches!(mode, "6" | "7" | "8");
+    let rtk = matches!(mode, "5" | "6");
+    if mode == "4" {
+        return Err("PPP-LEO 模式暂不支持".into());
+    }
     if !record_only && !rtk && !matches!(mode, "1" | "2" | "3") {
-        return Err("实时支持仅录制(0)、SPP(1)、PPP(2/3)及 RTK(6/7/8)".into());
+        return Err("实时支持仅录制 / SPP / PPP / PPP-RTK / RTD / RTK".into());
     }
     let kind = v.get("PRODUCT_NTRIP_Type").map(String::as_str).unwrap_or("SSR");
     if !record_only && !rtk && mode != "1" && !matches!(kind, "SSR" | "HAS" | "B2B") {
         return Err("当前 PPP 引擎支持 SSR、HAS、B2B".into());
     }
     if !record_only && !rtk && mode != "1" && matches!(kind, "HAS" | "B2B") {
-        for role in ["ROVE", "BIAS", "ATMO"] {
+        for role in ["ROVE", "BIAS", "ATMO", "EPH"] {
             if role != "ROVE" && v.get(&format!("{role}_NTRIP_Mountpoint")).is_none_or(|s| s.is_empty()) {
                 continue;
             }
@@ -1344,8 +1343,8 @@ fn validate(v: &BTreeMap<String, String>) -> Result<(), String> {
     }
     for role in ROLES {
         if !record_only
-            && ((mode == "1" && *role != "ROVE")
-                || (rtk && !["ROVE", "BASE"].contains(role))
+            && ((mode == "1" && !["ROVE", "EPH"].contains(role))
+                || (rtk && !["ROVE", "BASE", "EPH"].contains(role))
                 || (!rtk && mode != "1" && *role == "BASE"))
         {
             continue;
@@ -1354,12 +1353,16 @@ fn validate(v: &BTreeMap<String, String>) -> Result<(), String> {
         if record_only && mount.is_empty() {
             continue;
         }
-        if ["BIAS", "ATMO"].contains(role) && mount.is_empty() {
+        if ["BIAS", "ATMO", "EPH"].contains(role) && mount.is_empty() {
             continue;
         }
         let host = v.get(&format!("{role}_NTRIP_CasterHost")).filter(|s| !s.is_empty()).or_else(|| {
             if ["BIAS", "ATMO"].contains(role) {
+                v.get("PRODUCT_NTRIP_CasterHost").filter(|s| !s.is_empty())
+            } else if *role == "EPH" {
                 v.get("PRODUCT_NTRIP_CasterHost")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| v.get("ROVE_NTRIP_CasterHost").filter(|s| !s.is_empty()))
             } else {
                 None
             }
@@ -1562,12 +1565,33 @@ mod tests {
         v.extend(options::parse(
             "BASE_NTRIP_CasterHost=127.0.0.1;\nBASE_NTRIP_Port=2102;\nBASE_NTRIP_Mountpoint=base;",
         ));
-        for mode in ["6", "7", "8"] {
+        for mode in ["5", "6"] {
             v.insert("GNSS_PMode".into(), mode.into());
             assert!(validate(&v).is_ok());
         }
         v.insert("BASE_NTRIP_Port".into(), "0".into());
         assert!(validate(&v).is_err());
+    }
+    #[test]
+    fn eph_stream_slot_works_in_ppp_spp_and_rtk_with_host_inheritance() {
+        let ppp = options::parse(
+            "GNSS_PMode=2;\nROVE_NTRIP_CasterHost=127.0.0.1;\nROVE_NTRIP_Port=2101;\nROVE_NTRIP_Mountpoint=obs;\nPRODUCT_NTRIP_CasterHost=127.0.0.2;\nPRODUCT_NTRIP_Port=2101;\nPRODUCT_NTRIP_Mountpoint=ssr;\nEPH_NTRIP_Port=2101;\nEPH_NTRIP_Mountpoint=BCEP00BKG0;\nEPH_NTRIP_DataType=EPH;",
+        );
+        assert!(validate(&ppp).is_ok());
+        let extracted = extract_opt_stream_roles(&ppp);
+        let eph = extracted.iter().find(|r| r.0 == "EPH").expect("EPH role extracted");
+        assert_eq!(eph.1, "127.0.0.2");
+        assert_eq!(eph.3, "BCEP00BKG0");
+        assert_eq!(eph.6, "EPH");
+
+        let spp = options::parse(
+            "GNSS_PMode=1;\nROVE_NTRIP_CasterHost=127.0.0.3;\nROVE_NTRIP_Port=2101;\nROVE_NTRIP_Mountpoint=obs;\nEPH_NTRIP_Port=2101;\nEPH_NTRIP_Mountpoint=BCEP00BKG0;",
+        );
+        assert!(validate(&spp).is_ok());
+        let extracted_spp = extract_opt_stream_roles(&spp);
+        assert_eq!(extracted_spp.len(), 2);
+        assert_eq!(extracted_spp[1].0, "EPH");
+        assert_eq!(extracted_spp[1].1, "127.0.0.3");
     }
 }
 
@@ -1649,7 +1673,8 @@ fn validate_satellite_snapshot(value: &Value) -> Result<(), String> {
             b'C' => "BDS",
             b'E' => "GAL",
             b'R' => "GLO",
-            _ => "QZSS",
+            b'J' => "QZSS",
+            _ => return Err("无效星座前缀".into()),
         };
         if row["system"] != system || (!row["used"].is_null() && !row["used"].is_boolean()) {
             return Err("无效星座或参与状态".into());

@@ -1,42 +1,90 @@
-export const isRtkMode = (mode?: string) => ['6', '7', '8'].includes(mode ?? '');
+export const isDoubleStationMode = (mode?: string) => mode === '5' || mode === '6';
+export const isRtkMode = isDoubleStationMode;
+export const isSppMode = (mode?: string) => mode === '1';
+export const isPppMode = (mode?: string) => mode === '2' || mode === '3';
+export const isPppRtkMode = (mode?: string) => mode === '3';
 
 export type FileField = {
   key: string;
   label: string;
   hint: string;
-  group: 'observation' | 'products' | 'reference' | 'advanced';
-  mode?: 'PPP' | 'RTK';
+  group: 'observation' | 'precise' | 'replay' | 'atmo' | 'advanced';
+  mode?: 'PPP' | 'PPP-RTK' | 'DOUBLE';
   directory?: boolean;
 };
+
 export const postFileFields: FileField[] = [
-  { key: 'GNSS_RoveFile', label: '流动站观测', hint: '拖入 RINEX O 或已录制的观测流', group: 'observation' },
-  { key: 'GNSS_BaseFile', label: '基站观测', hint: '拖入基站 RINEX O 或观测流', group: 'observation', mode: 'RTK' },
-  { key: 'GNSS_NaviFile', label: '广播星历', hint: '导航 RINEX，支持混合星历', group: 'observation' },
-  { key: 'GNSS_SP3File', label: '精密轨道', hint: 'SP3 轨道文件', group: 'products', mode: 'PPP' },
-  { key: 'GNSS_CLKFile', label: '精密钟差', hint: 'CLK 钟差文件', group: 'products', mode: 'PPP' },
-  { key: 'GNSS_BIAFile', label: '精密偏差', hint: 'BIA / BSX 偏差文件', group: 'products', mode: 'PPP' },
-  { key: 'GNSS_ATXFile', label: '天线模型', hint: 'ANTEX / ATX 文件', group: 'products', mode: 'PPP' },
+  { key: 'GNSS_RoveFile', label: '流动站观测', hint: 'RINEX O 或 RTCM3 / Unicore 观测流', group: 'observation' },
   {
-    key: 'GNSS_DCBFile',
-    label: 'DCB（可选）',
-    hint: 'SSR 同频码偏差转换 · BIA / BSX；留空或不可用时自动关闭，实际使用由引擎判定',
-    group: 'products',
+    key: 'GNSS_BaseFile',
+    label: '基准站观测',
+    hint: '基站 RINEX O 或观测流（RTD / RTK 必需）',
+    group: 'observation',
+    mode: 'DOUBLE',
+  },
+  { key: 'GNSS_NaviFile', label: '广播星历', hint: 'RINEX N 混合广播星历或 RTCM3 星历流', group: 'observation' },
+  { key: 'GNSS_SP3File', label: '精密轨道 (SP3)', hint: 'SP3 轨道文件', group: 'precise', mode: 'PPP' },
+  { key: 'GNSS_CLKFile', label: '精密钟差 (CLK)', hint: 'CLK 钟差文件', group: 'precise', mode: 'PPP' },
+  {
+    key: 'GNSS_BIAFile',
+    label: '精密偏差 (BIA/OSB)',
+    hint: 'PPP-AR 模糊度固定所需 OSB 偏差文件',
+    group: 'precise',
     mode: 'PPP',
   },
-  { key: 'GNSS_RefFile', label: '参考文件', hint: '可选 REF，核对坐标框架与天线参考点', group: 'reference' },
+  {
+    key: 'GNSS_ProductFile',
+    label: '主产品回放流',
+    hint: 'SSR / HAS / B2B / MADOCA / CLAS L6 录制文件',
+    group: 'replay',
+    mode: 'PPP',
+  },
+  {
+    key: 'GNSS_BIASFile',
+    label: '独立偏差流（可选）',
+    hint: 'SSR 独立 OSB 偏差挂载点录制文件',
+    group: 'replay',
+    mode: 'PPP',
+  },
+  {
+    key: 'GNSS_PolyFile',
+    label: '区域大气 POLY 文件',
+    hint: 'PPP-RTK 精密后处理区域大气多项式文件（.poly / .txt）',
+    group: 'atmo',
+    mode: 'PPP-RTK',
+  },
+  {
+    key: 'GNSS_ATMOFile',
+    label: '实时大气回放流',
+    hint: 'PPP-RTK 仿实时回放区域大气流（如 RTCM 4073 ST12）',
+    group: 'atmo',
+    mode: 'PPP-RTK',
+  },
+  {
+    key: 'GNSS_ATXFile',
+    label: '天线改正文件 (ATX)',
+    hint: '留空自动使用引擎内置天线改正表',
+    group: 'advanced',
+    mode: 'PPP',
+  },
+  { key: 'GNSS_RefFile', label: '参考文件 (REF)', hint: '可选 REF，核对坐标框架与天线参考点', group: 'advanced' },
   {
     key: 'GNSS_FilePath',
-    label: '原输入根目录',
-    hint: '导入 OPT 使用相对路径时的输入目录',
+    label: '相对路径根目录',
+    hint: '导入 OPT 使用相对路径时的输入根目录',
     group: 'advanced',
     directory: true,
   },
-  { key: 'GNSS_ProductFile', label: '产品回放流', hint: 'SSR / B2b / HAS 录制文件', group: 'advanced', mode: 'PPP' },
-  { key: 'GNSS_BIASFile', label: '独立偏差回放流', hint: '独立 BIAS 录制文件', group: 'advanced', mode: 'PPP' },
-  { key: 'GNSS_PolyFile', label: 'POLY 大气文件', hint: '可选 POLY 文件', group: 'advanced', mode: 'PPP' },
 ];
+
 export const fieldsForMode = (mode?: string) =>
-  postFileFields.filter((f) => !f.mode || f.mode === (isRtkMode(mode) ? 'RTK' : 'PPP'));
+  postFileFields.filter((f) => {
+    if (!f.mode) return true;
+    if (f.mode === 'DOUBLE') return isDoubleStationMode(mode);
+    if (f.mode === 'PPP') return isPppMode(mode);
+    if (f.mode === 'PPP-RTK') return isPppRtkMode(mode);
+    return true;
+  });
 
 export const isOptPath = (p: string) => /\.opt$/i.test(p);
 export const isObservationPath = (p: string) => !isOptPath(p);

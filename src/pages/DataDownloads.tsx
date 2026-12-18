@@ -16,10 +16,15 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
 } from 'antd';
 import {
+  CalendarOutlined,
+  CheckOutlined,
   CloudDownloadOutlined,
+  FileSearchOutlined,
   FolderOpenOutlined,
+  GlobalOutlined,
   ReloadOutlined,
   ThunderboltOutlined,
   UploadOutlined,
@@ -234,6 +239,18 @@ function recentIsoDate(daysAgo: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+function gradeAnchorMeta(grade: string, isObs = false): { lagDays: number; label: string; lagHint: string } {
+  if (isObs) return { lagDays: 1, label: '观测日文件', lagHint: '通常延迟约 1 天' };
+  if (grade === 'ultra') return { lagDays: 1, label: '超快速 Ultra', lagHint: '通常延迟 ≤ 1 天' };
+  if (grade === 'rts') return { lagDays: 1, label: '实时归档 RTS', lagHint: '通常延迟约 1 天' };
+  if (grade === 'final') return { lagDays: 14, label: '最终产品 Final', lagHint: '通常延迟约 12–14 天' };
+  return {
+    lagDays: 2,
+    label: grade === 'best' ? '自动择优' : '快速产品 Rapid',
+    lagHint: '通常延迟约 1–2 天',
+  };
+}
+
 function formatLatLon(lat: number, lon: number, height: number): string {
   const ns = lat >= 0 ? `${lat.toFixed(2)}°N` : `${Math.abs(lat).toFixed(2)}°S`;
   const ew = lon >= 0 ? `${lon.toFixed(2)}°E` : `${Math.abs(lon).toFixed(2)}°W`;
@@ -244,8 +261,8 @@ const defaults: ProductRequest = {
   jobKind: 'prepare',
   observation: '',
   observationDate: '',
-  startDate: recentIsoDate(5),
-  endDate: recentIsoDate(4),
+  startDate: recentIsoDate(2),
+  endDate: recentIsoDate(2),
   centers: ['WHU'],
   grade: 'rapid',
   mode: 'ar',
@@ -255,7 +272,7 @@ const defaults: ProductRequest = {
   obsRate: '30s',
   preparePost: false,
   outputRoot: '',
-  downloadAntenna: true,
+  downloadAntenna: false,
   antennaPath: '',
   localRoot: '',
   switchSource: true,
@@ -298,16 +315,22 @@ const grades: Record<string, string> = {
 };
 
 const PRODUCT_TYPE_OPTIONS = [
-  { value: 'sp3', label: 'SP3 精密轨道' },
-  { value: 'clk', label: 'CLK 精密钟差' },
-  { value: 'bia', label: 'OSB 码与相位偏差' },
-  { value: 'nav', label: 'BRDC 多系统广播星历' },
-  { value: 'erp', label: 'ERP 地球自转参数' },
-];
+  { value: 'sp3', code: 'SP3', label: 'SP3 精密轨道', note: '卫星精密星历', tone: 'blue' },
+  { value: 'clk', code: 'CLK', label: 'CLK 精密钟差', note: '高频精密钟差', tone: 'cyan' },
+  { value: 'bia', code: 'OSB', label: 'OSB 码与相位偏差', note: 'PPP-AR 固定必需', tone: 'violet' },
+  { value: 'nav', code: 'BRDC', label: 'BRDC 多系统广播星历', note: '多星座导航电文', tone: 'emerald' },
+  { value: 'erp', code: 'ERP', label: 'ERP 地球自转参数', note: '可选地球定向参数', tone: 'amber' },
+] as const;
 
 const ongoing = (s: string) => ['queued', 'running'].includes(s);
 
-export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDocument[]) => void }) {
+export default function DataDownloads({
+  onPrepared,
+  onSendToCompare,
+}: {
+  onPrepared: (docs: OptDocument[]) => void;
+  onSendToCompare?: (paths: string[], label: string) => void;
+}) {
   const [options, setOptions] = useState<ProductRequest>(() => {
     const stored = readStored<Partial<ProductRequest>>('productOptions', {});
     return {
@@ -604,6 +627,56 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
     change({ stations: (options.stations ?? []).filter((id) => !removeIds.has(id)) });
   };
 
+  const todayUtc = recentIsoDate(0);
+  const productAnchor = gradeAnchorMeta(options.grade, false);
+  const obsAnchor = gradeAnchorMeta(options.grade, true);
+
+  const renderDatePresets = (isObs: boolean) => {
+    const anchor = isObs ? obsAnchor : productAnchor;
+    const presets = [
+      { key: '1d', label: '最新 1 天', span: 1 },
+      { key: '3d', label: '连续 3 天', span: 3 },
+      { key: '7d', label: '连续 7 天', span: 7 },
+    ];
+    return (
+      <div className="download-preset-group">
+        {presets.map((p) => {
+          const start = recentIsoDate(anchor.lagDays + p.span - 1);
+          const end = recentIsoDate(anchor.lagDays);
+          const active = options.startDate === start && options.endDate === end;
+          return (
+            <Tooltip
+              key={p.key}
+              title={`${start} 至 ${end} GPST（${anchor.label}${anchor.lagHint}，当前 UTC ${todayUtc}）`}
+            >
+              <button
+                type="button"
+                className={`download-preset-btn ${active ? 'is-active' : ''}`}
+                onClick={() => applyDatePreset(anchor.lagDays + p.span - 1, anchor.lagDays)}
+              >
+                {p.label}
+              </button>
+            </Tooltip>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderDateAnchorBanner = (isObs: boolean) => {
+    const anchor = isObs ? obsAnchor : productAnchor;
+    const latest = recentIsoDate(anchor.lagDays);
+    return (
+      <div className="download-date-banner">
+        <CalendarOutlined />
+        <span>
+          当前 UTC <b>{todayUtc}</b> · {anchor.label}
+          {anchor.lagHint}，快捷按钮以 <b>{latest}</b> 向前推算
+        </span>
+      </div>
+    );
+  };
+
   const applyDatePreset = (daysBackStart: number, daysBackEnd: number) => {
     change({ startDate: recentIsoDate(daysBackStart), endDate: recentIsoDate(daysBackEnd) });
   };
@@ -723,29 +796,55 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
         </div>
       )}
 
-      <div className="download-mode-bar">
-        <Segmented
-          aria-label="数据下载功能模式"
-          value={currentMode}
-          onChange={(v) => {
-            const nextKind = v as ProductJobKind;
-            const nextCenters =
-              nextKind !== 'batch_products' ? options.centers.filter((c) => c !== 'IGS') : options.centers;
-            change({ jobKind: nextKind, centers: nextCenters.length ? nextCenters : ['WHU'] });
-          }}
-          options={[
-            { value: 'prepare', label: '按观测配齐产品（生成 OPT）' },
-            { value: 'batch_products', label: '批量下载产品（按日期段）' },
-            { value: 'batch_observations', label: '批量下载观测数据（勾选测站）' },
-          ]}
-        />
-        <span className="subtle">
-          {currentMode === 'prepare'
-            ? '拖入本地观测文件，自动解析时段、下载精密产品并生成后处理配置'
-            : currentMode === 'batch_products'
-              ? '自由指定起止日期与产品类型，按 <年>/<年积日> 归档落盘'
-              : `内置全球 ${stationCatalog.stations.length} 个 IGS/MGEX 测站表，自动解压 .crx.gz 为标准 RINEX`}
-        </span>
+      <div className="download-mode-tabs" role="tablist" aria-label="数据下载功能模式">
+        {(
+          [
+            {
+              value: 'prepare',
+              label: '按观测配齐产品（生成 OPT）',
+              desc: '拖入观测文件，自动解析时段、下载配套产品并生成 1.0 OPT',
+              icon: <FileSearchOutlined />,
+              tone: 'blue',
+            },
+            {
+              value: 'batch_products',
+              label: '批量下载产品（按日期段）',
+              desc: '自由选择日期区间与产品类型，按 <年>/<年积日> 归档',
+              icon: <CloudDownloadOutlined />,
+              tone: 'cyan',
+            },
+            {
+              value: 'batch_observations',
+              label: '批量下载观测数据（勾选测站）',
+              desc: `全球 ${stationCatalog.stations.length} 个 IGS/MGEX 测站，自动解压 .crx.gz`,
+              icon: <GlobalOutlined />,
+              tone: 'violet',
+            },
+          ] as const
+        ).map((tab) => {
+          const active = currentMode === tab.value;
+          return (
+            <button
+              key={tab.value}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              className={`download-mode-card tone-${tab.tone} ${active ? 'is-active' : ''}`}
+              onClick={() => {
+                const nextKind: ProductJobKind = tab.value;
+                const nextCenters =
+                  nextKind !== 'batch_products' ? options.centers.filter((c) => c !== 'IGS') : options.centers;
+                change({ jobKind: nextKind, centers: nextCenters.length ? nextCenters : ['WHU'] });
+              }}
+            >
+              <span className="download-mode-icon">{tab.icon}</span>
+              <span className="download-mode-copy">
+                <strong>{tab.label}</strong>
+                <small>{tab.desc}</small>
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       <div className="downloads-layout">
@@ -786,7 +885,7 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                 </Checkbox>
               </Panel>
 
-              <Panel title="产品方案与天线配置">
+              <Panel title="产品方案与 1.0 OPT 配置" extra={<Tag color="cyan">IPSPOS BetaV0.632 标准模板</Tag>}>
                 <div className="download-form-grid">
                   <div>
                     <label>产品中心</label>
@@ -812,29 +911,33 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                     />
                   </div>
                   <div>
-                    <label>解算方案</label>
+                    <label>模糊度固定 (GNSS_ARMode)</label>
                     <Select
                       aria-label="产品解算方案"
                       value={options.mode}
                       options={[
-                        { value: 'ar', label: 'PPP-AR · 轨道 + 钟差 + OSB' },
-                        { value: 'float', label: 'PPP 浮点 · 轨道 + 钟差' },
+                        { value: 'ar', label: '连续固定 · PPP-AR（轨道 + 钟差 + OSB）' },
+                        { value: 'float', label: '关闭 / 浮点解 · PPP（轨道 + 钟差）' },
                       ]}
                       onChange={(v) => change({ mode: v })}
                     />
                   </div>
                   <div>
-                    <label>测站运动方式</label>
+                    <label>运动模型 (GNSS_Dynamics)</label>
                     <Select
                       aria-label="测站运动方式"
                       value={options.motion}
                       options={[
-                        { value: 'static', label: '静态 PPP' },
-                        { value: 'kinematic', label: '动态 PPP' },
+                        { value: 'static', label: '静态 (STATIC)' },
+                        { value: 'kinematic', label: '动态 (DEFAULT)' },
                       ]}
                       onChange={(v) => change({ motion: v })}
                     />
                   </div>
+                </div>
+                <div className="download-opt-note">
+                  生成的 OPT 按 FINDU 1.0 规范写入 <code>GNSS_PMode=2</code>、四维档位、<code>SYSQZS</code> 及默认{' '}
+                  <code>Log=5</code> 输出，可直接送入后处理队列。
                 </div>
                 {options.grade === 'rts' && (
                   <Alert type="info" showIcon title="实时归档当前提供 WHU 配套系列；轨道和钟差可用即生成基础配置。" />
@@ -846,21 +949,25 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                     title="GFZ 最终系列暂无配套相位 OSB 入口，通过基础检查后将生成浮点配置并明确提示。"
                   />
                 )}
-                <div style={{ marginBottom: 14 }}>
-                  <label style={{ display: 'block', marginBottom: 8, color: '#aebed2' }}>
-                    ANTEX 天线标定文件{' '}
-                    <Tag>
+                <div className="download-section-box">
+                  <div className="download-section-label">
+                    <span>ANTEX 天线标定文件 (GNSS_ATXFile)</span>
+                    <Tag
+                      color={
+                        options.antennaPath ? 'blue' : options.downloadAntenna && !options.offline ? 'cyan' : 'green'
+                      }
+                    >
                       {options.antennaPath
-                        ? '本地固定文件'
+                        ? '本地指定 ATX'
                         : options.downloadAntenna && !options.offline
-                          ? '自动匹配框架并缓存'
-                          : '仅查找本地与缓存'}
+                          ? '自动下载外部 ATX'
+                          : '留空 · 引擎内置天线表'}
                     </Tag>
-                  </label>
+                  </div>
                   <PathInput
                     field="GNSS_ATXFile"
                     label="ANTEX 天线"
-                    hint=".atx 文件（如 igs20.atx）；留空则自动匹配并复用本地缓存。"
+                    hint="留空自动使用引擎内置天线改正表；如需外部 .atx（如 igs20.atx）可手动选择或勾选下方下载。"
                     value={options.antennaPath}
                     onChange={(v) => change({ antennaPath: v })}
                   />
@@ -869,7 +976,7 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                     disabled={!!options.antennaPath || options.offline}
                     onChange={(e) => change({ downloadAntenna: e.target.checked })}
                   >
-                    未指定本地文件时，自动下载匹配参考框架的 ANTEX 天线文件
+                    额外下载匹配参考框架的外部 ANTEX (.atx) 文件（不勾选时默认使用引擎内置表）
                   </Checkbox>
                 </div>
                 {advancedSettings}
@@ -877,6 +984,7 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                   type="primary"
                   size="large"
                   block
+                  className="download-primary-cta"
                   icon={<CloudDownloadOutlined />}
                   loading={busy}
                   disabled={!desktop || !options.observation.trim() || !options.centers.length}
@@ -889,22 +997,8 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
           )}
 
           {currentMode === 'batch_products' && (
-            <Panel
-              title="按日期段批量下载精密产品与星历"
-              extra={
-                <Space size={6}>
-                  <Button size="small" onClick={() => applyDatePreset(2, 2)}>
-                    前天
-                  </Button>
-                  <Button size="small" onClick={() => applyDatePreset(5, 3)}>
-                    近 3 天
-                  </Button>
-                  <Button size="small" onClick={() => applyDatePreset(10, 4)}>
-                    近 7 天
-                  </Button>
-                </Space>
-              }
-            >
+            <Panel title="按日期段批量下载精密产品与星历" extra={renderDatePresets(false)}>
+              {renderDateAnchorBanner(false)}
               <div className="download-form-grid">
                 <div>
                   <label>开始日期 (GPST)</label>
@@ -950,22 +1044,43 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                 </div>
               </div>
 
-              <div style={{ marginBottom: 18 }}>
-                <label style={{ display: 'block', marginBottom: 10, color: '#aebed2' }}>
-                  勾选需要下载的产品类型（自动解压并校验完整性）
-                </label>
-                <Checkbox.Group
-                  className="product-type-checks"
-                  value={options.productTypes ?? ['sp3', 'clk', 'bia', 'nav']}
-                  options={PRODUCT_TYPE_OPTIONS}
-                  onChange={(vals) => change({ productTypes: vals as string[] })}
-                />
+              <div className="download-section-box">
+                <div className="download-section-label">
+                  <span>勾选需要下载的产品类型</span>
+                  <span className="subtle">自动解压并校验完整性</span>
+                </div>
+                <div className="product-type-grid" role="group" aria-label="产品类型选择">
+                  {PRODUCT_TYPE_OPTIONS.map((item) => {
+                    const selected = (options.productTypes ?? ['sp3', 'clk', 'bia', 'nav']).includes(item.value);
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        aria-pressed={selected}
+                        className={`product-type-card tone-${item.tone} ${selected ? 'is-selected' : ''}`}
+                        onClick={() => {
+                          const cur = options.productTypes ?? ['sp3', 'clk', 'bia', 'nav'];
+                          const next = selected ? cur.filter((v) => v !== item.value) : [...cur, item.value];
+                          change({ productTypes: next });
+                        }}
+                      >
+                        <div className="product-type-card-top">
+                          <span className={`product-type-badge tone-${item.tone}`}>{item.code}</span>
+                          <span className="product-type-check">{selected && <CheckOutlined />}</span>
+                        </div>
+                        <strong>{item.label}</strong>
+                        <small>{item.note}</small>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
-              <div style={{ marginBottom: 16 }}>
-                <label style={{ display: 'block', marginBottom: 8, color: '#aebed2' }}>
-                  归档保存根目录（可选，留空默认存入任务目录下 files/&lt;年&gt;/&lt;年积日&gt;/）
-                </label>
+              <div className="download-section-box">
+                <div className="download-section-label">
+                  <span>归档保存根目录（可选）</span>
+                  <span className="subtle">留空默认存入任务目录下 files/&lt;年&gt;/&lt;年积日&gt;/</span>
+                </div>
                 <Space.Compact block>
                   <Input
                     aria-label="批量产品保存目录"
@@ -982,6 +1097,7 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                 type="primary"
                 size="large"
                 block
+                className="download-primary-cta"
                 icon={<CloudDownloadOutlined />}
                 loading={busy}
                 disabled={
@@ -1002,7 +1118,8 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
             <Panel
               title="按日期段与全球测站表批量下载观测数据"
               extra={
-                <Space size={6}>
+                <Space size={6} wrap>
+                  {renderDatePresets(true)}
                   <Button
                     size="small"
                     icon={<ReloadOutlined />}
@@ -1016,6 +1133,7 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                 </Space>
               }
             >
+              {renderDateAnchorBanner(true)}
               <div className="download-form-grid">
                 <div>
                   <label>开始日期 (GPST)</label>
@@ -1250,25 +1368,25 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                       />
                     </div>
                     <div>
-                      <label>解算模式</label>
+                      <label>模糊度固定 (GNSS_ARMode)</label>
                       <Select
                         aria-label="联动解算方案"
                         value={options.mode}
                         options={[
-                          { value: 'ar', label: 'PPP-AR' },
-                          { value: 'float', label: 'PPP 浮点' },
+                          { value: 'ar', label: '连续固定 · PPP-AR' },
+                          { value: 'float', label: '关闭 / 浮点解' },
                         ]}
                         onChange={(v) => change({ mode: v })}
                       />
                     </div>
                     <div>
-                      <label>运动方式</label>
+                      <label>运动模型 (GNSS_Dynamics)</label>
                       <Select
                         aria-label="联动运动方式"
                         value={options.motion}
                         options={[
-                          { value: 'static', label: '静态 PPP' },
-                          { value: 'kinematic', label: '动态 PPP' },
+                          { value: 'static', label: '静态 (STATIC)' },
+                          { value: 'kinematic', label: '动态 (DEFAULT)' },
                         ]}
                         onChange={(v) => change({ motion: v })}
                       />
@@ -1282,6 +1400,7 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                 type="primary"
                 size="large"
                 block
+                className="download-primary-cta"
                 icon={<CloudDownloadOutlined />}
                 loading={busy}
                 disabled={!desktop || !options.startDate || !options.endDate || !(options.stations ?? []).length}
@@ -1348,7 +1467,10 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                 ];
 
                 return (
-                  <article className="product-job" key={job.id}>
+                  <article
+                    className={`product-job status-${job.status === 'ready' ? 'ready' : ongoing(job.status) ? 'running' : job.status === 'cancelled' ? 'muted' : 'warn'}`}
+                    key={job.id}
+                  >
                     <div className="product-job-heading">
                       <strong>{job.name}</strong>
                       <Tag
@@ -1516,6 +1638,21 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                           配齐产品并批量生成 OPT ({ok})
                         </Button>
                       )}
+                      {onSendToCompare &&
+                        !ongoing(job.status) &&
+                        ok > 0 &&
+                        (kind === 'batch_products' || kind === 'prepare' || Boolean(job.request?.preparePost)) && (
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              const targetDir =
+                                record.manifest?.sharedProductsRoot || record.manifest?.archiveRoot || job.directory;
+                              if (targetDir) onSendToCompare([targetDir], job.name || '下载产品目录');
+                            }}
+                          >
+                            送入产品对比
+                          </Button>
+                        )}
                       <Button size="small" onClick={() => action('open_product_folder', job.id)}>
                         打开目录
                       </Button>
@@ -1531,7 +1668,22 @@ export default function DataDownloads({ onPrepared }: { onPrepared: (docs: OptDo
                       items={[
                         {
                           key: 'details',
-                          label: `文件状态与源诊断（${ok} / ${total}）`,
+                          label: (() => {
+                            const missCnt =
+                              record.manifest?.counts?.missing ??
+                              transfers.filter((t) => t.status === 'missing' || t.status === 'authentication').length;
+                            const invCnt =
+                              record.manifest?.counts?.invalid ??
+                              transfers.filter((t) => t.status === 'invalid').length;
+                            const netCnt =
+                              record.manifest?.counts?.network ??
+                              transfers.filter((t) => t.status === 'network' || t.status === 'rate_limited').length;
+                            const extras: string[] = [];
+                            if (missCnt > 0) extras.push(`无数据 ${missCnt}`);
+                            if (invCnt > 0) extras.push(`源端无效 ${invCnt}`);
+                            if (netCnt > 0) extras.push(`网络异常 ${netCnt}`);
+                            return `文件状态与源诊断（${ok} / ${total}${extras.length ? ` · ${extras.join(' · ')}` : ''}）`;
+                          })(),
                           children: (
                             <>
                               <Table<ProductTransfer>

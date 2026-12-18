@@ -37,11 +37,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
       - run: cargo test --manifest-path src-tauri/Cargo.toml --bin findyou
-      - name: Engine and product tool regressions
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then py=resources/product-runtime/python.exe; else py=resources/product-runtime-linux/bin/python3; fi
-          "$py" -I -B tests/engine-bundle.py
       - run: pnpm desktop:package:native
       - name: Verify package
         shell: bash

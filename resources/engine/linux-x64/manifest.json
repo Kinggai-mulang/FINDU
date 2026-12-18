@@ -1,10 +1,10 @@
 {
-  "commit": "3b21352aff6bc7305fc3ea815c9fdfeab2ae662e",
-  "build_id": "3b21352aff6b-source-49582c2d58400a24",
+  "commit": "23e605a206e33047d2614d75d7e655ab7b56788f",
+  "build_id": "23e605a206e3-source-47d346f11a21d2eb",
   "source_modified": true,
-  "source_sha256": "49582c2d58400a24d2d7193db4cdff4118b38bda25e3116e97d8f6014b74ec9f",
+  "source_sha256": "47d346f11a21d2ebb25906908d4127a09d0254d9f5bdb44f2730aecfb2f2e1f5",
   "source_hash_method": "SHA-256 of sorted source relative path NUL content NUL (CMakeLists.txt and src C/C++ headers/sources)",
-  "ipspos_version": "BetaV0.628",
+  "ipspos_version": "BetaV0.636",
   "protocols": {
     "gnss_log": 5,
     "client_status": 1
@@ -14,11 +14,13 @@
     "satellite_snapshot": 3,
     "product_convert": 3,
     "realtime_engine": 1,
+    "post_surgery": 1,
+    "lab_worker": 2,
     "realtime_builtin_satellite_antenna": 1
   },
-  "built_at_utc": "2026-12-03T05:10:24.383972+00:00",
+  "built_at_utc": "2026-12-18T10:48:13.415682+00:00",
   "platform": "linux-x64",
   "configuration": "Release",
-  "solver_sha256": "12bc39e7067b0a0728f8d2d2fad268a3cf839ee2190e9fc4daec349b0256a9b3",
-  "client_sha256": "0af9eb4a24a1f8d22f6490259d4b43aa93743c00f86e8d8fab892a2aecd06f7b"
+  "solver_sha256": "2b4c63398dcf434aa09e2acd3fa7457b071f5bff62bf25dc07697f23b2c1ca1b",
+  "client_sha256": "dcc0f970183aba8dd6d9296493af6c87d6c5867584f5231a3f575a7ae53359f5"
 }

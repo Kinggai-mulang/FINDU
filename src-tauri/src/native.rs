@@ -410,17 +410,25 @@ impl NativeRuntime {
             }
         };
         options::check_post_options(&options)?;
-        let (mut overrides, dcb_warnings) = options::dcb_overrides(&options, &base);
-        for warning in &dcb_warnings {
-            self.log(id, "warn", warning.clone());
-        }
+        let mut overrides: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         let mut inputs = Vec::new();
-        let rtk = matches!(options.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8"));
+        let pmode = options.get("GNSS_PMode").map(String::as_str).unwrap_or("2");
+        let double_station = matches!(pmode, "5" | "6");
+        let spp = pmode == "1";
+        let ppp_rtk = pmode == "3";
         for key in options::FILE_KEYS {
-            if rtk && !["GNSS_RoveFile", "GNSS_BaseFile", "GNSS_NaviFile", "GNSS_RefFile"].contains(key) {
+            if spp && !["GNSS_RoveFile", "GNSS_NaviFile", "GNSS_RefFile"].contains(key) {
                 continue;
             }
-            if !rtk && *key == "GNSS_BaseFile" {
+            if double_station
+                && !["GNSS_RoveFile", "GNSS_BaseFile", "GNSS_NaviFile", "GNSS_RefFile"].contains(key)
+            {
+                continue;
+            }
+            if !double_station && *key == "GNSS_BaseFile" {
+                continue;
+            }
+            if !ppp_rtk && matches!(*key, "GNSS_PolyFile" | "GNSS_ATMOFile") {
                 continue;
             }
             if let Some(value) = options.get(*key).filter(|v| !v.is_empty()) {
@@ -438,20 +446,14 @@ impl NativeRuntime {
             }
         }
         overrides.insert("GNSS_FilePath".into(), options::engine_path(&dir)?);
+        if options.get("GNSS_bOutputULog").is_some_and(|v| v.eq_ignore_ascii_case("ON") || v == "1") {
+            if options.get("GNSS_ULogLevel").is_none_or(|s| s.trim().is_empty()) {
+                overrides.insert("GNSS_ULogLevel".into(), "INFO".into());
+            }
+            overrides.entry("GNSS_ULogFileFilter".into()).or_insert_with(String::new);
+        }
         let mut text = task.request.document.text.clone();
         text.push_str("\n# FINDYOU isolated file paths; algorithm parameters retained.\n");
-        text.push_str(&format!(
-            "# DCB: {}\n",
-            if dcb_warnings.is_empty() {
-                if overrides.get("GNSS_bUseDCB").is_some_and(|s| s == "ON") {
-                    "validated input; actual use depends on SSR corrections".into()
-                } else {
-                    "no usable DCB configured for this mode".into()
-                }
-            } else {
-                dcb_warnings.join("; ").replace(['\r', '\n'], " ")
-            }
-        ));
         for (k, v) in &overrides {
             text.push_str(&format!("{k} = {v};\n"));
         }
@@ -646,13 +648,16 @@ fn validate(request: &RunRequest) -> Result<(), String> {
     let options = options::parse(&request.document.text);
     options::check_solver_options(&options)?;
     reference_xyz(request)?;
-    if !matches!(options.get("GNSS_PMode").map(String::as_str), Some("2" | "3" | "6" | "7" | "8")) {
-        return Err("真实接入支持 PPP(2/3)及 RTK(6/7/8)模式".into());
+    if options.get("GNSS_PMode").map(String::as_str) == Some("4") {
+        return Err("PPP-LEO 模式暂不支持".into());
     }
-    if matches!(options.get("GNSS_PMode").map(String::as_str), Some("6" | "7" | "8"))
+    if !matches!(options.get("GNSS_PMode").map(String::as_str), Some("1" | "2" | "3" | "5" | "6")) {
+        return Err("后处理支持 SPP / PPP / PPP-RTK / RTD / RTK 模式".into());
+    }
+    if matches!(options.get("GNSS_PMode").map(String::as_str), Some("5" | "6"))
         && options.get("GNSS_BaseFile").is_none_or(|s| s.is_empty())
     {
-        return Err("RTK 后处理需要 GNSS_BaseFile 基站观测".into());
+        return Err("RTD / RTK 后处理需要基站观测文件（GNSS_BaseFile）".into());
     }
     let rove = options.get("GNSS_RoveFile").filter(|s| !s.is_empty()).ok_or("需要 GNSS_RoveFile")?;
     if ["opt", "list", "lst", "txt"]

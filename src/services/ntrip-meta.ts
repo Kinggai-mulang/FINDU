@@ -216,9 +216,38 @@ export function inferHubStreamKind(m: NtripMountpoint): HubStreamKind {
   return 'OBS';
 }
 
+export function inferHubStreamRoles(m: NtripMountpoint): HubStreamKind[] {
+  const roles = new Set<HubStreamKind>();
+  const contents = ssrContents(m.messages, m.details);
+  const hasAtmo = /ATMO|IONO|IONC|TROP|PPP-RTK|STEC/i.test(m.mountpoint) || m.messages.includes(4073);
+  const hasOrbClk = contents.includes('ORB') || contents.includes('CLK');
+  const hasOsb = contents.some((c) => c.endsWith('_OSB'));
+
+  if (m.kinds.includes('OBS')) roles.add('OBS');
+  if (hasOrbClk || m.kinds.includes('SSR') || /^(SSR|CLK|ORB|HAS|B2B|CLAS)/i.test(m.mountpoint)) {
+    roles.add('SSR');
+  }
+  if ((hasOsb && (!hasOrbClk || hasAtmo)) || /^(OSB|BIAS|DCB)/i.test(m.mountpoint)) {
+    roles.add('BIAS');
+  }
+  if (hasAtmo) roles.add('ATMO');
+  if (!m.kinds.includes('OBS') && (m.kinds.includes('EPH') || /^(BCEP|EPH|RTCM3EPH)/i.test(m.mountpoint))) {
+    roles.add('EPH');
+  }
+  if (roles.size === 0) roles.add(inferHubStreamKind(m));
+  const order: HubStreamKind[] = ['OBS', 'SSR', 'BIAS', 'ATMO', 'EPH'];
+  return order.filter((k) => roles.has(k));
+}
+
 export function streamPoolCategory(kind: HubStreamKind): StreamPoolCategory {
   if (kind === 'SSR' || kind === 'BIAS') return 'PRODUCT';
   if (kind === 'EPH') return 'EPH';
   if (kind === 'ATMO') return 'ATMO';
   return 'OBS';
+}
+
+export function streamPoolCategories(roles: HubStreamKind[]): StreamPoolCategory[] {
+  const cats = new Set<StreamPoolCategory>();
+  for (const r of roles) cats.add(streamPoolCategory(r));
+  return [...cats];
 }

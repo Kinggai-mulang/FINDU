@@ -16,8 +16,8 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Mutex,
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
+        mpsc, Mutex, TryLockError,
     },
     thread,
     time::{Duration, Instant},
@@ -332,10 +332,34 @@ pub struct EngineDaemon {
     worker_threads: u32,
     proc: Mutex<Option<DaemonProcess>>,
     cache: Mutex<Option<(Instant, EngineSnapshot)>>,
+    cached_pid: AtomicU32,
+    cached_port: AtomicU16,
     hub_focus: Mutex<HashSet<String>>,
     delta_focus: Mutex<HashSet<String>>,
     applied_focus: Mutex<HashSet<String>>,
     manifest_verified: AtomicBool,
+}
+
+/// Pack command lines into wire chunks <= `max_bytes` (fitting inside `EngineControl.c`'s 1024-byte recv buffer)
+/// so multiple commands execute in a single main-loop pass without Windows 15.6 ms `Sleep(10)` gaps between them.
+pub(crate) fn pack_command_batches(cmds: &[String], max_bytes: usize, max_items: usize) -> Vec<&[String]> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    while start < cmds.len() {
+        let mut bytes = 0usize;
+        let mut end = start;
+        while end < cmds.len() && (end - start) < max_items {
+            let need = cmds[end].len() + 1;
+            if end > start && bytes + need > max_bytes {
+                break;
+            }
+            bytes += need;
+            end += 1;
+        }
+        batches.push(&cmds[start..end]);
+        start = end;
+    }
+    batches
 }
 
 impl EngineDaemon {
@@ -348,6 +372,8 @@ impl EngineDaemon {
             worker_threads: workers,
             proc: Mutex::new(None),
             cache: Mutex::new(None),
+            cached_pid: AtomicU32::new(0),
+            cached_port: AtomicU16::new(0),
             hub_focus: Mutex::new(HashSet::new()),
             delta_focus: Mutex::new(HashSet::new()),
             applied_focus: Mutex::new(HashSet::new()),
@@ -364,6 +390,8 @@ impl EngineDaemon {
         if let Some(p) = guard.as_mut() {
             if p.child.try_wait().ok().flatten().is_some() {
                 *guard = None;
+                self.cached_pid.store(0, Ordering::Relaxed);
+                self.cached_port.store(0, Ordering::Relaxed);
                 return false;
             }
             return true;
@@ -372,27 +400,44 @@ impl EngineDaemon {
     }
 
     pub fn process_id(&self) -> Option<u32> {
-        let mut guard = self.proc.lock().unwrap();
-        if let Some(p) = guard.as_mut() {
-            if p.child.try_wait().ok().flatten().is_some() {
-                *guard = None;
-                return None;
+        match self.proc.try_lock() {
+            Ok(mut guard) => {
+                if let Some(p) = guard.as_mut() {
+                    if p.child.try_wait().ok().flatten().is_some() {
+                        *guard = None;
+                        self.cached_pid.store(0, Ordering::Relaxed);
+                        self.cached_port.store(0, Ordering::Relaxed);
+                        return None;
+                    }
+                    return Some(p.pid);
+                }
+                None
             }
-            return Some(p.pid);
+            Err(TryLockError::WouldBlock) => {
+                let pid = self.cached_pid.load(Ordering::Relaxed);
+                (pid > 0).then_some(pid)
+            }
+            Err(TryLockError::Poisoned(_)) => None,
         }
-        None
     }
 
     pub fn control_port(&self) -> u16 {
-        let mut guard = self.proc.lock().unwrap();
-        if let Some(p) = guard.as_mut() {
-            if p.child.try_wait().ok().flatten().is_some() {
-                *guard = None;
-                return 0;
+        match self.proc.try_lock() {
+            Ok(mut guard) => {
+                if let Some(p) = guard.as_mut() {
+                    if p.child.try_wait().ok().flatten().is_some() {
+                        *guard = None;
+                        self.cached_pid.store(0, Ordering::Relaxed);
+                        self.cached_port.store(0, Ordering::Relaxed);
+                        return 0;
+                    }
+                    return p.port;
+                }
+                0
             }
-            return p.port;
+            Err(TryLockError::WouldBlock) => self.cached_port.load(Ordering::Relaxed),
+            Err(TryLockError::Poisoned(_)) => 0,
         }
-        0
     }
 
     pub fn manifest(&self) -> Result<Value, String> {
@@ -528,6 +573,8 @@ impl EngineDaemon {
         };
 
         let conn = Self::connect_tcp(port).ok();
+        self.cached_pid.store(pid, Ordering::Relaxed);
+        self.cached_port.store(port, Ordering::Relaxed);
         *guard = Some(DaemonProcess { child, _job: job, pid, port, conn });
         Ok(guard.as_mut().unwrap())
     }
@@ -586,6 +633,124 @@ impl EngineDaemon {
         Err("与 IPSClient --engine 通信失败".into())
     }
 
+    fn send_batch_on_proc(
+        proc: &mut DaemonProcess,
+        cmds: &[String],
+    ) -> Result<Vec<Result<Value, String>>, String> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        for cmd_line in cmds {
+            if cmd_line.len() + 2 >= 4096 {
+                return Err("引擎控制命令长度超出上限".into());
+            }
+        }
+        let mut results: Vec<Result<Value, String>> = Vec::with_capacity(cmds.len());
+        let mut offset = 0usize;
+        while offset < cmds.len() {
+            let slice = &cmds[offset..];
+            let mut payload = String::with_capacity(slice.iter().map(|s| s.len() + 1).sum());
+            for c in slice {
+                payload.push_str(c);
+                payload.push('\n');
+            }
+            let mut retried = false;
+            loop {
+                if proc.conn.is_none() {
+                    proc.conn = Some(Self::connect_tcp(proc.port)?);
+                }
+                let reader = proc.conn.as_mut().unwrap();
+                let write_res =
+                    reader.get_mut().write_all(payload.as_bytes()).and_then(|_| reader.get_mut().flush());
+                if let Err(e) = write_res {
+                    proc.conn = None;
+                    if retried {
+                        return Err(format!("与 IPSClient --engine 通信失败：{e}"));
+                    }
+                    retried = true;
+                    continue;
+                }
+                let mut completed_in_pass = 0usize;
+                let mut io_err: Option<String> = None;
+                for _ in 0..slice.len() {
+                    let mut resp = String::new();
+                    match reader.read_line(&mut resp) {
+                        Ok(0) => {
+                            io_err = Some("EOF".into());
+                            break;
+                        }
+                        Ok(_) => {
+                            let parsed = serde_json::from_str::<Value>(resp.trim())
+                                .map_err(|e| format!("解析引擎响应 JSON 失败：{e}"))
+                                .and_then(|val| {
+                                    if val["ok"].as_bool() == Some(false) {
+                                        Err(val["error"].as_str().unwrap_or("引擎命令执行失败").to_string())
+                                    } else {
+                                        Ok(val)
+                                    }
+                                });
+                            results.push(parsed);
+                            completed_in_pass += 1;
+                        }
+                        Err(e) => {
+                            io_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                offset += completed_in_pass;
+                if let Some(e) = io_err {
+                    proc.conn = None;
+                    if retried {
+                        return Err(format!("与 IPSClient --engine 通信失败：{e}"));
+                    }
+                    // Retry remaining unconfirmed commands on a fresh connection.
+                    break;
+                }
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Execute a slice of engine commands using bounded TCP pipelining (`<= 960 B` per packet),
+    /// releasing the daemon lock between packets so concurrent polls and actions stay responsive.
+    pub fn command_batch(&self, cmds: &[String]) -> Result<Vec<Result<Value, String>>, String> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all = Vec::with_capacity(cmds.len());
+        for packet in pack_command_batches(cmds, 960, 8) {
+            let mut guard = self.proc.lock().unwrap();
+            let proc = self.ensure_started_locked(&mut guard)?;
+            let batch_res = Self::send_batch_on_proc(proc, packet)?;
+            all.extend(batch_res);
+        }
+        Ok(all)
+    }
+
+    pub fn command_batch_if_running(&self, cmds: &[String]) -> Result<Vec<Result<Value, String>>, String> {
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all = Vec::with_capacity(cmds.len());
+        for packet in pack_command_batches(cmds, 960, 8) {
+            let mut guard = self.proc.lock().unwrap();
+            let Some(proc) = guard.as_mut() else {
+                break;
+            };
+            if proc.child.try_wait().ok().flatten().is_some() {
+                *guard = None;
+                self.cached_pid.store(0, Ordering::Relaxed);
+                self.cached_port.store(0, Ordering::Relaxed);
+                break;
+            }
+            let batch_res = Self::send_batch_on_proc(proc, packet)?;
+            all.extend(batch_res);
+        }
+        Ok(all)
+    }
+
     pub fn command(&self, cmd_line: &str) -> Result<Value, String> {
         let mut guard = self.proc.lock().unwrap();
         let proc = self.ensure_started_locked(&mut guard)?;
@@ -599,6 +764,8 @@ impl EngineDaemon {
         };
         if proc.child.try_wait().ok().flatten().is_some() {
             *guard = None;
+            self.cached_pid.store(0, Ordering::Relaxed);
+            self.cached_port.store(0, Ordering::Relaxed);
             return Ok(None);
         }
         Self::send_on_proc(proc, cmd_line).map(Some)
@@ -626,7 +793,38 @@ impl EngineDaemon {
         self.snapshot(max_age).ok()
     }
 
-    pub fn upsert_stream(&self, spec: &EngineStreamUpsert) -> Result<EngineStreamMetrics, String> {
+    /// Non-blocking variant for 1 Hz UI polling: never queues behind an active bulk launch.
+    /// If the daemon mutex is currently held by a bulk command packet, returns the last cached snapshot.
+    pub fn snapshot_if_running_nonblocking(&self, max_age: Duration) -> Option<EngineSnapshot> {
+        if !max_age.is_zero() {
+            if let Some((at, cached)) = self.cache.lock().unwrap().as_ref() {
+                if at.elapsed() <= max_age {
+                    return Some(cached.clone());
+                }
+            }
+        }
+        match self.proc.try_lock() {
+            Ok(mut guard) => {
+                let proc = guard.as_mut()?;
+                if proc.child.try_wait().ok().flatten().is_some() {
+                    *guard = None;
+                    self.cached_pid.store(0, Ordering::Relaxed);
+                    self.cached_port.store(0, Ordering::Relaxed);
+                    return None;
+                }
+                let val = Self::send_on_proc(proc, "engine.snapshot").ok()?;
+                let snap: EngineSnapshot = serde_json::from_value(val).ok()?;
+                *self.cache.lock().unwrap() = Some((Instant::now(), snap.clone()));
+                Some(snap)
+            }
+            Err(TryLockError::WouldBlock) => {
+                self.cache.lock().unwrap().as_ref().map(|(_, cached)| cached.clone())
+            }
+            Err(TryLockError::Poisoned(_)) => None,
+        }
+    }
+
+    pub fn build_upsert_stream_cmd(spec: &EngineStreamUpsert) -> String {
         let mut parts = vec![
             "stream.upsert".to_string(),
             kv_token("id", &spec.id),
@@ -665,9 +863,41 @@ impl EngineDaemon {
         if let Some(rec) = spec.record_raw {
             parts.push(format!("record={}", if rec { 1 } else { 0 }));
         }
-        let val = self.command(&parts.join(" "))?;
+        parts.join(" ")
+    }
+
+    pub fn upsert_stream(&self, spec: &EngineStreamUpsert) -> Result<EngineStreamMetrics, String> {
+        let cmd = Self::build_upsert_stream_cmd(spec);
+        let val = self.command(&cmd)?;
         self.invalidate_cache();
         Ok(serde_json::from_value(val["stream"].clone()).unwrap_or_default())
+    }
+
+    pub fn upsert_streams_batch(
+        &self,
+        specs: &[EngineStreamUpsert],
+    ) -> Result<Vec<Result<EngineStreamMetrics, String>>, String> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cmds: Vec<String> = specs.iter().map(Self::build_upsert_stream_cmd).collect();
+        let raw = self.command_batch(&cmds)?;
+        self.invalidate_cache();
+        Ok(raw
+            .into_iter()
+            .map(|r| r.map(|val| serde_json::from_value(val["stream"].clone()).unwrap_or_default()))
+            .collect())
+    }
+
+    pub fn stop_streams_batch(&self, ids_or_endpoints: &[String]) -> Result<(), String> {
+        if ids_or_endpoints.is_empty() {
+            return Ok(());
+        }
+        let cmds: Vec<String> =
+            ids_or_endpoints.iter().map(|id| format!("stream.stop {}", quote_token(id))).collect();
+        let _ = self.command_batch_if_running(&cmds)?;
+        self.invalidate_cache();
+        Ok(())
     }
 
     pub fn start_stream(&self, id_or_endpoint: &str) -> Result<(), String> {
@@ -698,7 +928,7 @@ impl EngineDaemon {
         Ok(())
     }
 
-    pub fn upsert_app(&self, spec: &EngineAppUpsert) -> Result<EngineAppMetrics, String> {
+    pub fn build_upsert_app_cmd(spec: &EngineAppUpsert) -> Result<String, String> {
         let mut parts = vec![
             "app.upsert".to_string(),
             kv_token("id", &spec.id),
@@ -734,9 +964,43 @@ impl EngineDaemon {
         for (k, v) in &spec.overrides {
             parts.push(kv_token(k, v));
         }
-        let val = self.command(&parts.join(" "))?;
+        Ok(parts.join(" "))
+    }
+
+    pub fn upsert_app(&self, spec: &EngineAppUpsert) -> Result<EngineAppMetrics, String> {
+        let cmd = Self::build_upsert_app_cmd(spec)?;
+        let val = self.command(&cmd)?;
         self.invalidate_cache();
         Ok(serde_json::from_value(val["app"].clone()).unwrap_or_default())
+    }
+
+    pub fn upsert_apps_batch(
+        &self,
+        specs: &[EngineAppUpsert],
+    ) -> Result<Vec<Result<EngineAppMetrics, String>>, String> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cmds = Vec::with_capacity(specs.len());
+        for spec in specs {
+            cmds.push(Self::build_upsert_app_cmd(spec)?);
+        }
+        let raw = self.command_batch(&cmds)?;
+        self.invalidate_cache();
+        Ok(raw
+            .into_iter()
+            .map(|r| r.map(|val| serde_json::from_value(val["app"].clone()).unwrap_or_default()))
+            .collect())
+    }
+
+    pub fn stop_apps_batch(&self, app_ids: &[String]) -> Result<(), String> {
+        if app_ids.is_empty() {
+            return Ok(());
+        }
+        let cmds: Vec<String> = app_ids.iter().map(|id| format!("app.stop {}", quote_token(id))).collect();
+        let _ = self.command_batch_if_running(&cmds)?;
+        self.invalidate_cache();
+        Ok(())
     }
 
     pub fn pause_app(&self, app_id: &str) -> Result<(), String> {
@@ -837,6 +1101,8 @@ impl EngineDaemon {
             let _ = proc.child.wait();
         }
         *self.cache.lock().unwrap() = None;
+        self.cached_pid.store(0, Ordering::Relaxed);
+        self.cached_port.store(0, Ordering::Relaxed);
         self.applied_focus.lock().unwrap().clear();
     }
 }
@@ -983,17 +1249,22 @@ fn stream_heartbeat_entry(
     }
 }
 
-fn compute_gpst_age(ref_week: i32, ref_tow: f64, prod_tow: f64) -> Option<f64> {
+fn compute_gpst_age(ref_week: i32, ref_tow: f64, prod_week: i32, prod_tow: f64) -> Option<f64> {
     if ref_week <= 0 || !(0.0..604_800.0).contains(&ref_tow) || !(0.0..604_800.0).contains(&prod_tow) {
         return None;
     }
-    let mut dt = ref_tow - prod_tow;
-    if dt > 302_400.0 {
-        dt -= 604_800.0;
-    } else if dt < -302_400.0 {
-        dt += 604_800.0;
-    }
-    (dt.abs() <= 86_400.0).then_some((dt * 100.0).round() / 100.0)
+    let dt = if prod_week > 10 {
+        f64::from(ref_week - prod_week) * 604_800.0 + (ref_tow - prod_tow)
+    } else {
+        let mut d = ref_tow - prod_tow;
+        if d > 302_400.0 {
+            d -= 604_800.0;
+        } else if d < -302_400.0 {
+            d += 604_800.0;
+        }
+        d
+    };
+    Some((dt * 100.0).round() / 100.0)
 }
 
 /// Synthesize a `RealtimeHeartbeat` JSON snapshot (compatible with `results::product_metric` and `RealtimeMonitor`)
@@ -1027,8 +1298,9 @@ pub fn build_app_heartbeat(snap: &EngineSnapshot, app: &EngineAppMetrics) -> Val
 
     if let Some(ps) = prod_sm.filter(|s| s.last_arrival_unix > 0) {
         product_unix = Some(ps.last_arrival_unix);
-        let ssr_age = compute_gpst_age(ref_week, ref_tow, ps.ssr_tow)
+        let ssr_age = compute_gpst_age(ref_week, ref_tow, ps.week, ps.ssr_tow)
             .unwrap_or_else(|| (now_unix - ps.last_arrival_unix).max(0) as f64);
+        let ssr_fresh = (-15.0..=180.0).contains(&ssr_age);
         let p_week = if ps.week > 0 { ps.week } else { ref_week.max(1) };
         let p_tow = if ps.ssr_tow > 0.0 { ps.ssr_tow } else { ref_tow.max(0.0) };
 
@@ -1036,7 +1308,7 @@ pub fn build_app_heartbeat(snap: &EngineSnapshot, app: &EngineAppMetrics) -> Val
             "component": "orbit",
             "system": "ALL",
             "decoded": ps.ssr_orbit_sats.max(0),
-            "fresh": ps.ssr_orbit_sats.max(0),
+            "fresh": if ssr_fresh { ps.ssr_orbit_sats.max(0) } else { 0 },
             "signals": ps.ssr_orbit_sats.max(0),
             "week": p_week,
             "tow": p_tow,
@@ -1046,7 +1318,7 @@ pub fn build_app_heartbeat(snap: &EngineSnapshot, app: &EngineAppMetrics) -> Val
             "component": "clock",
             "system": "ALL",
             "decoded": ps.ssr_clock_sats.max(0),
-            "fresh": ps.ssr_clock_sats.max(0),
+            "fresh": if ssr_fresh { ps.ssr_clock_sats.max(0) } else { 0 },
             "signals": ps.ssr_clock_sats.max(0),
             "week": p_week,
             "tow": p_tow,
@@ -1054,33 +1326,35 @@ pub fn build_app_heartbeat(snap: &EngineSnapshot, app: &EngineAppMetrics) -> Val
         }));
 
         let code_src = bias_sm.filter(|b| b.ssr_code_bias_sats > 0).unwrap_or(ps);
-        let code_age = compute_gpst_age(ref_week, ref_tow, code_src.ssr_tow)
+        let code_age = compute_gpst_age(ref_week, ref_tow, code_src.week, code_src.ssr_tow)
             .unwrap_or_else(|| (now_unix - code_src.last_arrival_unix).max(0) as f64);
+        let code_fresh = (-15.0..=300.0).contains(&code_age);
         if code_src.ssr_code_bias_sats > 0 || bias_sm.is_some() {
             products.push(json!({
                 "component": "code",
                 "system": "ALL",
                 "decoded": code_src.ssr_code_bias_sats.max(0),
-                "fresh": code_src.ssr_code_bias_sats.max(0),
+                "fresh": if code_fresh { code_src.ssr_code_bias_sats.max(0) } else { 0 },
                 "signals": code_src.ssr_code_bias_sats.max(0),
-                "week": p_week,
-                "tow": p_tow,
+                "week": if code_src.week > 0 { code_src.week } else { p_week },
+                "tow": if code_src.ssr_tow > 0.0 { code_src.ssr_tow } else { p_tow },
                 "age": code_age
             }));
         }
 
         let phase_src = bias_sm.filter(|b| b.ssr_phase_bias_sats > 0).unwrap_or(ps);
-        let phase_age = compute_gpst_age(ref_week, ref_tow, phase_src.ssr_tow)
+        let phase_age = compute_gpst_age(ref_week, ref_tow, phase_src.week, phase_src.ssr_tow)
             .unwrap_or_else(|| (now_unix - phase_src.last_arrival_unix).max(0) as f64);
+        let phase_fresh = (-15.0..=300.0).contains(&phase_age);
         if phase_src.ssr_phase_bias_sats > 0 || app.armode > 0 {
             products.push(json!({
                 "component": "phase",
                 "system": "ALL",
                 "decoded": phase_src.ssr_phase_bias_sats.max(0),
-                "fresh": phase_src.ssr_phase_bias_sats.max(0),
+                "fresh": if phase_fresh { phase_src.ssr_phase_bias_sats.max(0) } else { 0 },
                 "signals": phase_src.ssr_phase_bias_sats.max(0),
-                "week": p_week,
-                "tow": p_tow,
+                "week": if phase_src.week > 0 { phase_src.week } else { p_week },
+                "tow": if phase_src.ssr_tow > 0.0 { phase_src.ssr_tow } else { p_tow },
                 "age": phase_age
             }));
         }
@@ -1173,8 +1447,13 @@ pub fn extract_opt_stream_roles(
 ) -> Vec<(String, String, u16, String, String, String, String, String, Option<String>)> {
     let mode = v.get("GNSS_PMode").map(String::as_str).unwrap_or("");
     let record_only = mode == "0";
-    let rtk = matches!(mode, "6" | "7" | "8");
+    let spp = mode == "1";
+    let rtk = matches!(mode, "5" | "6");
     let prod_type = v.get("PRODUCT_NTRIP_Type").map(String::as_str).unwrap_or("SSR");
+    let rove_host = v.get("ROVE_NTRIP_CasterHost").map(String::as_str).unwrap_or("").trim();
+    let rove_port = v.get("ROVE_NTRIP_Port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(2101);
+    let rove_user = v.get("ROVE_NTRIP_UserID").map(String::as_str).unwrap_or("").trim();
+    let rove_pass = v.get("ROVE_NTRIP_Password").map(String::as_str).unwrap_or("");
     let prod_host = v.get("PRODUCT_NTRIP_CasterHost").map(String::as_str).unwrap_or("").trim();
     let prod_port = v.get("PRODUCT_NTRIP_Port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(2101);
     let prod_user = v.get("PRODUCT_NTRIP_UserID").map(String::as_str).unwrap_or("").trim();
@@ -1189,8 +1468,12 @@ pub fn extract_opt_stream_roles(
     let global_rm = parse_rm(v.get("NTRIP_RequestMode"));
 
     let mut out = Vec::new();
-    for role in ["ROVE", "BASE", "PRODUCT", "BIAS", "ATMO"] {
-        if !record_only && ((rtk && !["ROVE", "BASE"].contains(&role)) || (!rtk && role == "BASE")) {
+    for role in ["ROVE", "BASE", "PRODUCT", "BIAS", "ATMO", "EPH"] {
+        if !record_only
+            && ((spp && !["ROVE", "EPH"].contains(&role))
+                || (rtk && !["ROVE", "BASE", "EPH"].contains(&role))
+                || (!spp && !rtk && role == "BASE"))
+        {
             continue;
         }
         let mount = v
@@ -1202,8 +1485,14 @@ pub fn extract_opt_stream_roles(
         if mount.is_empty() {
             continue;
         }
+        let (fb_host, fb_port, fb_user, fb_pass) = if role == "EPH" && prod_host.is_empty() {
+            (rove_host, rove_port, rove_user, rove_pass)
+        } else {
+            (prod_host, prod_port, prod_user, prod_pass)
+        };
+        let inherits = matches!(role, "BIAS" | "ATMO" | "EPH");
         let raw_host = v.get(&format!("{role}_NTRIP_CasterHost")).map(String::as_str).unwrap_or("").trim();
-        let host = if raw_host.is_empty() && matches!(role, "BIAS" | "ATMO") { prod_host } else { raw_host };
+        let host = if raw_host.is_empty() && inherits { fb_host } else { raw_host };
         if host.is_empty() {
             continue;
         }
@@ -1211,15 +1500,15 @@ pub fn extract_opt_stream_roles(
             .get(&format!("{role}_NTRIP_Port"))
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|p| *p > 0)
-            .unwrap_or(if matches!(role, "BIAS" | "ATMO") { prod_port } else { 2101 });
+            .unwrap_or(if inherits { fb_port } else { 2101 });
 
         let raw_user = v.get(&format!("{role}_NTRIP_UserID")).map(String::as_str).unwrap_or("").trim();
         let raw_pass = v.get(&format!("{role}_NTRIP_Password")).map(String::as_str).unwrap_or("");
         let (user, pass) = if raw_user.is_empty()
-            && matches!(role, "BIAS" | "ATMO")
-            && (raw_host.is_empty() || raw_host.eq_ignore_ascii_case(prod_host))
+            && inherits
+            && (raw_host.is_empty() || raw_host.eq_ignore_ascii_case(fb_host))
         {
-            (prod_user.to_string(), prod_pass.to_string())
+            (fb_user.to_string(), fb_pass.to_string())
         } else {
             (raw_user.to_string(), raw_pass.to_string())
         };
@@ -1228,19 +1517,20 @@ pub fn extract_opt_stream_roles(
             "ROVE" | "BASE" => "OBS|EPH".into(),
             "BIAS" => "CODE_OSB|PHASE_OSB".into(),
             "ATMO" => "TROP|ION".into(),
+            "EPH" => "EPH".into(),
             _ => "ORB|CLK|CODE_OSB|PHASE_OSB|EPH".into(),
         });
         let fmt = match role {
             "ROVE" | "BASE" => {
-                let f = v.get(&format!("{role}_NTRIP_Format")).map(String::as_str).unwrap_or("");
-                if f.eq_ignore_ascii_case("UNICORE") {
-                    "UNICORE".into()
+                let f = v.get(&format!("{role}_NTRIP_Format")).map(String::as_str).unwrap_or("").trim();
+                if f.is_empty() {
+                    "AUTO".into()
                 } else {
-                    "RTCM3".into()
+                    f.to_ascii_uppercase()
                 }
             }
             "PRODUCT" if matches!(prod_type, "HAS" | "B2B") => prod_type.to_string(),
-            _ => "RTCM3".into(),
+            _ => "AUTO".into(),
         };
         let req_mode = parse_rm(v.get(&format!("{role}_NTRIP_RequestMode"))).or_else(|| global_rm.clone());
         out.push((
@@ -1350,5 +1640,92 @@ mod tests {
         let stale_products = hb_stale["products"].as_array().unwrap();
         assert_eq!(stale_products.iter().find(|p| p["component"] == "iono").unwrap()["fresh"], 0);
         assert_eq!(stale_products.iter().find(|p| p["component"] == "trop").unwrap()["fresh"], 0);
+    }
+
+    #[test]
+    fn opt_role_stream_format_defaults_to_auto_and_preserves_explicit_masks() {
+        let mut rtk = std::collections::BTreeMap::new();
+        rtk.insert("GNSS_PMode".into(), "6".into());
+        rtk.insert("ROVE_NTRIP_CasterHost".into(), "127.0.0.1".into());
+        rtk.insert("ROVE_NTRIP_Port".into(), "2101".into());
+        rtk.insert("ROVE_NTRIP_Mountpoint".into(), "WHU_UBX_X20".into());
+        rtk.insert("BASE_NTRIP_CasterHost".into(), "127.0.0.1".into());
+        rtk.insert("BASE_NTRIP_Port".into(), "2101".into());
+        rtk.insert("BASE_NTRIP_Mountpoint".into(), "BASE1".into());
+        rtk.insert("BASE_NTRIP_Format".into(), "RTCM3|UBX".into());
+
+        let rtk_roles = extract_opt_stream_roles(&rtk);
+        let rtk_fmt = |r: &str| rtk_roles.iter().find(|item| item.0 == r).unwrap().7.clone();
+        assert_eq!(rtk_fmt("ROVE"), "AUTO");
+        assert_eq!(rtk_fmt("BASE"), "RTCM3|UBX");
+
+        let mut ppp = std::collections::BTreeMap::new();
+        ppp.insert("GNSS_PMode".into(), "2".into());
+        ppp.insert("ROVE_NTRIP_CasterHost".into(), "127.0.0.1".into());
+        ppp.insert("ROVE_NTRIP_Port".into(), "2101".into());
+        ppp.insert("ROVE_NTRIP_Mountpoint".into(), "WHU_UBX_X20".into());
+        ppp.insert("PRODUCT_NTRIP_CasterHost".into(), "127.0.0.1".into());
+        ppp.insert("PRODUCT_NTRIP_Port".into(), "2101".into());
+        ppp.insert("PRODUCT_NTRIP_Mountpoint".into(), "SSRC00".into());
+        ppp.insert("PRODUCT_NTRIP_Type".into(), "SSR".into());
+
+        let ppp_roles = extract_opt_stream_roles(&ppp);
+        let ppp_fmt = |r: &str| ppp_roles.iter().find(|item| item.0 == r).unwrap().7.clone();
+        assert_eq!(ppp_fmt("ROVE"), "AUTO");
+        assert_eq!(ppp_fmt("PRODUCT"), "AUTO");
+    }
+
+    #[test]
+    fn flags_week_mismatched_ssr_as_stale_instead_of_fresh() {
+        let mut prod = EngineStreamMetrics::default();
+        prod.id = "stm-prod".into();
+        prod.endpoint = "139.9.162.148:2102/SSRC00CHC1".into();
+        prod.state = "STREAMING".into();
+        prod.week = 2449;
+        prod.ssr_tow = 360_000.0;
+        prod.ssr_orbit_sats = 96;
+        prod.ssr_clock_sats = 96;
+        prod.last_arrival_unix = 1_796_273_800;
+
+        let mut app = EngineAppMetrics::default();
+        app.id = "inst-ok".into();
+        app.product_stream = prod.endpoint.clone();
+        app.week = 2449;
+        app.tow = 360_005.0;
+
+        let snap =
+            EngineSnapshot { streams: vec![prod.clone()], apps: vec![app.clone()], ..Default::default() };
+        let hb_ok = build_app_heartbeat(&snap, &app);
+        let orb_ok =
+            hb_ok["products"].as_array().unwrap().iter().find(|p| p["component"] == "orbit").unwrap();
+        assert_eq!(orb_ok["fresh"], 96);
+        assert_eq!(orb_ok["age"], 5.0);
+
+        let mut bad_app = app;
+        bad_app.week = 2450; // +1 week offset -> +604805 s age, must not report fresh
+        let hb_bad = build_app_heartbeat(&snap, &bad_app);
+        let orb_bad =
+            hb_bad["products"].as_array().unwrap().iter().find(|p| p["component"] == "orbit").unwrap();
+        assert_eq!(orb_bad["decoded"], 96);
+        assert_eq!(orb_bad["fresh"], 0);
+        assert_eq!(orb_bad["age"], 604_805.0);
+    }
+
+    #[test]
+    fn packs_command_batches_within_recv_chunk_budget() {
+        let cmds: Vec<String> =
+            (0..10).map(|i| format!("stream.upsert id=\"s{i}\" {}", "x".repeat(290))).collect();
+        let batches = pack_command_batches(&cmds, 960, 8);
+        assert_eq!(batches.len(), 4);
+        for b in &batches {
+            let total_bytes: usize = b.iter().map(|s| s.len() + 1).sum();
+            assert!(total_bytes <= 960);
+        }
+        // Oversized single command still emits as a 1-element packet instead of hanging.
+        let huge = vec!["a".repeat(1200), "b".repeat(100)];
+        let huge_batches = pack_command_batches(&huge, 960, 8);
+        assert_eq!(huge_batches.len(), 2);
+        assert_eq!(huge_batches[0].len(), 1);
+        assert_eq!(huge_batches[1].len(), 1);
     }
 }

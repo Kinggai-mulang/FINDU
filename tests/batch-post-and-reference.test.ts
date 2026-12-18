@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { ResultSet, Task } from '../contracts';
+import type { EvaluateTruthResponse, ResultSet, Task } from '../contracts';
 import type { StationInfo } from '../contracts/products';
 import { batchSummaryCsv, buildBatchSummaryRows } from '../src/services/batch-summary';
 import { parseOpt, syncBatchOptSwitches } from '../src/services/options';
@@ -63,38 +63,46 @@ describe('station reference matching, batch OPT switch sync, and batch summary m
     expect(matchStationReference(['ROVE_TEST_20261128.rtcm3', 'POST_SOLN'], SAMPLE_STATIONS, SAMPLE_SINEX)).toBeNull();
   });
 
-  it('syncs core solver & output switches across OPTs without touching per-station paths', () => {
+  it('syncs core solver, tier & output switches across OPTs without touching per-station paths', () => {
     const sourceOpt = [
-      'GNSS_PMode = 2;',
-      'GNSS_ARMode = 0;',
-      'GNSS_bUsePPPRTKIono = ON;',
-      'GNSS_bUsePPPRTKTrop = ON;',
+      'GNSS_PMode = 3;',
+      'GNSS_SatSYS = SYSGPS|SYSGAL|SYSBDS|SYSQZS;',
+      'GNSS_ARMode = 2;',
+      'GNSS_ObsQuality = SURVEY;',
+      'GNSS_Dynamics = STATIC;',
+      'GNSS_Domain = LAND;',
+      'GNSS_Environment = OPEN;',
       'GNSS_bOutputNMEA = OFF;',
       'GNSS_bOutputLOG = ON;',
+      'GNSS_bOutputULog = ON;',
       'GNSS_RoveFile = D:/obs/WUH200CHN.rnx;',
       'GNSS_RoveSampleTime = 30;',
     ].join('\n');
 
     const targetOpt = [
-      'GNSS_PMode = 3;',
-      'GNSS_ARMode = 2;',
-      'GNSS_bUsePPPRTKIono = OFF;',
-      'GNSS_bUsePPPRTKTrop = OFF;',
+      'GNSS_PMode = 2;',
+      'GNSS_SatSYS = SYSGPS;',
+      'GNSS_ARMode = 0;',
+      'GNSS_ObsQuality = DEFAULT;',
+      'GNSS_Dynamics = DEFAULT;',
       'GNSS_bOutputNMEA = ON;',
       'GNSS_bOutputLOG = ON;',
+      'GNSS_bOutputULog = OFF;',
       'GNSS_RoveFile = D:/obs/ABMF00GLP.rnx;',
       'GNSS_RoveSampleTime = 1;',
       'GNSS_SP3File = D:/products/orbit.sp3;',
     ].join('\n');
 
     const synced = parseOpt(syncBatchOptSwitches(targetOpt, sourceOpt));
-    expect(synced.GNSS_PMode).toBe('2');
-    expect(synced.GNSS_ARMode).toBe('0');
-    expect(synced.GNSS_bUsePPPRTKIono).toBe('ON');
-    expect(synced.GNSS_PPPRTKIonoWeight).toBe('4');
-    expect(synced.GNSS_bUsePPPOSB).toBe('ON');
-    expect(synced.GNSS_bUsePPPRTKTrop).toBe('ON');
+    expect(synced.GNSS_PMode).toBe('3');
+    expect(synced.GNSS_SatSYS).toBe('SYSGPS|SYSGAL|SYSBDS|SYSQZS');
+    expect(synced.GNSS_ARMode).toBe('2');
+    expect(synced.GNSS_ObsQuality).toBe('SURVEY');
+    expect(synced.GNSS_Dynamics).toBe('STATIC');
+    expect(synced.GNSS_Domain).toBe('LAND');
+    expect(synced.GNSS_Environment).toBe('OPEN');
     expect(synced.GNSS_bOutputNMEA).toBe('OFF');
+    expect(synced.GNSS_bOutputULog).toBe('ON');
     // Station-specific paths & interval remain strictly untouched
     expect(synced.GNSS_RoveFile).toBe('D:/obs/ABMF00GLP.rnx');
     expect(synced.GNSS_RoveSampleTime).toBe('1');
@@ -173,5 +181,109 @@ describe('station reference matching, batch OPT switch sync, and batch summary m
     expect(csv).toContain('01_WUH200CHN_WHU_RAPID');
     expect(csv).toContain('SINEX 真值');
     expect(csv).toContain('关注');
+  });
+
+  it('uses per-epoch dynamic reference truth RMS instead of kinematic trajectory STD', () => {
+    const [rx, ry, rz] = SAMPLE_SINEX.stations.WUH2.xyz;
+    // Simulate a 4 km kinematic car drive whose raw ENU spans thousands of metres,
+    // while dynamic truth errors are ~2-3 cm with one unmatched epoch (status = 0).
+    const kinematicResult: ResultSet = {
+      id: 'kin1',
+      name: 'ROVE_20261012_01_PBOX_01',
+      station: 'ROVE_20261012_01_PBOX_01',
+      source: 'ipspos',
+      solutionMode: 'RTK',
+      referenceKind: 'first-valid',
+      referenceXyz: [rx, ry, rz],
+      totalRows: 5,
+      analysisConfig: { GNSS_ARMode: '2' },
+      config: {
+        schemaVersion: 1,
+        name: 'ROVE_20261012_01_PBOX_01',
+        mode: 'RTK',
+        systems: ['GPS', 'BDS', 'GAL'],
+        elevationDeg: 10,
+        intervalSec: 1,
+        productPath: '',
+      },
+      epochs: [0, 1, 2, 3, 4].map((i) => ({
+        time: new Date(Date.parse('2026-10-12T08:52:54Z') + i * 1000).toISOString(),
+        e: i * 1000,
+        n: i * 400,
+        u: i * 2,
+        x: rx + i * 1000,
+        y: ry + i * 400,
+        z: rz + i * 2,
+        satellites: 22,
+        solution: i === 0 ? 'FLOAT' : 'FIX',
+      })),
+    };
+    const task: Task = {
+      id: 'tk-kin',
+      name: '01_manual_kin',
+      status: 'succeeded',
+      progress: 100,
+      createdAt: '',
+      resultId: 'kin1',
+      request: { input: '', outputDir: '', config: kinematicResult.config },
+    };
+    const dynEval: EvaluateTruthResponse = {
+      summary: {
+        id: 'truth-1',
+        path: 'D:/ref/PBOX_01.ref',
+        name: 'PBOX_01.ref',
+        format: 'hw_trj',
+        epochCount: 5,
+        skippedLines: 0,
+        rateHz: 1,
+        hasVelocity: true,
+        hasQuality: true,
+        hasSigma: true,
+        leverArmApplied: true,
+        leverArmRfu: [0, 0.3, 0],
+        leverArmSource: 'header',
+        fixedCount: 5,
+        qualityCounts: { FIXED: 5 },
+        startWeek: 2440,
+        startTow: 118374,
+        endWeek: 2440,
+        endTow: 118378,
+        startUtc: '2026-10-12T08:52:54Z',
+        endUtc: '2026-10-12T08:52:58Z',
+        warnings: [],
+      },
+      e: [0.03, 0.01, -0.01, 0.02, Number.NaN],
+      n: [-0.04, 0.02, -0.02, 0.01, Number.NaN],
+      u: [0.05, -0.03, 0.03, -0.02, Number.NaN],
+      status: [1, 1, 1, 1, 0],
+      stats: {
+        totalEpochs: 5,
+        exactMatched: 4,
+        interpolatedHermite: 0,
+        interpolatedLinear: 0,
+        unmatched: 1,
+        coveragePct: 80,
+        truthRateHz: 1,
+        roverRateHz: 1,
+        suspectedLeapSecOffset: null,
+        truthEpochCount: 5,
+        filteredTruthCount: 0,
+      },
+    };
+
+    const rowsWithoutTruth = buildBatchSummaryRows([task], [kinematicResult], SAMPLE_STATIONS, null);
+    expect(rowsWithoutTruth[0].metricKind).toBe('STD');
+    expect(rowsWithoutTruth[0].horizontal).toBeGreaterThan(1000);
+
+    const rowsWithTruth = buildBatchSummaryRows([task], [kinematicResult], SAMPLE_STATIONS, null, { kin1: dynEval });
+    expect(rowsWithTruth).toHaveLength(1);
+    expect(rowsWithTruth[0].metricKind).toBe('RMS');
+    expect(rowsWithTruth[0].refLabel).toBe('动态真值 · PBOX_01.ref');
+    expect(rowsWithTruth[0].e).toBeCloseTo(Math.sqrt((0.03 ** 2 + 0.01 ** 2 + 0.01 ** 2 + 0.02 ** 2) / 4), 5);
+    expect(rowsWithTruth[0].n).toBeCloseTo(Math.sqrt((0.04 ** 2 + 0.02 ** 2 + 0.02 ** 2 + 0.01 ** 2) / 4), 5);
+    expect(rowsWithTruth[0].u).toBeCloseTo(Math.sqrt((0.05 ** 2 + 0.03 ** 2 + 0.03 ** 2 + 0.02 ** 2) / 4), 5);
+    expect(rowsWithTruth[0].horizontal).toBeLessThan(0.05);
+    expect(rowsWithTruth[0].fixedRatePct).toBeCloseTo(80);
+    expect(rowsWithTruth[0].ttffSec).toBe(1);
   });
 });

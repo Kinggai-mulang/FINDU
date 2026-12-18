@@ -77,10 +77,13 @@ export function InputEditor({
       return info && info.source !== 'ssr' && onlyConvertedOrbits ? { ...next, orbitSource: info.source } : next;
     });
     const compressed = rejected.filter((p) => classifyInputPath(p) === 'compressed');
-    if (compressed.length) message.warning(`${compressed.map(fileName).join('、')} 是压缩文件，请先解压再添加`);
+    if (compressed.length)
+      message.warning(
+        `${compressed.map(fileName).join('、')} 是旧版 .Z 压缩文件，请先解压再添加（.gz 已支持直接导入）`,
+      );
     else if (rejected.length === paths.length && rejected.length)
       message.warning(
-        `无法识别 ${rejected.map(fileName).slice(0, 4).join('、')}：需要 .BIA / .BSX 偏差、.sp3 轨道或 .clk 钟差文件`,
+        `无法识别 ${rejected.map(fileName).slice(0, 4).join('、')}：需要 .BIA / .BSX 偏差、.sp3 轨道或 .clk 钟差文件（支持 .gz）`,
       );
     else if (rejected.length) message.info(`已忽略 ${rejected.length} 个不相关的文件`);
   };
@@ -202,8 +205,8 @@ export function InputEditor({
               multiple: true,
               filters: [
                 {
-                  name: 'BIA / SP3 / CLK',
-                  extensions: ['bia', 'BIA', 'bsx', 'BSX', 'sp3', 'SP3', 'clk', 'CLK'],
+                  name: 'BIA / SP3 / CLK（支持 .gz）',
+                  extensions: ['bia', 'BIA', 'bsx', 'BSX', 'sp3', 'SP3', 'clk', 'CLK', 'gz', 'GZ'],
                 },
               ],
             });

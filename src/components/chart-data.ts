@@ -14,26 +14,27 @@ export const solutionGroups = [
 export function solutionColor(solution: Solution) {
   return solutionGroups.find((g) => (g.states as readonly string[]).includes(solution))?.color ?? '#8290a5';
 }
-/** Include the incoming segment at transitions; isolated states remain visible as points. */
+/** Only include epochs whose own solution belongs to `states`; never bridge from an adjacent different state. */
 export function coloredData(epochs: Epoch[], states: readonly string[], values: (e: Epoch) => number[]) {
-  return epochs.map((e, i) =>
-    states.includes(e.solution) || (i + 1 < epochs.length && states.includes(epochs[i + 1].solution))
+  return epochs.map((e) =>
+    states.includes(e.solution)
       ? [...values(e), e.solution, e.time]
       : [...values(e).map(() => null), e.solution, e.time],
   );
 }
 export function equalExtent(epochs: Epoch[], width: number, height: number) {
-  if (!epochs.length) return { minX: -1, maxX: 1, minY: -1, maxY: 1 };
   let minX = Infinity,
     maxX = -Infinity,
     minY = Infinity,
     maxY = -Infinity;
   for (const e of epochs) {
+    if (!Number.isFinite(e.e) || !Number.isFinite(e.n)) continue;
     minX = Math.min(minX, e.e);
     maxX = Math.max(maxX, e.e);
     minY = Math.min(minY, e.n);
     maxY = Math.max(maxY, e.n);
   }
+  if (!Number.isFinite(minX)) return { minX: -1, maxX: 1, minY: -1, maxY: 1 };
   const cx = (minX + maxX) / 2,
     cy = (minY + maxY) / 2;
   const unit =

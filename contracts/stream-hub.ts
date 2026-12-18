@@ -2,13 +2,14 @@
  * Shared contracts for the BNC-style 500-station Stream & Solver Hub (`stream_hub.rs`).
  * Credentials never appear in snapshot payloads; `hasPassword` indicates a stored secret.
  */
-import type { NtripMountpoint } from './index';
+import type { DomainTier, DynamicsTier, EnvironmentTier, NtripMountpoint, ObsQualityTier } from './index';
 
 export type HubStreamKind = 'OBS' | 'SSR' | 'EPH' | 'BIAS' | 'ATMO';
-export type HubStreamFormat = 'RTCM3' | 'UNICORE' | 'RAW';
+/** Wire framing protocol hint; IPSPOS BetaV0.631+ auto-detects RTCM3/Unicore/UBX/SBF under AUTO. */
+export type HubStreamFormat = 'AUTO' | 'RTCM3' | 'UNICORE' | 'RAW';
 export type HubProductType = 'SSR' | 'HAS' | 'B2B';
 export type HubRequestMode = 'V1' | 'V2';
-export type HubSolverMode = 'PPP' | 'PPP-AR' | 'PPP-RTK' | 'RTK' | 'SPP';
+export type HubSolverMode = 'SPP' | 'PPP' | 'PPP-AR' | 'PPP-RTK' | 'PPP-LEO' | 'RTD' | 'RTK';
 export type HubStorageLevel = 0 | 1 | 2;
 
 export interface NtripAccountInput {
@@ -45,6 +46,8 @@ export interface HubStreamInput {
   id?: string;
   name: string;
   kind: HubStreamKind;
+  /** Multi-role capability tags (e.g. `['BIAS', 'ATMO']` for PLANET, `['OBS', 'SSR']` for UBX). */
+  roles?: HubStreamKind[];
   casterHost: string;
   casterPort: number;
   mountpoint: string;
@@ -70,6 +73,8 @@ export interface HubStreamView {
   id: string;
   name: string;
   kind: HubStreamKind;
+  /** Effective capability tags for this stream; always contains at least `kind`. */
+  roles: HubStreamKind[];
   casterHost: string;
   casterPort: number;
   mountpoint: string;
@@ -107,14 +112,29 @@ export interface HubStreamView {
 
 export interface HubSolverProfile {
   mode: HubSolverMode;
+  arMode?: string;
   motion: 'kinematic' | 'static';
+  obsQuality?: ObsQualityTier;
+  dynamics?: DynamicsTier;
+  domain?: DomainTier;
+  environment?: EnvironmentTier;
   systems: string;
   elevMaskDeg: number;
   sampleIntervalSec: number;
   ssrCodeOsb: boolean;
   baseOptPath?: string | null;
   atxFilePath?: string | null;
-  dcbFilePath?: string | null;
+}
+
+export interface HubBatchHistoryItem {
+  groupId: string;
+  instanceId: string;
+  label?: string;
+}
+
+export interface HubBatchHistoryResult {
+  paths: string[];
+  skipped: string[];
 }
 
 export interface HubInstanceInput {
@@ -236,6 +256,10 @@ export interface StreamHubTotals {
   runningInstances: number;
   fixedInstances: number;
   floatInstances: number;
+  warnInstances: number;
+  errorInstances: number;
+  startingInstances: number;
+  noneInstances: number;
   sppInstances: number;
   loopbackPort: number;
 }
@@ -277,6 +301,8 @@ export interface HubHistoryLogEntry {
   instanceId: string;
   station: string;
   label: string;
+  mode?: string;
+  productLabel?: string;
   sizeBytes: number;
   modifiedUnix: number;
 }
@@ -305,6 +331,37 @@ export interface HubStorageMaintenanceResult {
   deletedBytes: number;
 }
 
+export interface HubBulkLaunchView {
+  active: boolean;
+  jobId: number;
+  label: string;
+  phase: 'preparing' | 'solvers' | 'streams' | 'done' | 'cancelled' | 'error' | string;
+  solversDone: number;
+  solversTotal: number;
+  solversSkipped: number;
+  streamsDone: number;
+  streamsTotal: number;
+  streamsSkipped: number;
+  elapsedMs: number;
+  message?: string | null;
+  error?: string | null;
+}
+
+export interface HubBulkLaunchRequest {
+  label?: string;
+  mode: 'all_groups' | 'group' | 'instances' | 'streams_only';
+  groupId?: string | null;
+  instanceIds?: string[];
+  streamIds?: string[];
+}
+
+export interface HubBulkLaunchStartResult {
+  accepted: boolean;
+  alreadyRunning: boolean;
+  jobId: number;
+  message: string;
+}
+
 export interface StreamHubSnapshot {
   updatedAt: string;
   retentionDays: number;
@@ -314,6 +371,7 @@ export interface StreamHubSnapshot {
   focusedInstanceIds: string[];
   totals: StreamHubTotals;
   system?: HubSystemTelemetry;
+  bulkLaunch?: HubBulkLaunchView | null;
   accounts: NtripAccountView[];
   streams: HubStreamView[];
   groups: HubGroupView[];

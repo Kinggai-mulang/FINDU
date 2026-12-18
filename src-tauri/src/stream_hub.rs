@@ -12,7 +12,8 @@
 use crate::{
     engine_daemon::{
         canonical_endpoint, classify_stream_health, extract_opt_stream_roles, parse_observed_types,
-        split_canonical_endpoint, EngineAppUpsert, EngineDaemon, EngineStreamUpsert, StoppedStreamPromptItem,
+        split_canonical_endpoint, EngineAppMetrics, EngineAppUpsert, EngineDaemon, EngineStreamMetrics,
+        EngineStreamUpsert, StoppedStreamPromptItem,
     },
     live_hub::LiveHub,
     native::capacity::LIMITS,
@@ -214,15 +215,11 @@ pub struct NtripAccountView {
 }
 
 fn default_stream_format() -> String {
-    "RTCM3".into()
+    "AUTO".into()
 }
 
-fn normalize_stream_format(raw: Option<&str>) -> String {
-    match raw.map(str::trim).unwrap_or("").to_ascii_uppercase().as_str() {
-        "UNICORE" => "UNICORE".into(),
-        "RAW" => "RAW".into(),
-        _ => "RTCM3".into(),
-    }
+fn normalize_stream_format(_raw: Option<&str>) -> String {
+    "AUTO".into()
 }
 
 fn normalize_request_mode(raw: Option<&str>) -> Option<String> {
@@ -239,6 +236,8 @@ pub struct HubStreamInput {
     pub id: Option<String>,
     pub name: String,
     pub kind: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
     pub caster_host: String,
     pub caster_port: u16,
     pub mountpoint: String,
@@ -250,6 +249,8 @@ pub struct HubStreamInput {
     pub nmea: Option<bool>,
     #[serde(default)]
     pub details: Option<String>,
+    /// Retained for IPC payload compatibility; connectivity probe auto-detects wire protocols.
+    #[allow(dead_code)]
     #[serde(default)]
     pub format: Option<String>,
     pub data_type: String,
@@ -272,12 +273,14 @@ pub struct HubStreamInput {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredStream {
     id: String,
     name: String,
     kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roles: Vec<String>,
     caster_host: String,
     caster_port: u16,
     mountpoint: String,
@@ -347,6 +350,7 @@ pub struct HubStreamView {
     pub id: String,
     pub name: String,
     pub kind: String,
+    pub roles: Vec<String>,
     pub caster_host: String,
     pub caster_port: u16,
     pub mountpoint: String,
@@ -391,11 +395,110 @@ pub struct OpenHubPathResult {
     pub found_file: bool,
 }
 
+fn default_tier_str() -> String {
+    "DEFAULT".into()
+}
+
+fn normalize_tier(raw: &str, allowed: &[&str]) -> &'static str {
+    let up = raw.trim().to_ascii_uppercase();
+    for a in allowed {
+        if *a == up {
+            return match *a {
+                "SURVEY" => "SURVEY",
+                "NAVIGATION" => "NAVIGATION",
+                "HANDHELD" => "HANDHELD",
+                "STATIC" => "STATIC",
+                "SMOOTH" => "SMOOTH",
+                "VEHICLE" => "VEHICLE",
+                "AGILE" => "AGILE",
+                "LAND" => "LAND",
+                "AIR" => "AIR",
+                "OPEN" => "OPEN",
+                "OBSTRUCTED" => "OBSTRUCTED",
+                _ => "DEFAULT",
+            };
+        }
+    }
+    "DEFAULT"
+}
+
+fn sanitize_dir_token(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut last_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+            last_sep = false;
+        } else if !last_sep && !out.is_empty() {
+            out.push('_');
+            last_sep = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn instance_dir_tag(inst_id: &str) -> String {
+    let stripped = inst_id.strip_prefix("inst-").unwrap_or(inst_id);
+    if !stripped.is_empty() && stripped.len() <= 10 && stripped.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return stripped.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(inst_id.as_bytes());
+    format!("{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3])
+}
+
+fn readable_instance_dir_name(station: &str, label: &str, inst_id: &str) -> String {
+    let st = sanitize_dir_token(station, 24);
+    let lb = sanitize_dir_token(label, 40);
+    let tag = instance_dir_tag(inst_id);
+    let mut parts = Vec::new();
+    if !lb.is_empty() && !st.is_empty() && lb.to_ascii_lowercase().starts_with(&st.to_ascii_lowercase()) {
+        parts.push(lb);
+    } else {
+        if !st.is_empty() {
+            parts.push(st.clone());
+        }
+        if !lb.is_empty() && !lb.eq_ignore_ascii_case(&st) {
+            parts.push(lb);
+        }
+    }
+    parts.push(tag);
+    parts.join("__")
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubBatchHistoryItem {
+    pub group_id: String,
+    pub instance_id: String,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubBatchHistoryResult {
+    pub paths: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSolverProfile {
     pub mode: String,
+    #[serde(default)]
+    pub ar_mode: Option<String>,
     pub motion: String,
+    #[serde(default = "default_tier_str")]
+    pub obs_quality: String,
+    #[serde(default)]
+    pub dynamics: String,
+    #[serde(default = "default_tier_str")]
+    pub domain: String,
+    #[serde(default = "default_tier_str")]
+    pub environment: String,
     pub systems: String,
     pub elev_mask_deg: f64,
     pub sample_interval_sec: f64,
@@ -404,22 +507,52 @@ pub struct HubSolverProfile {
     pub base_opt_path: Option<String>,
     #[serde(default)]
     pub atx_file_path: Option<String>,
-    #[serde(default)]
-    pub dcb_file_path: Option<String>,
+}
+
+impl HubSolverProfile {
+    pub fn effective_dynamics(&self) -> &'static str {
+        if !self.dynamics.trim().is_empty() {
+            normalize_tier(&self.dynamics, options::DYNAMICS_VALUES)
+        } else if self.motion.eq_ignore_ascii_case("static") {
+            "STATIC"
+        } else {
+            "DEFAULT"
+        }
+    }
+
+    pub fn effective_ar_mode(&self) -> &'static str {
+        if let Some(ar) = self.ar_mode.as_deref() {
+            match ar.trim() {
+                "0" => return "0",
+                "1" => return "1",
+                "2" => return "2",
+                "3" => return "3",
+                _ => {}
+            }
+        }
+        match self.mode.as_str() {
+            "SPP" | "RTD" | "PPP" => "0",
+            _ => "2",
+        }
+    }
 }
 
 impl Default for HubSolverProfile {
     fn default() -> Self {
         Self {
-            mode: "PPP-AR".into(),
+            mode: "PPP".into(),
+            ar_mode: Some("2".into()),
             motion: "static".into(),
-            systems: "G,R,E,C,J".into(),
+            obs_quality: "DEFAULT".into(),
+            dynamics: "STATIC".into(),
+            domain: "DEFAULT".into(),
+            environment: "DEFAULT".into(),
+            systems: "G,E,C,J".into(),
             elev_mask_deg: 10.0,
             sample_interval_sec: 1.0,
             ssr_code_osb: false,
             base_opt_path: None,
             atx_file_path: None,
-            dcb_file_path: None,
         }
     }
 }
@@ -738,6 +871,10 @@ pub struct StreamHubTotals {
     pub running_instances: usize,
     pub fixed_instances: usize,
     pub float_instances: usize,
+    pub warn_instances: usize,
+    pub error_instances: usize,
+    pub starting_instances: usize,
+    pub none_instances: usize,
     pub spp_instances: usize,
     pub loopback_port: u16,
 }
@@ -785,6 +922,8 @@ pub struct HubHistoryLogEntry {
     pub instance_id: String,
     pub station: String,
     pub label: String,
+    pub mode: String,
+    pub product_label: String,
     pub size_bytes: u64,
     pub modified_unix: i64,
 }
@@ -819,6 +958,107 @@ pub struct HubStorageMaintenanceResult {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HubBulkLaunchView {
+    pub active: bool,
+    pub job_id: u64,
+    pub label: String,
+    /// `"preparing" | "solvers" | "streams" | "done" | "cancelled" | "error"`
+    pub phase: String,
+    pub solvers_done: usize,
+    pub solvers_total: usize,
+    pub solvers_skipped: usize,
+    pub streams_done: usize,
+    pub streams_total: usize,
+    pub streams_skipped: usize,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubBulkLaunchRequest {
+    #[serde(default)]
+    pub label: String,
+    /// `"all_groups" | "group" | "instances" | "streams_only"`
+    pub mode: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub instance_ids: Vec<String>,
+    #[serde(default)]
+    pub stream_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubBulkLaunchStartResult {
+    pub accepted: bool,
+    pub already_running: bool,
+    pub job_id: u64,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct BulkLaunchState {
+    active: bool,
+    job_id: u64,
+    label: String,
+    phase: String,
+    solvers_done: usize,
+    solvers_total: usize,
+    solvers_skipped: usize,
+    streams_done: usize,
+    streams_total: usize,
+    streams_skipped: usize,
+    started_at: Option<Instant>,
+    finished_at: Option<Instant>,
+    elapsed_ms: u64,
+    message: Option<String>,
+    error: Option<String>,
+    dismissed: bool,
+}
+
+impl BulkLaunchState {
+    fn to_view(&self) -> Option<HubBulkLaunchView> {
+        if self.job_id == 0 || self.dismissed {
+            return None;
+        }
+        if !self.active {
+            // Keep completed/cancelled/error banner visible briefly so the UI can show summary feedback.
+            if let Some(fin) = self.finished_at {
+                if fin.elapsed() > Duration::from_secs(8) {
+                    return None;
+                }
+            }
+        }
+        let elapsed_ms = if self.active {
+            self.started_at.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0)
+        } else {
+            self.elapsed_ms
+        };
+        Some(HubBulkLaunchView {
+            active: self.active,
+            job_id: self.job_id,
+            label: self.label.clone(),
+            phase: self.phase.clone(),
+            solvers_done: self.solvers_done,
+            solvers_total: self.solvers_total,
+            solvers_skipped: self.solvers_skipped,
+            streams_done: self.streams_done,
+            streams_total: self.streams_total,
+            streams_skipped: self.streams_skipped,
+            elapsed_ms,
+            message: self.message.clone(),
+            error: self.error.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StreamHubSnapshot {
     pub updated_at: String,
     pub retention_days: u32,
@@ -828,6 +1068,8 @@ pub struct StreamHubSnapshot {
     pub focused_instance_ids: Vec<String>,
     pub totals: StreamHubTotals,
     pub system: HubSystemTelemetry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulk_launch: Option<HubBulkLaunchView>,
     pub accounts: Vec<NtripAccountView>,
     pub streams: Vec<HubStreamView>,
     pub groups: Vec<HubGroupView>,
@@ -928,6 +1170,8 @@ pub struct HubStreamTestInput {
     pub nmea: bool,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// Retained for IPC payload compatibility; connectivity probe auto-detects wire protocols.
+    #[allow(dead_code)]
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
@@ -968,6 +1212,8 @@ pub struct StreamHub {
     engine_dir: PathBuf,
     daemon: Arc<EngineDaemon>,
     shutdown: Arc<AtomicBool>,
+    bulk_launch: Arc<Mutex<BulkLaunchState>>,
+    bulk_cancel: Arc<AtomicBool>,
 }
 
 /// Convert WGS84 ECEF (m) into `(latitude_deg, longitude_deg)`.
@@ -1151,15 +1397,121 @@ fn normalize_sat_sys(raw: &str) -> String {
     }
 }
 
-fn engine_format_for_stream(stm: &StoredStream) -> &'static str {
-    if stm.format.eq_ignore_ascii_case("UNICORE") {
-        "UNICORE"
-    } else if stm.product_type == "HAS" {
-        "HAS"
-    } else if stm.product_type == "B2B" {
-        "B2B"
+const STREAM_ROLE_ORDER: [&str; 5] = ["OBS", "SSR", "BIAS", "ATMO", "EPH"];
+
+fn is_valid_stream_role(role: &str) -> bool {
+    STREAM_ROLE_ORDER.contains(&role)
+}
+
+/// Resolve canonical multi-role capability tags for a stream.
+/// Explicit `roles` take full precedence; legacy configs without `roles` keep `primary_kind` plus
+/// any explicit hybrid data-type markers (e.g. an `ATMO` stream whose `data_type` also carries `OSB`).
+fn normalize_stream_roles(primary_kind: &str, explicit_roles: &[String], data_type: &str) -> Vec<String> {
+    let mut set: HashSet<&'static str> = HashSet::new();
+    for r in explicit_roles {
+        let up = r.trim().to_ascii_uppercase();
+        for &known in &STREAM_ROLE_ORDER {
+            if up == known {
+                set.insert(known);
+            }
+        }
+    }
+    if set.is_empty() {
+        let pk = primary_kind.trim().to_ascii_uppercase();
+        for &known in &STREAM_ROLE_ORDER {
+            if pk == known {
+                set.insert(known);
+            }
+        }
+        if set.is_empty() {
+            set.insert("OBS");
+        }
+        let dt = data_type.to_ascii_uppercase();
+        if dt.contains("OBS") {
+            set.insert("OBS");
+        }
+        if dt.contains("ORB") || dt.contains("CLK") {
+            set.insert("SSR");
+        }
+        if (dt.contains("OSB") || dt.contains("BIAS")) && pk != "SSR" {
+            set.insert("BIAS");
+        }
+        if dt.contains("TROP") || dt.contains("ION") {
+            set.insert("ATMO");
+        }
+    }
+    STREAM_ROLE_ORDER.iter().filter(|k| set.contains(**k)).map(|k| (*k).to_string()).collect()
+}
+
+fn tokens_for_stream_role(role: &str) -> &'static [&'static str] {
+    match role {
+        "OBS" => &["OBS", "EPH"],
+        "SSR" | "PRODUCT" => &["ORB", "CLK", "CODE_OSB", "PHASE_OSB", "EPH"],
+        "BIAS" => &["CODE_OSB", "PHASE_OSB"],
+        "ATMO" => &["TROP", "ION"],
+        "EPH" => &["EPH"],
+        _ => &[],
+    }
+}
+
+fn default_data_type_for_roles(roles: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for role in roles {
+        for &tok in tokens_for_stream_role(role.as_str()) {
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(tok)) {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        "OBS|EPH".into()
     } else {
-        "RTCM3"
+        out.join("|")
+    }
+}
+
+fn merge_data_type_with_roles(base: &str, roles: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in base.split(|c: char| c == '|' || c == ',' || c.is_whitespace()) {
+        let tok = raw.trim();
+        if !tok.is_empty()
+            && !tok.eq_ignore_ascii_case("OFF")
+            && !out.iter().any(|existing| existing.eq_ignore_ascii_case(tok))
+        {
+            out.push(tok.to_string());
+        }
+    }
+    for role in roles {
+        for &tok in tokens_for_stream_role(role.as_str()) {
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(tok)) {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        "OBS|EPH".into()
+    } else {
+        out.join("|")
+    }
+}
+
+/// Wire format hint sent to `IPSClient --engine` on `stream.upsert`.
+/// IPSPOS BetaV0.631+ defaults to full multi-protocol `AUTO` (`GNSS_PROTO_ALL`); omitting `format`
+/// for non-HAS/B2b streams (and for any hybrid stream carrying `OBS`, such as UBX+HAS) avoids
+/// narrowing `m_ProtoMask` or overwriting runtime-detected protocol state.
+fn engine_format_for_stream(stm: &StoredStream) -> Option<&'static str> {
+    let carries_obs = stm.kind.eq_ignore_ascii_case("OBS")
+        || stm.roles.iter().any(|r| r.eq_ignore_ascii_case("OBS"))
+        || stm.data_type.to_ascii_uppercase().contains("OBS");
+    if carries_obs {
+        return None;
+    }
+    if stm.product_type == "HAS" {
+        Some("HAS")
+    } else if stm.product_type == "B2B" {
+        Some("B2B")
+    } else {
+        None
     }
 }
 
@@ -1359,6 +1711,8 @@ impl StreamHub {
             engine_dir,
             daemon,
             shutdown: Arc::new(AtomicBool::new(false)),
+            bulk_launch: Arc::new(Mutex::new(BulkLaunchState::default())),
+            bulk_cancel: Arc::new(AtomicBool::new(false)),
         };
         if migrated || hub.user_backup_dir.is_some() {
             let inner = hub.inner.lock().unwrap();
@@ -1446,9 +1800,20 @@ impl StreamHub {
     }
 
     fn sync_from_engine(&self) {
-        let Some(esnap) = self.daemon.snapshot_if_running(Duration::from_millis(350)) else {
+        let Some(esnap) = self.daemon.snapshot_if_running_nonblocking(Duration::from_millis(350)) else {
             return;
         };
+        self.apply_engine_snapshot(esnap);
+    }
+
+    fn sync_from_engine_fresh(&self) {
+        let Some(esnap) = self.daemon.snapshot_if_running(Duration::ZERO) else {
+            return;
+        };
+        self.apply_engine_snapshot(esnap);
+    }
+
+    fn apply_engine_snapshot(&self, esnap: crate::engine_daemon::EngineSnapshot) {
         let pid = self.daemon.process_id();
         let mut inner = self.inner.lock().unwrap();
         let mut config_dirty = false;
@@ -1485,11 +1850,14 @@ impl StreamHub {
                     format!("stm-{}", &uuid::Uuid::new_v4().to_string()[..8])
                 };
                 let (kind, prod_type) = infer_stream_kind_from_engine(&es.format, &es.data_type);
+                let dt = if es.data_type == "OFF" { "OBS|EPH".into() } else { es.data_type.clone() };
+                let roles = normalize_stream_roles(kind, &[], &dt);
                 let ll = ecef_to_lat_lon_deg(es.xyz[0], es.xyz[1], es.xyz[2]);
                 inner.config.streams.push(StoredStream {
                     id: id.clone(),
                     name: mount.clone(),
                     kind: kind.into(),
+                    roles,
                     caster_host: host,
                     caster_port: port,
                     mountpoint: mount.clone(),
@@ -1497,14 +1865,8 @@ impl StreamHub {
                     anonymous: !es.has_credentials,
                     nmea: es.send_gga,
                     details: String::new(),
-                    format: if es.format == "UNICORE" {
-                        "UNICORE".into()
-                    } else if matches!(es.format.as_str(), "HAS" | "B2B") {
-                        "RAW".into()
-                    } else {
-                        "RTCM3".into()
-                    },
-                    data_type: if es.data_type == "OFF" { "OBS|EPH".into() } else { es.data_type.clone() },
+                    format: "AUTO".into(),
+                    data_type: dt,
                     product_type: prod_type.into(),
                     request_mode: None,
                     station_code: mount,
@@ -1819,17 +2181,124 @@ impl StreamHub {
         }
     }
 
+    /// Compute the effective `DataType` mask sent to `IPSClient --engine` for a stream:
+    /// union of its configured `data_type`, its capability `roles`, and every solver role
+    /// (`OBS` / `PRODUCT` / `BIAS` / `ATMO` / `EPH`) currently referencing this stream.
+    fn effective_stream_mask_locked(inner: &HubInner, cfg: &StoredStream) -> String {
+        let mut roles = normalize_stream_roles(&cfg.kind, &cfg.roles, &cfg.data_type);
+        let mut push_role = |r: &str| {
+            if !roles.iter().any(|existing| existing == r) {
+                roles.push(r.to_string());
+            }
+        };
+        for g in &inner.config.groups {
+            if g.default_product_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                push_role("SSR");
+            }
+            if g.default_bias_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                push_role("BIAS");
+            }
+            if g.default_atmo_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                push_role("ATMO");
+            }
+            if g.default_eph_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                push_role("EPH");
+            }
+            if g.default_base_obs_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                push_role("OBS");
+            }
+            for inst in &g.instances {
+                if inst.obs_stream_id == cfg.id || inst.base_obs_stream_id.as_deref() == Some(cfg.id.as_str())
+                {
+                    push_role("OBS");
+                }
+                if inst.product_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                    push_role("SSR");
+                }
+                if inst.bias_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                    push_role("BIAS");
+                }
+                if inst.atmo_stream_id.as_deref() == Some(cfg.id.as_str()) {
+                    push_role("ATMO");
+                }
+            }
+        }
+        merge_data_type_with_roles(&cfg.data_type, &roles)
+    }
+
+    /// O(Groups × Instances + Streams) precomputation of effective `DataType` masks for all streams,
+    /// avoiding O(Streams × Groups × Instances) repeated scans during bulk stream/solver launches.
+    fn compute_all_effective_stream_masks_locked(inner: &HubInner) -> HashMap<String, String> {
+        fn add_role<'a>(
+            extra_roles: &mut HashMap<&'a str, Vec<&'static str>>,
+            sid: &'a str,
+            role: &'static str,
+        ) {
+            let entry = extra_roles.entry(sid).or_default();
+            if !entry.contains(&role) {
+                entry.push(role);
+            }
+        }
+        let mut extra_roles: HashMap<&str, Vec<&'static str>> = HashMap::new();
+        for g in &inner.config.groups {
+            if let Some(id) = g.default_product_stream_id.as_deref() {
+                add_role(&mut extra_roles, id, "SSR");
+            }
+            if let Some(id) = g.default_bias_stream_id.as_deref() {
+                add_role(&mut extra_roles, id, "BIAS");
+            }
+            if let Some(id) = g.default_atmo_stream_id.as_deref() {
+                add_role(&mut extra_roles, id, "ATMO");
+            }
+            if let Some(id) = g.default_eph_stream_id.as_deref() {
+                add_role(&mut extra_roles, id, "EPH");
+            }
+            if let Some(id) = g.default_base_obs_stream_id.as_deref() {
+                add_role(&mut extra_roles, id, "OBS");
+            }
+            for inst in &g.instances {
+                add_role(&mut extra_roles, inst.obs_stream_id.as_str(), "OBS");
+                if let Some(id) = inst.base_obs_stream_id.as_deref() {
+                    add_role(&mut extra_roles, id, "OBS");
+                }
+                if let Some(id) = inst.product_stream_id.as_deref() {
+                    add_role(&mut extra_roles, id, "SSR");
+                }
+                if let Some(id) = inst.bias_stream_id.as_deref() {
+                    add_role(&mut extra_roles, id, "BIAS");
+                }
+                if let Some(id) = inst.atmo_stream_id.as_deref() {
+                    add_role(&mut extra_roles, id, "ATMO");
+                }
+            }
+        }
+        let mut out = HashMap::with_capacity(inner.config.streams.len());
+        for cfg in &inner.config.streams {
+            let mut roles = normalize_stream_roles(&cfg.kind, &cfg.roles, &cfg.data_type);
+            if let Some(added) = extra_roles.get(cfg.id.as_str()) {
+                for &r in added {
+                    if !roles.iter().any(|existing| existing == r) {
+                        roles.push(r.to_string());
+                    }
+                }
+            }
+            out.insert(cfg.id.clone(), merge_data_type_with_roles(&cfg.data_type, &roles));
+        }
+        out
+    }
+
     /// Ensure a stream is registered in `EngineDaemon` (`StreamPool`) WITHOUT changing its active/stopped state.
     fn ensure_stream_registered_in_engine(
         &self,
         stream_id: &str,
         record_raw: bool,
     ) -> Result<String, String> {
-        let (cfg, creds) = {
+        let (cfg, creds, mask) = {
             let inner = self.inner.lock().unwrap();
             let Some(cfg) = inner.config.streams.iter().find(|s| s.id == stream_id).cloned() else {
                 return Err(format!("指定的数据流 ({stream_id}) 不存在"));
             };
+            let mask = Self::effective_stream_mask_locked(&inner, &cfg);
             let creds = if cfg.anonymous {
                 None
             } else {
@@ -1841,7 +2310,7 @@ impl StreamHub {
                     &cfg.id,
                 )
             };
-            (cfg, creds)
+            (cfg, creds, mask)
         };
         let ep = canonical_endpoint(&cfg.caster_host, cfg.caster_port, &cfg.mountpoint);
         self.daemon.upsert_stream(&EngineStreamUpsert {
@@ -1852,8 +2321,8 @@ impl StreamHub {
             account_id: creds.as_ref().map(|(aid, _, _)| aid.clone()),
             user: creds.as_ref().map(|(_, u, _)| u.clone()),
             pass: creds.as_ref().map(|(_, _, p)| p.clone()),
-            mask: Some(cfg.data_type.clone()),
-            format: Some(engine_format_for_stream(&cfg).into()),
+            mask: Some(mask),
+            format: engine_format_for_stream(&cfg).map(str::to_string),
             request_mode: cfg.request_mode.clone(),
             send_gga: Some(cfg.nmea),
             lat: cfg.latitude,
@@ -1865,7 +2334,7 @@ impl StreamHub {
     }
 
     pub fn ensure_stream_started(&self, stream_id: &str) -> Result<(), String> {
-        let (cfg, creds, no_acc_err) = {
+        let (cfg, creds, mask, no_acc_err) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(pos) = inner.config.streams.iter().position(|s| s.id == stream_id) else {
                 return Err("指定的数据流不存在".into());
@@ -1875,6 +2344,7 @@ impl StreamHub {
                 self.save_config_locked(&inner);
             }
             let cfg = inner.config.streams[pos].clone();
+            let mask = Self::effective_stream_mask_locked(&inner, &cfg);
             let (creds, no_acc_err) = if cfg.anonymous {
                 (None, None)
             } else if let Some(c) = Self::select_account_locked(
@@ -1909,7 +2379,7 @@ impl StreamHub {
             srt.active_account_id = creds.as_ref().map(|(aid, _, _)| aid.clone());
             srt.state = "connecting".into();
             srt.last_error = None;
-            (cfg, creds, no_acc_err)
+            (cfg, creds, mask, no_acc_err)
         };
         let _ = no_acc_err;
 
@@ -1925,8 +2395,8 @@ impl StreamHub {
             account_id: creds.as_ref().map(|(aid, _, _)| aid.clone()),
             user: creds.as_ref().map(|(_, u, _)| u.clone()),
             pass: creds.as_ref().map(|(_, _, p)| p.clone()),
-            mask: Some(cfg.data_type.clone()),
-            format: Some(engine_format_for_stream(&cfg).into()),
+            mask: Some(mask),
+            format: engine_format_for_stream(&cfg).map(str::to_string),
             request_mode: cfg.request_mode.clone(),
             send_gga: Some(cfg.nmea),
             lat: cfg.latitude,
@@ -2044,7 +2514,7 @@ impl StreamHub {
             for inst in matching_insts {
                 push_needed(&inst.obs_stream_id, "ROVE");
                 let profile = inst.profile_override.as_ref().unwrap_or(&grp.default_profile);
-                if profile.mode == "RTK" {
+                if matches!(profile.mode.as_str(), "RTK" | "RTD") {
                     if let Some(bid) =
                         inst.base_obs_stream_id.as_deref().or(grp.default_base_obs_stream_id.as_deref())
                     {
@@ -2165,13 +2635,7 @@ impl StreamHub {
                     mountpoint: mount.clone(),
                     account_id: acc_id.clone(),
                     anonymous: Some(acc_id.is_none()),
-                    format: Some(if fmt == "UNICORE" {
-                        "UNICORE".into()
-                    } else if matches!(fmt.as_str(), "HAS" | "B2B") {
-                        "RAW".into()
-                    } else {
-                        "RTCM3".into()
-                    }),
+                    format: Some("AUTO".into()),
                     data_type: if dt == "OFF" { "OBS|EPH".into() } else { dt.clone() },
                     product_type: Some(prod_type.into()),
                     request_mode: req_mode,
@@ -2348,9 +2812,15 @@ impl StreamHub {
         if mount.is_empty() {
             return Err("请填写完整的服务器地址、端口与挂载点".into());
         }
-        if !matches!(input.kind.as_str(), "OBS" | "SSR" | "EPH" | "BIAS" | "ATMO") {
+        if !is_valid_stream_role(input.kind.as_str()) {
             return Err("不支持的数据流类型".into());
         }
+        let normalized_roles = normalize_stream_roles(&input.kind, &input.roles, &input.data_type);
+        let primary_kind = if normalized_roles.iter().any(|r| r == &input.kind) {
+            input.kind.clone()
+        } else {
+            normalized_roles.first().cloned().unwrap_or_else(|| input.kind.clone())
+        };
 
         let mut inner = self.inner.lock().unwrap();
         // Deduplicate by `(caster_host, caster_port, mountpoint)` when creating new streams!
@@ -2364,6 +2834,19 @@ impl StreamHub {
                 let id = dup.id.clone();
                 let start_now = input.enabled && !dup.enabled;
                 let mut changed = false;
+                let mut merged_roles = normalize_stream_roles(&dup.kind, &dup.roles, &dup.data_type);
+                for r in &normalized_roles {
+                    if !merged_roles.iter().any(|existing| existing == r) {
+                        merged_roles.push(r.clone());
+                        changed = true;
+                    }
+                }
+                let merged_roles = normalize_stream_roles(&dup.kind, &merged_roles, &dup.data_type);
+                if dup.roles != merged_roles {
+                    dup.roles = merged_roles.clone();
+                    dup.data_type = merge_data_type_with_roles(&dup.data_type, &merged_roles);
+                    changed = true;
+                }
                 if let Some(details) = input.details.filter(|details| !details.is_empty()) {
                     dup.details = details;
                     changed = true;
@@ -2379,11 +2862,12 @@ impl StreamHub {
                         changed = true;
                     }
                 }
+                let was_enabled = dup.enabled;
                 if changed {
                     self.save_config_locked(&inner);
                 }
                 drop(inner);
-                if start_now {
+                if start_now || (changed && was_enabled) {
                     let _ = self.ensure_stream_started(&id);
                 }
                 return Ok(id);
@@ -2394,13 +2878,7 @@ impl StreamHub {
             .id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("stm-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-        let default_dt = match input.kind.as_str() {
-            "OBS" => "OBS|EPH",
-            "EPH" => "EPH",
-            "BIAS" => "CODE_OSB|PHASE_OSB",
-            "ATMO" => "TROP|ION",
-            _ => "ORB|CLK|CODE_OSB|PHASE_OSB|EPH",
-        };
+        let default_dt = default_data_type_for_roles(&normalized_roles);
         let lat = input.latitude.filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
         let lon = input.longitude.filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
         if input.nmea == Some(true) && (lat.is_none() || lon.is_none()) {
@@ -2414,10 +2892,16 @@ impl StreamHub {
 
         let prev_record_raw =
             inner.config.streams.iter().find(|s| s.id == id).map(|s| s.record_raw).unwrap_or(false);
+        let resolved_dt = if input.data_type.trim().is_empty() {
+            default_dt
+        } else {
+            merge_data_type_with_roles(input.data_type.trim(), &normalized_roles)
+        };
         let record = StoredStream {
             id: id.clone(),
             name: if input.name.trim().is_empty() { mount.clone() } else { input.name.trim().to_string() },
-            kind: input.kind,
+            kind: primary_kind,
+            roles: normalized_roles,
             caster_host: host,
             caster_port: input.caster_port,
             mountpoint: mount.clone(),
@@ -2426,11 +2910,7 @@ impl StreamHub {
             nmea: input.nmea.unwrap_or(false),
             details: input.details.unwrap_or_default(),
             format: normalize_stream_format(input.format.as_deref()),
-            data_type: if input.data_type.trim().is_empty() {
-                default_dt.into()
-            } else {
-                input.data_type.trim().to_string()
-            },
+            data_type: resolved_dt,
             product_type: input
                 .product_type
                 .filter(|s| matches!(s.as_str(), "SSR" | "HAS" | "B2B"))
@@ -2535,34 +3015,248 @@ impl StreamHub {
     }
 
     pub fn batch_toggle_streams(&self, stream_ids: &[String], enabled: bool) -> Result<usize, String> {
+        let (touched, _) = self.batch_toggle_streams_tracked(stream_ids, enabled, false)?;
+        Ok(touched)
+    }
+
+    fn stream_mask_covers(existing_mask: &str, desired_mask: &str) -> bool {
+        let cur_upper = existing_mask.to_ascii_uppercase();
+        desired_mask
+            .split('|')
+            .filter(|tok| !tok.is_empty())
+            .all(|tok| cur_upper.contains(&tok.to_ascii_uppercase()))
+    }
+
+    /// Pipelined + incremental batch toggle for streams.
+    /// When `track_bulk` is true, updates `bulk_launch` progress and honors `bulk_cancel`.
+    /// Returns `(touched_count, skipped_count)`.
+    fn batch_toggle_streams_tracked(
+        &self,
+        stream_ids: &[String],
+        enabled: bool,
+        track_bulk: bool,
+    ) -> Result<(usize, usize), String> {
         let id_set: HashSet<&str> = stream_ids.iter().map(|s| s.as_str()).collect();
         let mut touched: Vec<String> = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
+            let mut dirty = false;
             for st in &mut inner.config.streams {
                 if id_set.contains(st.id.as_str()) {
-                    st.enabled = enabled;
+                    if st.enabled != enabled {
+                        st.enabled = enabled;
+                        dirty = true;
+                    }
                     touched.push(st.id.clone());
                 }
             }
-            if !touched.is_empty() {
+            if dirty {
                 self.save_config_locked(&inner);
             }
         }
-        // Per-caster pacing (`CasterConnectBurst=16`, `CasterConnectPaceMs=30`) runs natively on
-        // dedicated stream threads in `StreamPool.c`, so toggling 265+ streams never blocks IPC.
-        // Cooperatively yield every 25 commands so concurrent 1 Hz snapshot polls stay responsive.
-        for (idx, id) in touched.iter().enumerate() {
-            if enabled {
-                let _ = self.ensure_stream_started(id);
-            } else {
-                let _ = self.stop_stream(id);
+        if touched.is_empty() {
+            return Ok((0, 0));
+        }
+        if track_bulk {
+            let mut bl = self.bulk_launch.lock().unwrap();
+            bl.phase = "streams".into();
+            bl.streams_total = touched.len();
+            bl.streams_done = 0;
+            bl.streams_skipped = 0;
+        }
+        if !self.engine_dir.join(crate::native::platform::CLIENT).is_file() {
+            if track_bulk {
+                let mut bl = self.bulk_launch.lock().unwrap();
+                bl.streams_done = touched.len();
             }
-            if idx % 25 == 24 {
-                std::thread::sleep(Duration::from_millis(2));
+            return Ok((touched.len(), 0));
+        }
+
+        let existing_by_ep: HashMap<String, EngineStreamMetrics> = self
+            .daemon
+            .snapshot_if_running(Duration::from_millis(400))
+            .map(|s| s.streams.into_iter().map(|st| (st.endpoint.to_ascii_lowercase(), st)).collect())
+            .unwrap_or_default();
+
+        if !enabled {
+            let mut eps_to_stop = Vec::new();
+            let mut skipped = 0usize;
+            {
+                let mut inner = self.inner.lock().unwrap();
+                for sid in &touched {
+                    let ep =
+                        inner.config.streams.iter().find(|s| s.id == *sid).map(|cfg| {
+                            canonical_endpoint(&cfg.caster_host, cfg.caster_port, &cfg.mountpoint)
+                        });
+                    if let Some(srt) = inner.stream_rt.get_mut(sid) {
+                        srt.active = false;
+                        srt.state = "idle".into();
+                        srt.active_account_id = None;
+                        srt.bps = 0.0;
+                        srt.last_error = None;
+                    }
+                    if let Some(ep_str) = ep {
+                        let already_stopped = existing_by_ep
+                            .get(&ep_str.to_ascii_lowercase())
+                            .is_none_or(|es| es.state == "STOPPED");
+                        if already_stopped {
+                            skipped += 1;
+                        } else {
+                            eps_to_stop.push(ep_str);
+                        }
+                    } else {
+                        eps_to_stop.push(sid.clone());
+                    }
+                }
+            }
+            for chunk in eps_to_stop.chunks(32) {
+                let _ = self.daemon.stop_streams_batch(chunk);
+            }
+            if track_bulk {
+                let mut bl = self.bulk_launch.lock().unwrap();
+                bl.streams_done = touched.len();
+                bl.streams_skipped = skipped;
+            }
+            return Ok((touched.len(), skipped));
+        }
+
+        // Enabled == true: build all stream specs in one lock pass with O(G + S) mask computation.
+        let mut to_upsert: Vec<(String, EngineStreamUpsert)> = Vec::new();
+        let mut skipped = 0usize;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let desired_masks = Self::compute_all_effective_stream_masks_locked(&inner);
+            let cfg_map: HashMap<String, StoredStream> =
+                inner.config.streams.iter().map(|s| (s.id.clone(), s.clone())).collect();
+            for sid in &touched {
+                let Some(cfg) = cfg_map.get(sid) else {
+                    continue;
+                };
+                let ep = canonical_endpoint(&cfg.caster_host, cfg.caster_port, &cfg.mountpoint);
+                let ep_lower = ep.to_ascii_lowercase();
+                let mask = desired_masks.get(sid).cloned().unwrap_or_else(|| cfg.data_type.clone());
+                let (creds, no_acc_err) = if cfg.anonymous {
+                    (None, None)
+                } else if let Some(c) = Self::select_account_locked(
+                    &inner,
+                    &cfg.caster_host,
+                    cfg.caster_port,
+                    cfg.account_id.as_deref(),
+                    &cfg.id,
+                ) {
+                    (Some(c), None)
+                } else {
+                    let (diag, _) =
+                        Self::diagnose_no_account_locked(&inner, &cfg.caster_host, cfg.caster_port);
+                    (None, Some(diag))
+                };
+
+                let existing = existing_by_ep.get(&ep_lower);
+                if let Some(ref err) = no_acc_err {
+                    let engine_has_creds = existing.is_some_and(|es| es.has_credentials);
+                    if !engine_has_creds {
+                        let srt = inner.stream_rt.entry(cfg.id.clone()).or_default();
+                        srt.active = true;
+                        srt.state = "error".into();
+                        srt.active_account_id = None;
+                        srt.last_error = Some(err.clone());
+                        skipped += 1;
+                        continue;
+                    }
+                }
+
+                // Skip redundant stream.upsert when the stream is already active in StreamPool
+                // with covering mask, satisfied record_raw, and matching account.
+                let already_active = existing.is_some_and(|es| {
+                    let active_state = matches!(es.state.as_str(), "STREAMING" | "CONNECTING");
+                    let mask_ok = Self::stream_mask_covers(&es.data_type, &mask);
+                    let rec_ok = !cfg.record_raw || es.record_raw;
+                    let acc_ok = match creds.as_ref() {
+                        Some((aid, _, _)) => es.account_id.eq_ignore_ascii_case(aid),
+                        None => true,
+                    };
+                    active_state && mask_ok && rec_ok && acc_ok
+                });
+
+                let srt = inner.stream_rt.entry(cfg.id.clone()).or_default();
+                srt.active = true;
+                srt.active_account_id = creds.as_ref().map(|(aid, _, _)| aid.clone());
+                srt.last_error = None;
+                if already_active {
+                    skipped += 1;
+                    continue;
+                }
+                srt.state = "connecting".into();
+
+                to_upsert.push((
+                    cfg.id.clone(),
+                    EngineStreamUpsert {
+                        id: cfg.id.clone(),
+                        host: cfg.caster_host.clone(),
+                        port: cfg.caster_port,
+                        mount: cfg.mountpoint.clone(),
+                        account_id: creds.as_ref().map(|(aid, _, _)| aid.clone()),
+                        user: creds.as_ref().map(|(_, u, _)| u.clone()),
+                        pass: creds.as_ref().map(|(_, _, p)| p.clone()),
+                        mask: Some(mask),
+                        format: engine_format_for_stream(cfg).map(str::to_string),
+                        request_mode: cfg.request_mode.clone(),
+                        send_gga: Some(cfg.nmea),
+                        lat: cfg.latitude,
+                        lon: cfg.longitude,
+                        record_raw: Some(cfg.record_raw || existing.is_some_and(|es| es.record_raw)),
+                        autostart: true,
+                    },
+                ));
             }
         }
-        Ok(touched.len())
+
+        if track_bulk {
+            let mut bl = self.bulk_launch.lock().unwrap();
+            bl.streams_skipped = skipped;
+            bl.streams_done = skipped;
+        }
+
+        for chunk in to_upsert.chunks(16) {
+            if track_bulk && self.bulk_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let specs: Vec<EngineStreamUpsert> = chunk.iter().map(|(_, s)| s.clone()).collect();
+            match self.daemon.upsert_streams_batch(&specs) {
+                Ok(outcomes) => {
+                    let mut errs: Vec<(String, String)> = Vec::new();
+                    for ((sid, _), outcome) in chunk.iter().zip(outcomes.into_iter()) {
+                        if let Err(e) = outcome {
+                            errs.push((sid.clone(), e));
+                        }
+                    }
+                    if !errs.is_empty() {
+                        let mut inner = self.inner.lock().unwrap();
+                        for (sid, e) in errs {
+                            if let Some(srt) = inner.stream_rt.get_mut(&sid) {
+                                srt.state = "error".into();
+                                srt.last_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mut inner = self.inner.lock().unwrap();
+                    for (sid, _) in chunk {
+                        if let Some(srt) = inner.stream_rt.get_mut(sid) {
+                            srt.state = "error".into();
+                            srt.last_error = Some(e.clone());
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+            if track_bulk {
+                let mut bl = self.bulk_launch.lock().unwrap();
+                bl.streams_done = (bl.streams_done + chunk.len()).min(bl.streams_total);
+            }
+        }
+        Ok((touched.len(), skipped))
     }
 
     pub fn batch_retry_streams(&self, stream_ids: &[String]) -> Result<usize, String> {
@@ -2847,7 +3541,7 @@ impl StreamHub {
             if !has_enabled {
                 self.stop_group(&saved_id, live_hub)?;
             } else {
-                self.sync_group_solvers(&saved_id, live_hub, true)?;
+                self.sync_group_solvers_forced(&saved_id, live_hub, true)?;
             }
         }
         Ok(saved_id)
@@ -2900,7 +3594,10 @@ impl StreamHub {
                     let Some(stm) = smap.get(sid) else {
                         continue;
                     };
-                    if stm.kind != "OBS" {
+                    if !normalize_stream_roles(&stm.kind, &stm.roles, &stm.data_type)
+                        .iter()
+                        .any(|r| r == "OBS")
+                    {
                         continue;
                     }
                     if grp.instances.iter().any(|i| i.obs_stream_id == *sid && i.profile_override.is_none()) {
@@ -2958,7 +3655,8 @@ impl StreamHub {
         let mut stream_ids = Vec::with_capacity(streams.len());
         let mut obs_ids = Vec::new();
         for item in streams {
-            let is_obs = item.kind == "OBS";
+            let is_obs =
+                normalize_stream_roles(&item.kind, &item.roles, &item.data_type).iter().any(|r| r == "OBS");
             let sid = self.upsert_stream(item)?;
             if is_obs {
                 obs_ids.push(sid.clone());
@@ -3155,7 +3853,6 @@ impl StreamHub {
         let mut base_lines = String::new();
         let mut base_dir = PathBuf::from(".");
         let mut inherited_atx: Option<String> = None;
-        let mut inherited_dcb: Option<String> = None;
         if let Some(path) = profile.base_opt_path.as_deref().filter(|s| !s.trim().is_empty()) {
             let p = Path::new(path);
             if let Some(parent) = p.parent() {
@@ -3168,7 +3865,6 @@ impl StreamHub {
             let content = fs::read_to_string(path).map_err(|e| format!("无法读取模板 OPT ({path}): {e}"))?;
             let parsed_base = options::parse(&content);
             inherited_atx = parsed_base.get("GNSS_ATXFile").cloned().filter(|s| !s.is_empty());
-            inherited_dcb = parsed_base.get("GNSS_DCBFile").cloned().filter(|s| !s.is_empty());
             for line in content.lines() {
                 let key = line
                     .split_once('=')
@@ -3180,6 +3876,7 @@ impl StreamHub {
                     || key.starts_with("PRODUCT_NTRIP_")
                     || key.starts_with("BIAS_NTRIP_")
                     || key.starts_with("ATMO_NTRIP_")
+                    || key.starts_with("EPH_NTRIP_")
                     || key.starts_with("RTIE_")
                     || key.starts_with("UPLOAD_")
                     || key.starts_with("IPSCLIENT_")
@@ -3187,6 +3884,14 @@ impl StreamHub {
                     || key.eq_ignore_ascii_case("GNSS_ATXFile")
                     || key.eq_ignore_ascii_case("GNSS_DCBFile")
                     || key.eq_ignore_ascii_case("GNSS_bUseDCB")
+                    || key.eq_ignore_ascii_case("GNSS_bUsePPPRTKIono")
+                    || key.eq_ignore_ascii_case("GNSS_bUsePPPRTKTrop")
+                    || key.eq_ignore_ascii_case("GNSS_PMode")
+                    || key.eq_ignore_ascii_case("GNSS_ARMode")
+                    || key.eq_ignore_ascii_case("GNSS_ObsQuality")
+                    || key.eq_ignore_ascii_case("GNSS_Dynamics")
+                    || key.eq_ignore_ascii_case("GNSS_Domain")
+                    || key.eq_ignore_ascii_case("GNSS_Environment")
                 {
                     continue;
                 }
@@ -3195,25 +3900,33 @@ impl StreamHub {
             }
         }
 
-        let (pmode, mut armode, iono, trop) = match (profile.mode.as_str(), profile.motion.as_str()) {
-            ("SPP", _) => ("1", "0", "OFF", "OFF"),
-            ("RTK", "static") => ("7", "2", "OFF", "OFF"),
-            ("RTK", _) => ("6", "2", "OFF", "OFF"),
-            ("PPP", "static") => ("3", "0", "OFF", "OFF"),
-            ("PPP", _) => ("2", "0", "OFF", "OFF"),
-            ("PPP-RTK", "static") => ("3", "2", "ON", "ON"),
-            ("PPP-RTK", _) => ("2", "2", "ON", "ON"),
-            (_, "static") => ("3", "2", "OFF", "OFF"),
-            _ => ("2", "2", "OFF", "OFF"),
+        let pmode = match profile.mode.as_str() {
+            "SPP" => "1",
+            "PPP-RTK" => "3",
+            "RTD" => "5",
+            "RTK" => "6",
+            _ => "2",
         };
-        if matches!(product_type, "HAS" | "B2B") {
+        let mut armode = match pmode {
+            "1" | "5" => "0",
+            _ => profile.effective_ar_mode(),
+        };
+        if matches!(pmode, "2" | "3") && matches!(product_type, "HAS" | "B2B") {
             armode = "0";
         }
+        let obs_quality = normalize_tier(&profile.obs_quality, options::OBS_QUALITY_VALUES);
+        let dynamics = profile.effective_dynamics();
+        let domain = normalize_tier(&profile.domain, options::DOMAIN_VALUES);
+        let environment = normalize_tier(&profile.environment, options::ENVIRONMENT_VALUES);
 
         let mut out = base_lines;
         out.push_str("\n# FINDU Stream Hub generated solver options (credentials omitted)\n");
         out.push_str(&format!("GNSS_PMode = {pmode};\n"));
         out.push_str(&format!("GNSS_ARMode = {armode};\n"));
+        out.push_str(&format!("GNSS_ObsQuality = {obs_quality};\n"));
+        out.push_str(&format!("GNSS_Dynamics = {dynamics};\n"));
+        out.push_str(&format!("GNSS_Domain = {domain};\n"));
+        out.push_str(&format!("GNSS_Environment = {environment};\n"));
         if profile.base_opt_path.is_none() {
             out.push_str(&format!("GNSS_SatSYS = {};\n", normalize_sat_sys(&profile.systems)));
             out.push_str(&format!("GNSS_ElevMask = {:.1};\n", profile.elev_mask_deg));
@@ -3232,8 +3945,6 @@ impl StreamHub {
                 "GNSS_bSSRCodeOSB = {};\n",
                 if profile.ssr_code_osb { "ON" } else { "OFF" }
             ));
-            out.push_str(&format!("GNSS_bUsePPPRTKIono = {iono};\n"));
-            out.push_str(&format!("GNSS_bUsePPPRTKTrop = {trop};\n"));
         }
         out.push_str(&format!("PRODUCT_NTRIP_Type = {product_type};\n"));
 
@@ -3253,27 +3964,6 @@ impl StreamHub {
                     }
                 } else if !builtin_antenna {
                     return Err(format!("ANTEX 文件不存在：{raw_atx}"));
-                }
-            }
-
-            let dcb_cand = profile
-                .dcb_file_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or(inherited_dcb);
-            if let Some(raw_dcb) = dcb_cand {
-                let dcb_vals = std::collections::BTreeMap::from([
-                    ("GNSS_PMode".into(), pmode.to_string()),
-                    ("GNSS_DCBFile".into(), raw_dcb),
-                ]);
-                let (dcb_kv, warnings) = options::dcb_overrides(&dcb_vals, &base_dir);
-                for (k, v) in dcb_kv {
-                    out.push_str(&format!("{k} = {v};\n"));
-                }
-                for w in warnings {
-                    out.push_str(&format!("# {w}\n"));
                 }
             }
         }
@@ -3300,6 +3990,7 @@ impl StreamHub {
             Vec<String>,
             PathBuf,
             HashMap<String, (PathBuf, PathBuf, Option<(PathBuf, u64)>)>,
+            HashSet<String>,
         ),
         String,
     > {
@@ -3336,6 +4027,7 @@ impl StreamHub {
         fs::create_dir_all(&group_dir).map_err(|e| e.to_string())?;
 
         let mut instance_dirs = HashMap::new();
+        let mut changed_opts = HashSet::new();
         for inst in &group.instances {
             let profile = inst.profile_override.as_ref().unwrap_or(&group.default_profile);
             if !stream_map.contains_key(&inst.obs_stream_id) {
@@ -3345,18 +4037,18 @@ impl StreamHub {
                 continue;
             }
             let mut prod_type = "SSR";
-            if profile.mode == "RTK" {
+            if matches!(profile.mode.as_str(), "RTK" | "RTD") {
                 let Some(base_id) =
                     inst.base_obs_stream_id.as_ref().or(group.default_base_obs_stream_id.as_ref())
                 else {
                     if inst.enabled {
-                        return Err(format!("RTK 实例 {} 需要配置基准站观测流", inst.label));
+                        return Err(format!("{} 实例 {} 需要配置基准站观测流", profile.mode, inst.label));
                     }
                     continue;
                 };
                 if !stream_map.contains_key(base_id) {
                     if inst.enabled {
-                        return Err(format!("RTK 实例 {} 引用的基准站流不存在", inst.label));
+                        return Err(format!("{} 实例 {} 引用的基准站流不存在", profile.mode, inst.label));
                     }
                     continue;
                 }
@@ -3378,7 +4070,37 @@ impl StreamHub {
                 prod_type = pstm.product_type.as_str();
             }
 
-            let inst_dir = group_dir.join("instances").join(&inst.id);
+            let insts_root = group_dir.join("instances");
+            fs::create_dir_all(&insts_root).map_err(|e| e.to_string())?;
+            let claimed: HashSet<PathBuf> = instance_dirs
+                .values()
+                .map(|(d, _, _): &(PathBuf, PathBuf, Option<(PathBuf, u64)>)| d.clone())
+                .collect();
+            let desired_dir =
+                insts_root.join(readable_instance_dir_name(&inst.station, &inst.label, &inst.id));
+            let inst_dir = if let Some((existing, _, _)) = prev_dirs.get(&inst.id) {
+                if preserve_active_offsets && prev_active_ids.contains(&inst.id) && existing.is_dir() {
+                    existing.clone()
+                } else if existing != &desired_dir && existing.is_dir() && !desired_dir.exists() {
+                    if fs::rename(existing, &desired_dir).is_ok() {
+                        desired_dir.clone()
+                    } else {
+                        existing.clone()
+                    }
+                } else {
+                    desired_dir.clone()
+                }
+            } else if desired_dir.is_dir() {
+                desired_dir.clone()
+            } else if let Some(found) = Self::find_existing_instance_dir(&insts_root, &inst.id, &claimed) {
+                if found != desired_dir && !desired_dir.exists() && fs::rename(&found, &desired_dir).is_ok() {
+                    desired_dir.clone()
+                } else {
+                    found
+                }
+            } else {
+                desired_dir.clone()
+            };
             fs::create_dir_all(&inst_dir).map_err(|e| e.to_string())?;
             let opt_file = inst_dir.join("instance.opt");
 
@@ -3401,11 +4123,33 @@ impl StreamHub {
             )?;
             if fs::read_to_string(&opt_file).ok().as_deref() != Some(&opt_text) {
                 atomic_write_text(&opt_file, &opt_text)?;
+                changed_opts.insert(inst.id.clone());
             }
             instance_dirs.insert(inst.id.clone(), (inst_dir, opt_file, initial_sol));
         }
 
-        Ok((group, stream_map, focused_snapshot, group_dir, instance_dirs))
+        Ok((group, stream_map, focused_snapshot, group_dir, instance_dirs, changed_opts))
+    }
+
+    fn normalize_opt_path_cmp(raw: &str) -> String {
+        raw.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+    }
+
+    fn app_already_matches(existing: &EngineAppMetrics, spec: &EngineAppUpsert, opt_changed: bool) -> bool {
+        if opt_changed || !matches!(existing.state.as_str(), "RUNNING" | "WAITING_STREAM") {
+            return false;
+        }
+        let eq_opt = |a: &str, b: Option<&str>| {
+            let b_str = b.unwrap_or("").trim();
+            a.trim().eq_ignore_ascii_case(b_str)
+        };
+        let out_dir_str = options::engine_path(&spec.output_dir).unwrap_or_default();
+        Self::normalize_opt_path_cmp(&existing.output_dir) == Self::normalize_opt_path_cmp(&out_dir_str)
+            && eq_opt(&existing.rove_stream, spec.rove.as_deref())
+            && eq_opt(&existing.base_stream, spec.base.as_deref())
+            && eq_opt(&existing.product_stream, spec.product.as_deref())
+            && eq_opt(&existing.bias_stream, spec.bias.as_deref())
+            && eq_opt(&existing.atmo_stream, spec.atmo.as_deref())
     }
 
     /// Reconcile a group's `GNSSApp` instances inside `SolverPool` without auto-starting or stopping any stream!
@@ -3415,90 +4159,104 @@ impl StreamHub {
         live_hub: &LiveHub,
         preserve_active_offsets: bool,
     ) -> Result<(), String> {
-        let existing_eps: HashSet<String> = self
-            .daemon
-            .snapshot_if_running(Duration::from_millis(500))
-            .map(|s| s.streams.into_iter().map(|st| st.endpoint.to_ascii_lowercase()).collect())
+        self.sync_group_solvers_with_mode(group_id, live_hub, preserve_active_offsets, false, false)
+    }
+
+    fn sync_group_solvers_forced(
+        &self,
+        group_id: &str,
+        live_hub: &LiveHub,
+        preserve_active_offsets: bool,
+    ) -> Result<(), String> {
+        self.sync_group_solvers_with_mode(group_id, live_hub, preserve_active_offsets, true, false)
+    }
+
+    fn sync_group_solvers_with_mode(
+        &self,
+        group_id: &str,
+        live_hub: &LiveHub,
+        preserve_active_offsets: bool,
+        force_upsert_active: bool,
+        track_bulk: bool,
+    ) -> Result<(), String> {
+        let esnap = self.daemon.snapshot_if_running(Duration::from_millis(500));
+        let existing_streams: HashMap<String, (String, bool)> = esnap
+            .as_ref()
+            .map(|s| {
+                s.streams
+                    .iter()
+                    .map(|st| (st.endpoint.to_ascii_lowercase(), (st.data_type.clone(), st.record_raw)))
+                    .collect()
+            })
             .unwrap_or_default();
-        let mut reg_cache: HashMap<String, String> = HashMap::new();
+        let existing_apps: HashMap<String, EngineAppMetrics> =
+            esnap.map(|s| s.apps.into_iter().map(|a| (a.id.clone(), a)).collect()).unwrap_or_default();
+        let mut reg_cache: HashMap<String, (String, bool)> = HashMap::new();
         self.sync_group_solvers_cached(
             group_id,
             live_hub,
             preserve_active_offsets,
-            &existing_eps,
+            force_upsert_active,
+            track_bulk,
+            &existing_streams,
+            &existing_apps,
             &mut reg_cache,
             true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_group_solvers_cached(
         &self,
         group_id: &str,
         live_hub: &LiveHub,
         preserve_active_offsets: bool,
-        existing_engine_eps: &HashSet<String>,
-        registered_cache: &mut HashMap<String, String>,
+        force_upsert_active: bool,
+        track_bulk: bool,
+        existing_engine_streams: &HashMap<String, (String, bool)>,
+        existing_engine_apps: &HashMap<String, EngineAppMetrics>,
+        registered_cache: &mut HashMap<String, (String, bool)>,
         run_final_sync: bool,
     ) -> Result<(), String> {
-        let (group, stream_map, focused_snapshot, _, instance_dirs) =
+        let (group, stream_map, focused_snapshot, _, instance_dirs, changed_opts) =
             self.prepare_group_instance_opts(group_id, preserve_active_offsets)?;
 
         if !group.instances.iter().any(|i| i.enabled) {
             return self.stop_group(group_id, live_hub);
         }
 
-        let mut resolve_ep = |sid: &str, rec_raw: bool| -> Result<String, String> {
-            if !rec_raw {
-                if let Some(ep) = registered_cache.get(sid) {
-                    return Ok(ep.clone());
-                }
-                if let Some(stm) = stream_map.get(sid) {
-                    let ep = canonical_endpoint(&stm.caster_host, stm.caster_port, &stm.mountpoint);
-                    if existing_engine_eps.contains(&ep.to_ascii_lowercase()) {
-                        registered_cache.insert(sid.to_string(), ep.clone());
-                        return Ok(ep);
-                    }
-                }
+        // Phase 1: Deduplicate every stream referenced by enabled instances in this group and record
+        // whether ANY referencing instance needs raw recording (`storage >= 2`), fixing the `rec_raw`
+        // cache bypass that previously re-upserted shared SSR streams N times.
+        let mut needed_streams: HashMap<String, bool> = HashMap::new();
+        let mut mark_stream = |sid: &str, need_rec: bool| {
+            let entry = needed_streams.entry(sid.to_string()).or_insert(false);
+            if need_rec {
+                *entry = true;
             }
-            let ep = self.ensure_stream_registered_in_engine(sid, rec_raw)?;
-            registered_cache.insert(sid.to_string(), ep.clone());
-            Ok(ep)
         };
-
         if let Some(eph_id) = &group.default_eph_stream_id {
-            let _ = resolve_ep(eph_id, false)?;
+            mark_stream(eph_id, false);
         }
-
-        let mut upserted_apps = 0usize;
-        for inst in &group.instances {
-            if !inst.enabled {
-                let _ = self.daemon.stop_app(&inst.id);
+        for inst in group.instances.iter().filter(|i| i.enabled) {
+            if !instance_dirs.contains_key(&inst.id) {
                 continue;
             }
-            let Some((inst_dir, opt_file, _)) = instance_dirs.get(&inst.id) else {
-                continue;
-            };
             let profile = inst.profile_override.as_ref().unwrap_or(&group.default_profile);
             let storage = inst.storage_level_override.unwrap_or(group.storage_level);
             let rec_raw = storage >= 2;
-
-            let rove_ep = resolve_ep(&inst.obs_stream_id, rec_raw)?;
-            let mut base_ep = None;
-            let mut prod_ep = None;
-            let mut bias_ep = None;
-            let mut atmo_ep = None;
-
-            if profile.mode == "RTK" {
+            mark_stream(&inst.obs_stream_id, rec_raw);
+            if matches!(profile.mode.as_str(), "RTK" | "RTD") {
                 if let Some(bid) =
                     inst.base_obs_stream_id.as_ref().or(group.default_base_obs_stream_id.as_ref())
                 {
-                    base_ep = Some(resolve_ep(bid, rec_raw)?);
+                    mark_stream(bid, rec_raw);
                 }
             } else if profile.mode != "SPP" {
                 if let Some(pid) =
                     inst.product_stream_id.as_ref().or(group.default_product_stream_id.as_ref())
                 {
-                    prod_ep = Some(resolve_ep(pid, rec_raw)?);
+                    mark_stream(pid, rec_raw);
                 }
                 if let Some(bid) = inst
                     .bias_stream_id
@@ -3506,7 +4264,7 @@ impl StreamHub {
                     .or(group.default_bias_stream_id.as_ref())
                     .filter(|id| stream_map.contains_key(*id))
                 {
-                    bias_ep = Some(resolve_ep(bid, false)?);
+                    mark_stream(bid, false);
                 }
                 if let Some(aid) = inst
                     .atmo_stream_id
@@ -3514,11 +4272,151 @@ impl StreamHub {
                     .or(group.default_atmo_stream_id.as_ref())
                     .filter(|id| stream_map.contains_key(*id))
                 {
-                    atmo_ep = Some(resolve_ep(aid, false)?);
+                    mark_stream(aid, false);
+                }
+            }
+        }
+
+        // Build stream registration batch (`autostart=false`) under one lock pass with O(G + S) masks.
+        let mut stream_reg_specs: Vec<(String, String, bool, EngineStreamUpsert)> = Vec::new();
+        {
+            let inner = self.inner.lock().unwrap();
+            let desired_masks = Self::compute_all_effective_stream_masks_locked(&inner);
+            for (sid, need_rec_raw) in &needed_streams {
+                if let Some((_, cached_rec)) = registered_cache.get(sid) {
+                    if !*need_rec_raw || *cached_rec {
+                        continue;
+                    }
+                }
+                let Some(cfg) = stream_map.get(sid) else {
+                    return Err(format!("指定的数据流 ({sid}) 不存在"));
+                };
+                let ep = canonical_endpoint(&cfg.caster_host, cfg.caster_port, &cfg.mountpoint);
+                let desired_mask = desired_masks.get(sid).cloned().unwrap_or_else(|| cfg.data_type.clone());
+                let effective_rec = cfg.record_raw || *need_rec_raw;
+                if let Some((cur_mask, cur_rec)) = existing_engine_streams.get(&ep.to_ascii_lowercase()) {
+                    if Self::stream_mask_covers(cur_mask, &desired_mask) && (!effective_rec || *cur_rec) {
+                        registered_cache.insert(sid.clone(), (ep, *cur_rec));
+                        continue;
+                    }
+                }
+                let creds = if cfg.anonymous {
+                    None
+                } else {
+                    Self::select_account_locked(
+                        &inner,
+                        &cfg.caster_host,
+                        cfg.caster_port,
+                        cfg.account_id.as_deref(),
+                        &cfg.id,
+                    )
+                };
+                stream_reg_specs.push((
+                    sid.clone(),
+                    ep,
+                    effective_rec,
+                    EngineStreamUpsert {
+                        id: cfg.id.clone(),
+                        host: cfg.caster_host.clone(),
+                        port: cfg.caster_port,
+                        mount: cfg.mountpoint.clone(),
+                        account_id: creds.as_ref().map(|(aid, _, _)| aid.clone()),
+                        user: creds.as_ref().map(|(_, u, _)| u.clone()),
+                        pass: creds.as_ref().map(|(_, _, p)| p.clone()),
+                        mask: Some(desired_mask),
+                        format: engine_format_for_stream(cfg).map(str::to_string),
+                        request_mode: cfg.request_mode.clone(),
+                        send_gga: Some(cfg.nmea),
+                        lat: cfg.latitude,
+                        lon: cfg.longitude,
+                        record_raw: Some(effective_rec),
+                        autostart: false,
+                    },
+                ));
+            }
+        }
+
+        for chunk in stream_reg_specs.chunks(16) {
+            if track_bulk && self.bulk_cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let specs: Vec<EngineStreamUpsert> = chunk.iter().map(|(_, _, _, s)| s.clone()).collect();
+            let outcomes = self.daemon.upsert_streams_batch(&specs)?;
+            for ((sid, ep, eff_rec, _), outcome) in chunk.iter().zip(outcomes.into_iter()) {
+                outcome?;
+                registered_cache.insert(sid.clone(), (ep.clone(), *eff_rec));
+            }
+        }
+
+        // Helper to resolve already-registered endpoint for an instance.
+        let ep_for = |sid: &str| -> Result<String, String> {
+            if let Some((ep, _)) = registered_cache.get(sid) {
+                return Ok(ep.clone());
+            }
+            let Some(cfg) = stream_map.get(sid) else {
+                return Err(format!("指定的数据流 ({sid}) 不存在"));
+            };
+            Ok(canonical_endpoint(&cfg.caster_host, cfg.caster_port, &cfg.mountpoint))
+        };
+
+        // Phase 2: Stop disabled active apps in one pipelined batch, and collect only needed app upserts.
+        let mut apps_to_stop: Vec<String> = Vec::new();
+        let mut apps_to_upsert: Vec<EngineAppUpsert> = Vec::new();
+        let mut skipped_apps = 0usize;
+
+        for inst in &group.instances {
+            if !inst.enabled {
+                let is_active_in_engine = existing_engine_apps
+                    .get(&inst.id)
+                    .is_some_and(|a| !matches!(a.state.as_str(), "STOPPED" | "FAULT"));
+                if is_active_in_engine || existing_engine_apps.is_empty() {
+                    apps_to_stop.push(inst.id.clone());
+                }
+                continue;
+            }
+            let Some((inst_dir, opt_file, _)) = instance_dirs.get(&inst.id) else {
+                continue;
+            };
+            let profile = inst.profile_override.as_ref().unwrap_or(&group.default_profile);
+            let storage = inst.storage_level_override.unwrap_or(group.storage_level);
+
+            let rove_ep = ep_for(&inst.obs_stream_id)?;
+            let mut base_ep = None;
+            let mut prod_ep = None;
+            let mut bias_ep = None;
+            let mut atmo_ep = None;
+
+            if matches!(profile.mode.as_str(), "RTK" | "RTD") {
+                if let Some(bid) =
+                    inst.base_obs_stream_id.as_ref().or(group.default_base_obs_stream_id.as_ref())
+                {
+                    base_ep = Some(ep_for(bid)?);
+                }
+            } else if profile.mode != "SPP" {
+                if let Some(pid) =
+                    inst.product_stream_id.as_ref().or(group.default_product_stream_id.as_ref())
+                {
+                    prod_ep = Some(ep_for(pid)?);
+                }
+                if let Some(bid) = inst
+                    .bias_stream_id
+                    .as_ref()
+                    .or(group.default_bias_stream_id.as_ref())
+                    .filter(|id| stream_map.contains_key(*id))
+                {
+                    bias_ep = Some(ep_for(bid)?);
+                }
+                if let Some(aid) = inst
+                    .atmo_stream_id
+                    .as_ref()
+                    .or(group.default_atmo_stream_id.as_ref())
+                    .filter(|id| stream_map.contains_key(*id))
+                {
+                    atmo_ep = Some(ep_for(aid)?);
                 }
             }
 
-            self.daemon.upsert_app(&EngineAppUpsert {
+            let spec = EngineAppUpsert {
                 id: inst.id.clone(),
                 station: inst.station.clone(),
                 label: inst.label.clone(),
@@ -3533,10 +4431,40 @@ impl StreamHub {
                 focused: Some(focused_snapshot.contains(&inst.id)),
                 autostart: true,
                 overrides: Vec::new(),
-            })?;
-            upserted_apps += 1;
-            if upserted_apps % 20 == 0 {
-                std::thread::sleep(Duration::from_millis(2));
+            };
+
+            if !force_upsert_active
+                && existing_engine_apps
+                    .get(&inst.id)
+                    .is_some_and(|ex| Self::app_already_matches(ex, &spec, changed_opts.contains(&inst.id)))
+            {
+                skipped_apps += 1;
+                continue;
+            }
+            apps_to_upsert.push(spec);
+        }
+
+        if !apps_to_stop.is_empty() {
+            let _ = self.daemon.stop_apps_batch(&apps_to_stop);
+        }
+
+        if track_bulk && skipped_apps > 0 {
+            let mut bl = self.bulk_launch.lock().unwrap();
+            bl.solvers_skipped += skipped_apps;
+            bl.solvers_done = (bl.solvers_done + skipped_apps).min(bl.solvers_total);
+        }
+
+        for chunk in apps_to_upsert.chunks(12) {
+            if track_bulk && self.bulk_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let outcomes = self.daemon.upsert_apps_batch(chunk)?;
+            for outcome in outcomes {
+                outcome?;
+            }
+            if track_bulk {
+                let mut bl = self.bulk_launch.lock().unwrap();
+                bl.solvers_done = (bl.solvers_done + chunk.len()).min(bl.solvers_total);
             }
         }
 
@@ -3551,7 +4479,7 @@ impl StreamHub {
             grt.instance_dirs = instance_dirs;
         }
         if run_final_sync {
-            self.sync_from_engine();
+            self.sync_from_engine_fresh();
             let _ = self.focus_instances(HubFocus::Refresh, live_hub);
         }
         Ok(())
@@ -3594,15 +4522,24 @@ impl StreamHub {
             }
             ids
         };
-        for iid in inst_ids {
-            let _ = self.daemon.stop_app(&iid);
+        if !inst_ids.is_empty() {
+            let _ = self.daemon.stop_apps_batch(&inst_ids);
         }
         let _ = self.focus_instances(HubFocus::Refresh, live_hub);
         Ok(())
     }
 
     pub fn start_group_all(&self, group_id: &str, live_hub: &LiveHub) -> Result<(), String> {
-        let was_running = {
+        self.start_group_all_internal(group_id, live_hub, false)
+    }
+
+    fn start_group_all_internal(
+        &self,
+        group_id: &str,
+        live_hub: &LiveHub,
+        track_bulk: bool,
+    ) -> Result<(), String> {
+        let (was_running, total_insts) = {
             let mut inner = self.inner.lock().unwrap();
             let was_running = inner
                 .group_rt
@@ -3614,21 +4551,40 @@ impl StreamHub {
             if grp.instances.is_empty() {
                 return Err("分组内尚无测站实例，请先添加测站".into());
             }
+            let total = grp.instances.len();
+            let mut dirty = false;
             for inst in &mut grp.instances {
-                inst.enabled = true;
+                if !inst.enabled {
+                    inst.enabled = true;
+                    dirty = true;
+                }
             }
-            self.save_config_locked(&inner);
-            was_running
+            if dirty {
+                self.save_config_locked(&inner);
+            }
+            (was_running, total)
         };
-        self.sync_group_solvers(group_id, live_hub, was_running)
+        if track_bulk {
+            let mut bl = self.bulk_launch.lock().unwrap();
+            bl.phase = "solvers".into();
+            bl.solvers_total = total_insts;
+            bl.solvers_done = 0;
+            bl.solvers_skipped = 0;
+        }
+        self.sync_group_solvers_with_mode(group_id, live_hub, was_running, false, track_bulk)
     }
 
     pub fn start_all_groups(&self, live_hub: &LiveHub) -> Result<usize, String> {
+        self.start_all_groups_internal(live_hub, false)
+    }
+
+    fn start_all_groups_internal(&self, live_hub: &LiveHub, track_bulk: bool) -> Result<usize, String> {
         // Mark all target groups/instances enabled and save config ONCE (avoiding N×760 KiB rewrites).
-        let targets: Vec<(String, bool)> = {
+        let (targets, total_solvers): (Vec<(String, bool)>, usize) = {
             let mut inner = self.inner.lock().unwrap();
             let mut list = Vec::new();
             let mut dirty = false;
+            let mut solver_count = 0usize;
             let running_gids: HashSet<String> = inner
                 .group_rt
                 .iter()
@@ -3648,6 +4604,7 @@ impl StreamHub {
                             dirty = true;
                         }
                     }
+                    solver_count += g.instances.len();
                     list.push((g.id.clone(), was_running));
                 }
             }
@@ -3660,34 +4617,197 @@ impl StreamHub {
             if dirty {
                 self.save_config_locked(&inner);
             }
-            list
+            (list, solver_count)
         };
         if targets.is_empty() {
             return Ok(0);
         }
+        if track_bulk {
+            let mut bl = self.bulk_launch.lock().unwrap();
+            bl.phase = "solvers".into();
+            bl.solvers_total = total_solvers;
+            bl.solvers_done = 0;
+            bl.solvers_skipped = 0;
+        }
 
-        let existing_eps: HashSet<String> = self
-            .daemon
-            .snapshot_if_running(Duration::from_millis(500))
-            .map(|s| s.streams.into_iter().map(|st| st.endpoint.to_ascii_lowercase()).collect())
+        let esnap = self.daemon.snapshot_if_running(Duration::from_millis(500));
+        let existing_streams: HashMap<String, (String, bool)> = esnap
+            .as_ref()
+            .map(|s| {
+                s.streams
+                    .iter()
+                    .map(|st| (st.endpoint.to_ascii_lowercase(), (st.data_type.clone(), st.record_raw)))
+                    .collect()
+            })
             .unwrap_or_default();
-        let mut reg_cache: HashMap<String, String> = HashMap::new();
+        let existing_apps: HashMap<String, EngineAppMetrics> =
+            esnap.map(|s| s.apps.into_iter().map(|a| (a.id.clone(), a)).collect()).unwrap_or_default();
+        let mut reg_cache: HashMap<String, (String, bool)> = HashMap::new();
 
         let mut started = 0usize;
         for (gid, was_running) in targets {
+            if track_bulk && self.bulk_cancel.load(Ordering::Relaxed) {
+                break;
+            }
             self.sync_group_solvers_cached(
                 &gid,
                 live_hub,
                 was_running,
-                &existing_eps,
+                false,
+                track_bulk,
+                &existing_streams,
+                &existing_apps,
                 &mut reg_cache,
                 false,
             )?;
             started += 1;
         }
-        self.sync_from_engine();
-        let _ = self.focus_instances(HubFocus::Refresh, live_hub);
+        if !track_bulk {
+            self.sync_from_engine_fresh();
+            let _ = self.focus_instances(HubFocus::Refresh, live_hub);
+        }
         Ok(started)
+    }
+
+    /// Non-blocking solvers-first bulk orchestrator for the UI:
+    /// 1) Initializes & starts all target `GNSSApp` solvers BEFORE dialing stopped streams so
+    ///    `AcquireAllWorkersBarrier` sees zero in-flight epochs (< 0.01 ms per station).
+    /// 2) Pipelined-starts all required streams so every station begins solving concurrently.
+    /// Returns immediately while updating `bulk_launch` progress in `StreamHubSnapshot`.
+    pub fn launch_bulk(&self, req: HubBulkLaunchRequest, live_hub: LiveHub) -> HubBulkLaunchStartResult {
+        let job_id = {
+            let mut bl = self.bulk_launch.lock().unwrap();
+            if bl.active {
+                return HubBulkLaunchStartResult {
+                    accepted: false,
+                    already_running: true,
+                    job_id: bl.job_id,
+                    message: format!("后台正在执行「{}」，请稍候或先取消当前批次", bl.label),
+                };
+            }
+            bl.job_id = bl.job_id.wrapping_add(1).max(1);
+            bl.active = true;
+            bl.dismissed = false;
+            bl.label = if req.label.trim().is_empty() {
+                "批量拉起".into()
+            } else {
+                req.label.trim().to_string()
+            };
+            bl.phase = "preparing".into();
+            bl.solvers_done = 0;
+            bl.solvers_total = 0;
+            bl.solvers_skipped = 0;
+            bl.streams_done = 0;
+            bl.streams_total = req.stream_ids.len();
+            bl.streams_skipped = 0;
+            bl.started_at = Some(Instant::now());
+            bl.finished_at = None;
+            bl.elapsed_ms = 0;
+            bl.message = None;
+            bl.error = None;
+            self.bulk_cancel.store(false, Ordering::SeqCst);
+            bl.job_id
+        };
+
+        let hub = self.clone();
+        let _ = std::thread::Builder::new().name("hub-bulk-launch".into()).spawn(move || {
+            let res: Result<(), String> = (|| {
+                match req.mode.as_str() {
+                    "all_groups" => {
+                        let _ = hub.start_all_groups_internal(&live_hub, true)?;
+                    }
+                    "group" => {
+                        let gid = req.group_id.as_deref().ok_or("缺少目标分组 ID")?;
+                        hub.start_group_all_internal(gid, &live_hub, true)?;
+                    }
+                    "instances" => {
+                        let _ =
+                            hub.batch_toggle_instances_internal(&req.instance_ids, true, &live_hub, true)?;
+                    }
+                    "streams_only" => {}
+                    other => return Err(format!("不支持的批量拉起模式：{other}")),
+                }
+
+                if !hub.bulk_cancel.load(Ordering::Relaxed) && !req.stream_ids.is_empty() {
+                    let _ = hub.batch_toggle_streams_tracked(&req.stream_ids, true, true)?;
+                }
+                Ok(())
+            })();
+
+            hub.sync_from_engine_fresh();
+            let _ = hub.focus_instances(HubFocus::Refresh, &live_hub);
+
+            let cancelled = hub.bulk_cancel.load(Ordering::Relaxed);
+            let mut bl = hub.bulk_launch.lock().unwrap();
+            if bl.job_id == job_id {
+                let elapsed = bl.started_at.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
+                bl.active = false;
+                bl.elapsed_ms = elapsed;
+                bl.finished_at = Some(Instant::now());
+                let secs = (elapsed as f64) / 1000.0;
+                match res {
+                    Ok(()) if cancelled => {
+                        bl.phase = "cancelled".into();
+                        bl.message = Some(format!(
+                            "已取消：已处理测站 {}/{}、数据流 {}/{}（{:.1}s）",
+                            bl.solvers_done, bl.solvers_total, bl.streams_done, bl.streams_total, secs
+                        ));
+                    }
+                    Ok(()) => {
+                        bl.phase = "done".into();
+                        let mut parts = Vec::new();
+                        if bl.solvers_total > 0 {
+                            let fresh = bl.solvers_done.saturating_sub(bl.solvers_skipped);
+                            if bl.solvers_skipped > 0 {
+                                parts.push(format!("测站新起 {} / 跳过已在跑 {}", fresh, bl.solvers_skipped));
+                            } else {
+                                parts.push(format!("已起 {} 站", bl.solvers_done));
+                            }
+                        }
+                        if bl.streams_total > 0 {
+                            let fresh = bl.streams_done.saturating_sub(bl.streams_skipped);
+                            if bl.streams_skipped > 0 {
+                                parts.push(format!("数据流新开 {} / 跳过在线 {}", fresh, bl.streams_skipped));
+                            } else {
+                                parts.push(format!("已开 {} 路流", bl.streams_done));
+                            }
+                        }
+                        let detail = if parts.is_empty() {
+                            "所有目标已在运行中".to_string()
+                        } else {
+                            parts.join(" · ")
+                        };
+                        bl.message = Some(format!("{detail}（耗时 {secs:.1}s）"));
+                    }
+                    Err(err) => {
+                        bl.phase = "error".into();
+                        bl.error = Some(err);
+                    }
+                }
+            }
+        });
+
+        HubBulkLaunchStartResult {
+            accepted: true,
+            already_running: false,
+            job_id,
+            message: "已受理批量拉起任务，正在后台高速下发".into(),
+        }
+    }
+
+    pub fn cancel_bulk_launch(&self) -> bool {
+        let active = self.bulk_launch.lock().unwrap().active;
+        if active {
+            self.bulk_cancel.store(true, Ordering::SeqCst);
+        }
+        active
+    }
+
+    pub fn dismiss_bulk_launch(&self) {
+        let mut bl = self.bulk_launch.lock().unwrap();
+        if !bl.active {
+            bl.dismissed = true;
+        }
     }
 
     pub fn batch_toggle_instances(
@@ -3696,11 +4816,21 @@ impl StreamHub {
         enabled: bool,
         live_hub: &LiveHub,
     ) -> Result<usize, String> {
+        self.batch_toggle_instances_internal(instance_ids, enabled, live_hub, false)
+    }
+
+    fn batch_toggle_instances_internal(
+        &self,
+        instance_ids: &[String],
+        enabled: bool,
+        live_hub: &LiveHub,
+        track_bulk: bool,
+    ) -> Result<usize, String> {
         let target_set: HashSet<&str> = instance_ids.iter().map(String::as_str).collect();
         if target_set.is_empty() {
             return Ok(0);
         }
-        let mut actions: Vec<(String, bool, bool)> = Vec::new();
+        let mut actions: Vec<(String, bool, bool, usize)> = Vec::new();
         let mut changed = 0usize;
         {
             let mut inner = self.inner.lock().unwrap();
@@ -3734,23 +4864,72 @@ impl StreamHub {
                         }
                     }
                 }
-                let any_left = grp.instances.iter().any(|i| i.enabled);
-                actions.push((grp.id.clone(), was_running, any_left));
+                let enabled_cnt = grp.instances.iter().filter(|i| i.enabled).count();
+                actions.push((grp.id.clone(), was_running, enabled_cnt > 0, enabled_cnt));
             }
             if !actions.is_empty() {
                 self.save_config_locked(&inner);
             }
         }
-        for (gid, was_running, any_left) in actions {
+        if track_bulk {
+            let total_enabled: usize = actions.iter().map(|(_, _, _, cnt)| *cnt).sum();
+            let mut bl = self.bulk_launch.lock().unwrap();
+            bl.phase = "solvers".into();
+            bl.solvers_total = total_enabled;
+            bl.solvers_done = 0;
+            bl.solvers_skipped = 0;
+        }
+        let esnap = self.daemon.snapshot_if_running(Duration::from_millis(500));
+        let existing_streams: HashMap<String, (String, bool)> = esnap
+            .as_ref()
+            .map(|s| {
+                s.streams
+                    .iter()
+                    .map(|st| (st.endpoint.to_ascii_lowercase(), (st.data_type.clone(), st.record_raw)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let existing_apps: HashMap<String, EngineAppMetrics> =
+            esnap.map(|s| s.apps.into_iter().map(|a| (a.id.clone(), a)).collect()).unwrap_or_default();
+        let mut reg_cache: HashMap<String, (String, bool)> = HashMap::new();
+
+        for (gid, was_running, any_left, _) in actions {
+            if track_bulk && self.bulk_cancel.load(Ordering::Relaxed) {
+                break;
+            }
             if was_running {
                 if any_left {
-                    self.sync_group_solvers(&gid, live_hub, true)?;
+                    self.sync_group_solvers_cached(
+                        &gid,
+                        live_hub,
+                        true,
+                        false,
+                        track_bulk,
+                        &existing_streams,
+                        &existing_apps,
+                        &mut reg_cache,
+                        false,
+                    )?;
                 } else {
                     self.stop_group(&gid, live_hub)?;
                 }
             } else if enabled && any_left {
-                self.sync_group_solvers(&gid, live_hub, false)?;
+                self.sync_group_solvers_cached(
+                    &gid,
+                    live_hub,
+                    false,
+                    false,
+                    track_bulk,
+                    &existing_streams,
+                    &existing_apps,
+                    &mut reg_cache,
+                    false,
+                )?;
             }
+        }
+        if !track_bulk {
+            self.sync_from_engine_fresh();
+            let _ = self.focus_instances(HubFocus::Refresh, live_hub);
         }
         Ok(changed)
     }
@@ -3888,47 +5067,62 @@ impl StreamHub {
         if let Some((lat, lon)) = position {
             response.write_gga(&ntrip_transport::gga(lat, lon)).await?;
         }
-        let fmt = normalize_stream_format(input.format.as_deref());
         let prod_type = input.product_type.as_deref().unwrap_or("SSR").to_ascii_uppercase();
-        let requires_rtcm = fmt == "RTCM3" && !matches!(prod_type.as_str(), "HAS" | "B2B");
+        let label = credentials.as_ref().map_or("匿名", |(label, _, _)| label.as_str());
         let mut scanner = RtcmStreamScanner::new();
+        let mut probe_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut total_bytes: usize = 0;
         let mut buf = [0; 8192];
-        tokio::time::timeout(Duration::from_secs(15), async {
+        let detect_sync_label = |data: &[u8]| -> Option<&'static str> {
+            if data.windows(3).any(|w| w == [0xAA, 0x44, 0xB5] || w == [0xAA, 0x44, 0x12]) {
+                Some("Unicore/Sino")
+            } else if data.windows(2).any(|w| w == [0xB5, 0x62]) {
+                Some("UBX")
+            } else if data.windows(2).any(|w| w == b"$@") {
+                Some("SBF")
+            } else {
+                None
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(15), async {
             while let Some(bytes) = response.read(&mut buf).await? {
-                if requires_rtcm {
-                    if scanner.feed(&bytes) > 0 {
-                        let label = credentials.as_ref().map_or("匿名", |(label, _, _)| label.as_str());
-                        return Ok(format!("连接成功，已收到有效 RTCM3 帧（{label}）"));
-                    }
-                } else if !bytes.is_empty() {
-                    let label = credentials.as_ref().map_or("匿名", |(label, _, _)| label.as_str());
-                    let fmt_label = if matches!(prod_type.as_str(), "HAS" | "B2B") {
-                        prod_type.as_str()
-                    } else {
-                        fmt.as_str()
-                    };
+                if bytes.is_empty() {
+                    continue;
+                }
+                total_bytes += bytes.len();
+                if scanner.feed(&bytes) > 0 {
+                    return Ok(format!("连接成功，已收到有效 RTCM3 帧（{label}）"));
+                }
+                if probe_buf.len() < 4096 {
+                    let take = (4096 - probe_buf.len()).min(bytes.len());
+                    probe_buf.extend_from_slice(&bytes[..take]);
+                }
+                if let Some(proto) = detect_sync_label(&probe_buf) {
+                    return Ok(format!("连接成功，已收到 {total_bytes} 字节 {proto} 帧载荷（{label}）"));
+                }
+                if matches!(prod_type.as_str(), "HAS" | "B2B") {
                     return Ok(format!(
-                        "连接成功，已收到 {} 字节 {} 原始流载荷（{label}）",
-                        bytes.len(),
-                        fmt_label
+                        "连接成功，已收到 {total_bytes} 字节 {prod_type} 原始流载荷（{label}）"
                     ));
                 }
+                if total_bytes >= 512 {
+                    return Ok(format!("连接成功，已收到 {total_bytes} 字节原始流载荷（{label}）"));
+                }
             }
-            if requires_rtcm {
-                Err("握手成功后连接已关闭，未收到有效 RTCM3 帧".into())
+            if total_bytes > 0 {
+                Ok(format!("连接成功，已收到 {total_bytes} 字节原始流载荷（{label}）"))
             } else {
-                Err("握手成功后连接已关闭，未收到有效数据载荷".into())
+                Err("握手成功后连接已关闭，未收到任何数据载荷".into())
             }
         })
-        .await
-        .map_err(|_| {
-            if requires_rtcm {
-                "握手成功，但 15 秒内未收到有效 RTCM3 帧。请检查挂载点播发间隔、GGA 要求或切换帧格式"
-                    .to_string()
-            } else {
-                "握手成功，但 15 秒内未收到任何数据载荷。请检查挂载点播发状态".to_string()
+        .await;
+        match outcome {
+            Ok(res) => res,
+            Err(_) if total_bytes > 0 => {
+                Ok(format!("连接成功，已收到 {total_bytes} 字节原始流载荷（{label}）"))
             }
-        })?
+            Err(_) => Err("握手成功，但 15 秒内未收到任何数据载荷。请检查挂载点播发状态或 GGA 要求".into()),
+        }
     }
 
     /// Stop every running `GNSSApp` solver in one O(1) engine command while keeping all streams alive.
@@ -4022,7 +5216,7 @@ impl StreamHub {
             let label = inst.label.clone();
             let profile = inst.profile_override.as_ref().unwrap_or(&grp.default_profile);
             let sol_mode = match profile.mode.as_str() {
-                "RTK" => "RTK",
+                "RTK" | "RTD" => "RTK",
                 "SPP" => "SPP",
                 _ => "PPP",
             }
@@ -4123,15 +5317,74 @@ impl StreamHub {
         Self::reveal_path_in_os(latest.as_ref().map(|(_, p)| p.as_path()), &raw_dir)
     }
 
+    fn find_existing_instance_dir(
+        insts_root: &Path,
+        instance_id: &str,
+        claimed: &HashSet<PathBuf>,
+    ) -> Option<PathBuf> {
+        let exact = insts_root.join(instance_id);
+        if exact.is_dir() && !claimed.contains(&exact) {
+            return Some(exact);
+        }
+        let tag = instance_dir_tag(instance_id);
+        let suffix = format!("__{tag}");
+        let entries = fs::read_dir(insts_root).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && !claimed.contains(&p) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(&suffix) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_instance_dir(&self, group_id: &str, instance_id: &str) -> Option<PathBuf> {
+        {
+            let inner = self.inner.lock().unwrap();
+            if let Some(dir) = inner
+                .group_rt
+                .get(group_id)
+                .and_then(|grt| grt.instance_dirs.get(instance_id))
+                .map(|(d, _, _)| d.clone())
+                .filter(|d| d.is_dir())
+            {
+                return Some(dir);
+            }
+            if let Some(inst) = inner
+                .config
+                .groups
+                .iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.instances.iter().find(|i| i.id == instance_id))
+            {
+                let desired = self
+                    .hub_root
+                    .join(group_id)
+                    .join("instances")
+                    .join(readable_instance_dir_name(&inst.station, &inst.label, &inst.id));
+                if desired.is_dir() {
+                    return Some(desired);
+                }
+            }
+        }
+        Self::find_existing_instance_dir(
+            &self.hub_root.join(group_id).join("instances"),
+            instance_id,
+            &HashSet::new(),
+        )
+    }
+
     pub fn open_instance_folder(
         &self,
         group_id: &str,
         instance_id: &str,
     ) -> Result<OpenHubPathResult, String> {
-        let inst_dir = self.hub_root.join(group_id).join("instances").join(instance_id);
-        if !inst_dir.is_dir() {
+        let Some(inst_dir) = self.resolve_instance_dir(group_id, instance_id) else {
             return Err("该测站尚未生成解算输出目录，请先启动解算".into());
-        }
+        };
         let target = crate::results::find_latest_solution_log(&inst_dir).or_else(|| {
             let opt = inst_dir.join("instance.opt");
             opt.is_file().then_some(opt)
@@ -4209,7 +5462,7 @@ impl StreamHub {
                     };
                     let profile = inst.profile_override.as_ref().unwrap_or(&grp.default_profile);
                     let sol_mode = match profile.mode.as_str() {
-                        "RTK" => "RTK",
+                        "RTK" | "RTD" => "RTK",
                         "SPP" => "SPP",
                         _ => "PPP",
                     };
@@ -4422,6 +5675,7 @@ impl StreamHub {
             id: None,
             name: rove_mount.clone(),
             kind: "OBS".into(),
+            roles: Vec::new(),
             caster_host: rove_host,
             caster_port: rove_port,
             mountpoint: rove_mount.clone(),
@@ -4573,7 +5827,7 @@ impl StreamHub {
             let aport = get("ATMO_NTRIP_Port").parse::<u16>().unwrap_or(prod_port);
             let aacc =
                 add_account_if_needed(&ahost, aport, &get("ATMO_NTRIP_UserID"), &get("ATMO_NTRIP_Password"))?
-                    .or(prod_acc);
+                    .or_else(|| prod_acc.clone());
             let raw_dt = get("ATMO_NTRIP_DataType");
             let is_eph_only = raw_dt.eq_ignore_ascii_case("EPH");
             let sid = self.upsert_stream(HubStreamInput {
@@ -4596,24 +5850,64 @@ impl StreamHub {
             }
         }
 
+        let eph_mount = get("EPH_NTRIP_Mountpoint");
+        if !eph_mount.is_empty() {
+            let ehost = {
+                let h = get("EPH_NTRIP_CasterHost");
+                if !h.is_empty() {
+                    h
+                } else if !prod_host.is_empty() {
+                    prod_host.clone()
+                } else {
+                    get("ROVE_NTRIP_CasterHost")
+                }
+            };
+            let eport = get("EPH_NTRIP_Port").parse::<u16>().unwrap_or(if !prod_host.is_empty() {
+                prod_port
+            } else {
+                rove_port
+            });
+            let eacc =
+                add_account_if_needed(&ehost, eport, &get("EPH_NTRIP_UserID"), &get("EPH_NTRIP_Password"))?
+                    .or_else(|| if !prod_host.is_empty() { prod_acc.clone() } else { rove_acc.clone() });
+            let raw_dt = get("EPH_NTRIP_DataType");
+            let sid = self.upsert_stream(HubStreamInput {
+                id: None,
+                name: eph_mount.clone(),
+                kind: "EPH".into(),
+                caster_host: ehost,
+                caster_port: eport,
+                mountpoint: eph_mount,
+                account_id: eacc.clone(),
+                anonymous: Some(eacc.is_none()),
+                data_type: if raw_dt.is_empty() { "EPH".into() } else { raw_dt },
+                enabled: false,
+                ..Default::default()
+            })?;
+            eph_stream_id = Some(sid);
+        }
+
         let pmode = get("GNSS_PMode");
         let armode = get("GNSS_ARMode");
-        let use_iono =
-            matches!(get("GNSS_bUsePPPRTKIono").to_ascii_uppercase().as_str(), "ON" | "1" | "TRUE");
-        let use_trop =
-            matches!(get("GNSS_bUsePPPRTKTrop").to_ascii_uppercase().as_str(), "ON" | "1" | "TRUE");
-        let mode = if matches!(pmode.as_str(), "6" | "7" | "8") {
-            "RTK"
-        } else if pmode == "1" {
-            "SPP"
-        } else if use_iono || use_trop {
-            "PPP-RTK"
-        } else if armode != "0" && !armode.is_empty() {
-            "PPP-AR"
-        } else {
-            "PPP"
+        let mode = match pmode.as_str() {
+            "1" => "SPP",
+            "3" => "PPP-RTK",
+            "5" => "RTD",
+            "6" => "RTK",
+            _ => "PPP",
         };
-        let motion = if matches!(pmode.as_str(), "3" | "7") { "static" } else { "kinematic" };
+        let dynamics_val = normalize_tier(&get("GNSS_Dynamics"), options::DYNAMICS_VALUES);
+        let obs_quality_val = normalize_tier(&get("GNSS_ObsQuality"), options::OBS_QUALITY_VALUES);
+        let domain_val = normalize_tier(&get("GNSS_Domain"), options::DOMAIN_VALUES);
+        let environment_val = normalize_tier(&get("GNSS_Environment"), options::ENVIRONMENT_VALUES);
+        let motion = if dynamics_val == "STATIC" { "static" } else { "kinematic" };
+        let eff_ar = if matches!(pmode.as_str(), "1" | "5") {
+            "0".to_string()
+        } else if matches!(armode.as_str(), "0" | "1" | "2" | "3") {
+            armode.clone()
+        } else {
+            "2".to_string()
+        };
 
         let inst_id = format!("inst-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         {
@@ -4656,9 +5950,21 @@ impl StreamHub {
                 atmo_stream_id: atmo_override,
                 profile_override: Some(HubSolverProfile {
                     mode: mode.into(),
+                    ar_mode: Some(eff_ar),
                     motion: motion.into(),
-                    systems: "G,R,E,C,J".into(),
-                    elev_mask_deg: 10.0,
+                    obs_quality: obs_quality_val.into(),
+                    dynamics: dynamics_val.into(),
+                    domain: domain_val.into(),
+                    environment: environment_val.into(),
+                    systems: {
+                        let s = get("GNSS_SatSYS");
+                        if s.is_empty() {
+                            "G,E,C,J".into()
+                        } else {
+                            s
+                        }
+                    },
+                    elev_mask_deg: get("GNSS_ElevMask").parse().unwrap_or(10.0),
                     sample_interval_sec: get("GNSS_RoveSampleTime").parse().unwrap_or(1.0),
                     ssr_code_osb: matches!(
                         get("GNSS_bSSRCodeOSB").to_ascii_uppercase().as_str(),
@@ -4666,7 +5972,6 @@ impl StreamHub {
                     ),
                     base_opt_path: Some(doc.source_path),
                     atx_file_path: Some(get("GNSS_ATXFile")).filter(|s| !s.is_empty()),
-                    dcb_file_path: Some(get("GNSS_DCBFile")).filter(|s| !s.is_empty()),
                 }),
                 reference_xyz: ref_xyz,
                 base_xyz,
@@ -4908,7 +6213,7 @@ impl StreamHub {
             for inst in g.instances.iter().filter(|i| i.enabled) {
                 *solver_refs.entry(inst.obs_stream_id.clone()).or_default() += 1;
                 let profile = inst.profile_override.as_ref().unwrap_or(&g.default_profile);
-                if profile.mode == "RTK" {
+                if matches!(profile.mode.as_str(), "RTK" | "RTD") {
                     if let Some(bid) =
                         inst.base_obs_stream_id.as_ref().or(g.default_base_obs_stream_id.as_ref())
                     {
@@ -4998,6 +6303,7 @@ impl StreamHub {
                 id: stm.id.clone(),
                 name: stm.name.clone(),
                 kind: stm.kind.clone(),
+                roles: normalize_stream_roles(&stm.kind, &stm.roles, &stm.data_type),
                 caster_host: stm.caster_host.clone(),
                 caster_port: stm.caster_port,
                 mountpoint: stm.mountpoint.clone(),
@@ -5041,6 +6347,10 @@ impl StreamHub {
         let mut running_instances = 0usize;
         let mut fixed_instances = 0usize;
         let mut float_instances = 0usize;
+        let mut warn_instances = 0usize;
+        let mut error_instances = 0usize;
+        let mut starting_instances = 0usize;
+        let mut none_instances = 0usize;
         let mut spp_instances = 0usize;
         let mut groups = Vec::with_capacity(config.groups.len());
 
@@ -5058,14 +6368,14 @@ impl StreamHub {
 
                 let obs_err = stream_states.get(&inst.obs_stream_id).is_some_and(|s| s == "error");
                 let prod_err = profile.mode != "SPP"
-                    && profile.mode != "RTK"
+                    && !matches!(profile.mode.as_str(), "RTK" | "RTD")
                     && inst
                         .product_stream_id
                         .as_ref()
                         .or(grp.default_product_stream_id.as_ref())
                         .and_then(|pid| stream_states.get(pid))
                         .is_some_and(|s| s == "error");
-                let base_err = profile.mode == "RTK"
+                let base_err = matches!(profile.mode.as_str(), "RTK" | "RTD")
                     && inst
                         .base_obs_stream_id
                         .as_ref()
@@ -5094,11 +6404,25 @@ impl StreamHub {
 
                 if grp_running && inst.enabled {
                     running_instances += 1;
-                    match sol.as_str() {
-                        "FIX" | "HOLD" => fixed_instances += 1,
-                        "FLOAT" => float_instances += 1,
-                        "SPP" => spp_instances += 1,
-                        _ => {}
+                    match inst_state {
+                        "error" => error_instances += 1,
+                        "starting" => {
+                            starting_instances += 1;
+                            warn_instances += 1;
+                        }
+                        "running" => match sol.as_str() {
+                            "FIX" | "HOLD" => fixed_instances += 1,
+                            "FLOAT" => float_instances += 1,
+                            "SPP" => {
+                                spp_instances += 1;
+                                warn_instances += 1;
+                            }
+                            _ => {
+                                none_instances += 1;
+                                warn_instances += 1;
+                            }
+                        },
+                        _ => warn_instances += 1,
                     }
                 }
 
@@ -5217,6 +6541,7 @@ impl StreamHub {
         }
 
         let system = self.sample_system_telemetry();
+        let bulk_launch = self.bulk_launch.lock().unwrap().to_view();
         StreamHubSnapshot {
             updated_at: Utc::now().to_rfc3339(),
             retention_days: config.retention_days,
@@ -5236,10 +6561,15 @@ impl StreamHub {
                 running_instances,
                 fixed_instances,
                 float_instances,
+                warn_instances,
+                error_instances,
+                starting_instances,
+                none_instances,
                 spp_instances,
                 loopback_port: control_port,
             },
             system,
+            bulk_launch,
             accounts,
             streams,
             groups,
@@ -5331,7 +6661,7 @@ impl StreamHub {
                     };
                     let profile = inst.profile_override.as_ref().unwrap_or(&grp.default_profile);
                     let sol_mode = match profile.mode.as_str() {
-                        "RTK" => "RTK",
+                        "RTK" | "RTD" => "RTK",
                         "SPP" => "SPP",
                         _ => "PPP",
                     };
@@ -5440,13 +6770,66 @@ impl StreamHub {
         let _ = fs::create_dir_all(&raw_dir);
         let (raw_retention_days, sol_retention_days, inst_meta) = {
             let inner = self.inner.lock().unwrap();
-            let mut meta: HashMap<(String, String), (String, String, String)> = HashMap::new();
+            let stream_map: HashMap<&str, &StoredStream> =
+                inner.config.streams.iter().map(|s| (s.id.as_str(), s)).collect();
+            let stream_desc = |sid: Option<&str>| -> Option<String> {
+                let s = stream_map.get(sid?)?;
+                let primary = if !s.product_type.trim().is_empty() && s.product_type != "AUTO" {
+                    format!("{} · {}", s.product_type.trim(), s.mountpoint)
+                } else if !s.name.trim().is_empty() && s.name != s.mountpoint {
+                    s.name.clone()
+                } else {
+                    s.mountpoint.clone()
+                };
+                Some(primary)
+            };
+            let mut meta: HashMap<(String, String), (String, String, String, String, String, String)> =
+                HashMap::new();
             for grp in &inner.config.groups {
                 for inst in &grp.instances {
-                    meta.insert(
-                        (grp.id.clone(), inst.id.clone()),
-                        (grp.name.clone(), inst.station.clone(), inst.label.clone()),
+                    let profile = inst.profile_override.as_ref().unwrap_or(&grp.default_profile);
+                    let mode = if profile.mode == "PPP" && profile.effective_ar_mode() != "0" {
+                        "PPP-AR".to_string()
+                    } else {
+                        profile.mode.clone()
+                    };
+                    let mut prod_parts: Vec<String> = Vec::new();
+                    if let Some(p) = stream_desc(
+                        inst.product_stream_id.as_deref().or(grp.default_product_stream_id.as_deref()),
+                    ) {
+                        prod_parts.push(p);
+                    }
+                    if let Some(b) =
+                        stream_desc(inst.bias_stream_id.as_deref().or(grp.default_bias_stream_id.as_deref()))
+                    {
+                        if !prod_parts.iter().any(|x| x == &b) {
+                            prod_parts.push(format!("OSB:{b}"));
+                        }
+                    }
+                    if let Some(a) =
+                        stream_desc(inst.atmo_stream_id.as_deref().or(grp.default_atmo_stream_id.as_deref()))
+                    {
+                        prod_parts.push(format!("ATMO:{a}"));
+                    }
+                    if profile.mode == "RTK" {
+                        if let Some(base) = stream_desc(
+                            inst.base_obs_stream_id.as_deref().or(grp.default_base_obs_stream_id.as_deref()),
+                        ) {
+                            prod_parts.push(format!("BASE:{base}"));
+                        }
+                    }
+                    let product_label = prod_parts.join(" + ");
+                    let info = (
+                        inst.id.clone(),
+                        grp.name.clone(),
+                        inst.station.clone(),
+                        inst.label.clone(),
+                        mode,
+                        product_label,
                     );
+                    meta.insert((grp.id.clone(), inst.id.clone()), info.clone());
+                    let tag = instance_dir_tag(&inst.id);
+                    meta.insert((grp.id.clone(), tag), info);
                 }
             }
             (inner.config.retention_days, inner.config.sol_retention_days, meta)
@@ -5560,11 +6943,22 @@ impl StreamHub {
                     if !i_path.is_dir() {
                         continue;
                     }
-                    let iid = i_entry.file_name().to_string_lossy().to_string();
-                    let (group_name, station, label) = inst_meta
-                        .get(&(gid.clone(), iid.clone()))
+                    let dir_name = i_entry.file_name().to_string_lossy().to_string();
+                    let short_key = dir_name.rsplit("__").next().unwrap_or(&dir_name).to_string();
+                    let (iid, group_name, station, label, mode, product_label) = inst_meta
+                        .get(&(gid.clone(), dir_name.clone()))
+                        .or_else(|| inst_meta.get(&(gid.clone(), short_key)))
                         .cloned()
-                        .unwrap_or_else(|| (gid.clone(), iid.clone(), iid.clone()));
+                        .unwrap_or_else(|| {
+                            (
+                                dir_name.clone(),
+                                gid.clone(),
+                                dir_name.clone(),
+                                dir_name.clone(),
+                                String::new(),
+                                String::new(),
+                            )
+                        });
                     let Ok(files) = fs::read_dir(&i_path) else { continue };
                     for f_entry in files.flatten() {
                         let fp = f_entry.path();
@@ -5603,6 +6997,8 @@ impl StreamHub {
                                 instance_id: iid.clone(),
                                 station: station.clone(),
                                 label: label.clone(),
+                                mode: mode.clone(),
+                                product_label: product_label.clone(),
                                 size_bytes: len,
                                 modified_unix,
                             });
@@ -5624,7 +7020,14 @@ impl StreamHub {
 
         let mut days: Vec<HubStorageDaySummary> = day_map.into_values().collect();
         days.sort_by(|a, b| b.date.cmp(&a.date));
-        history_logs.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.station.cmp(&b.station)));
+        history_logs.sort_by(|a, b| {
+            b.date
+                .cmp(&a.date)
+                .then_with(|| a.station.cmp(&b.station))
+                .then_with(|| a.label.cmp(&b.label))
+                .then_with(|| a.product_label.cmp(&b.product_label))
+                .then_with(|| a.instance_id.cmp(&b.instance_id))
+        });
         let sys = self.sample_system_telemetry();
 
         HubStorageOverview {
@@ -5722,14 +7125,17 @@ impl StreamHub {
             }
         }
 
-        // 2. Gzip-compress completed past-day `.rtcm3` files (never touching today's active files).
+        // 2. Gzip-compress completed past-day `.rtcm3` files in parallel (never touching today's active files).
         if compress_past_raw {
-            fn compress_past(dir: &Path, today: &str, out: &mut HubStorageMaintenanceResult) {
+            use std::io::{BufReader, BufWriter, Read, Write};
+            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+            fn collect_past_raw(dir: &Path, today: &str, out: &mut Vec<(PathBuf, u64)>) {
                 let Ok(entries) = fs::read_dir(dir) else { return };
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_dir() {
-                        compress_past(&p, today, out);
+                        collect_past_raw(&p, today, out);
                         continue;
                     }
                     let fname_lc = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -5741,36 +7147,93 @@ impl StreamHub {
                         .split(['\\', '/'])
                         .find(|seg| seg.len() == 10 && seg.as_bytes()[4] == b'-' && seg.as_bytes()[7] == b'-')
                         .map(str::to_string);
-                    if file_date.as_deref().is_none_or(|d| d >= today) {
+                    let Some(d) = file_date.as_deref() else {
+                        continue;
+                    };
+                    if d == today {
                         continue;
                     }
                     let Ok(src_meta) = entry.metadata() else { continue };
-                    let orig_len = src_meta.len();
-                    let gz_path = PathBuf::from(format!("{}.gz", p.display()));
-                    let tmp_path = PathBuf::from(format!("{}.gz.tmp", p.display()));
-                    let ok = (|| -> std::io::Result<u64> {
-                        let mut reader = fs::File::open(&p)?;
-                        let writer = fs::File::create(&tmp_path)?;
-                        let mut enc = flate2::write::GzEncoder::new(writer, flate2::Compression::fast());
-                        std::io::copy(&mut reader, &mut enc)?;
-                        enc.finish()?;
-                        let gz_len = fs::metadata(&tmp_path)?.len();
-                        fs::rename(&tmp_path, &gz_path)?;
-                        fs::remove_file(&p)?;
-                        Ok(gz_len)
-                    })();
-                    match ok {
-                        Ok(gz_len) => {
-                            out.compressed_files += 1;
-                            out.saved_bytes = out.saved_bytes.saturating_add(orig_len.saturating_sub(gz_len));
-                        }
-                        Err(_) => {
-                            let _ = fs::remove_file(&tmp_path);
-                        }
+                    // Protect any future-dated file that is still actively being written (mtime < 10 min).
+                    if d > today
+                        && src_meta
+                            .modified()
+                            .ok()
+                            .and_then(|m| SystemTime::now().duration_since(m).ok())
+                            .is_none_or(|age| age < Duration::from_secs(600))
+                    {
+                        continue;
                     }
+                    out.push((p, src_meta.len()));
                 }
             }
-            compress_past(&raw_dir, &today_str, &mut res);
+
+            let mut jobs: Vec<(PathBuf, u64)> = Vec::new();
+            collect_past_raw(&raw_dir, &today_str, &mut jobs);
+            // Largest files first (LPT scheduling) so no single huge file tails at the end on 1 thread.
+            jobs.sort_by(|a, b| b.1.cmp(&a.1));
+
+            if !jobs.is_empty() {
+                // Cap workers at half the logical cores (2..=8) so live realtime solvers keep CPU headroom.
+                let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+                let workers = (avail / 2).clamp(2, 8).min(jobs.len());
+                let next_idx = AtomicUsize::new(0);
+                let compressed_files = AtomicU64::new(0);
+                let saved_bytes = AtomicU64::new(0);
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let jobs = &jobs;
+                        let next_idx = &next_idx;
+                        let compressed_files = &compressed_files;
+                        let saved_bytes = &saved_bytes;
+                        scope.spawn(move || {
+                            let mut buf = vec![0u8; 256 * 1024];
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                let Some((p, orig_len)) = jobs.get(idx) else { break };
+                                let gz_path = PathBuf::from(format!("{}.gz", p.display()));
+                                let tmp_path = PathBuf::from(format!("{}.gz.tmp", p.display()));
+                                let ok = (|| -> std::io::Result<u64> {
+                                    let mut reader = BufReader::with_capacity(256 * 1024, fs::File::open(p)?);
+                                    let writer =
+                                        BufWriter::with_capacity(256 * 1024, fs::File::create(&tmp_path)?);
+                                    let mut enc =
+                                        flate2::write::GzEncoder::new(writer, flate2::Compression::fast());
+                                    loop {
+                                        let n = reader.read(&mut buf)?;
+                                        if n == 0 {
+                                            break;
+                                        }
+                                        enc.write_all(&buf[..n])?;
+                                    }
+                                    let mut writer = enc.finish()?;
+                                    writer.flush()?;
+                                    drop(writer);
+                                    drop(reader);
+                                    let gz_len = fs::metadata(&tmp_path)?.len();
+                                    fs::rename(&tmp_path, &gz_path)?;
+                                    fs::remove_file(p)?;
+                                    Ok(gz_len)
+                                })();
+                                match ok {
+                                    Ok(gz_len) => {
+                                        compressed_files.fetch_add(1, Ordering::Relaxed);
+                                        saved_bytes
+                                            .fetch_add(orig_len.saturating_sub(gz_len), Ordering::Relaxed);
+                                    }
+                                    Err(_) => {
+                                        let _ = fs::remove_file(&tmp_path);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                res.compressed_files += compressed_files.load(Ordering::Relaxed);
+                res.saved_bytes = res.saved_bytes.saturating_add(saved_bytes.load(Ordering::Relaxed));
+            }
         }
 
         // 3. Clean expired raw files & optional expired SOL logs.
@@ -5965,6 +7428,98 @@ impl StreamHub {
         }
         let paths: Vec<String> = logs.into_iter().map(|p| options::display_path(&p)).collect();
         self.prepare_history_logs(paths, true, label)
+    }
+
+    /// Batch-prepare merged history logs for multiple hub instances with optional UTC date window [since_date, until_date].
+    pub fn prepare_batch_history_logs(
+        &self,
+        items: Vec<HubBatchHistoryItem>,
+        since_date: Option<String>,
+        until_date: Option<String>,
+    ) -> Result<HubBatchHistoryResult, String> {
+        if items.is_empty() {
+            return Err("请先选择至少 1 个测站实例".into());
+        }
+        let since = since_date.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let until = until_date.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mut out_paths = Vec::new();
+        let mut skipped = Vec::new();
+
+        fn log_date_token(path: &Path) -> Option<String> {
+            let name = path.file_name()?.to_string_lossy();
+            let bytes = name.as_bytes();
+            for i in 0..bytes.len().saturating_sub(9) {
+                if bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+                    && bytes[i + 4] == b'-'
+                    && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+                    && bytes[i + 7] == b'-'
+                    && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+                {
+                    return Some(name[i..i + 10].to_string());
+                }
+            }
+            for i in 0..bytes.len().saturating_sub(7) {
+                if bytes[i] == b'2' && bytes[i + 1] == b'0' && bytes[i..i + 8].iter().all(u8::is_ascii_digit)
+                {
+                    let m: u32 = name[i + 4..i + 6].parse().unwrap_or(0);
+                    let d: u32 = name[i + 6..i + 8].parse().unwrap_or(0);
+                    if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                        return Some(format!(
+                            "{}-{}-{}",
+                            &name[i..i + 4],
+                            &name[i + 4..i + 6],
+                            &name[i + 6..i + 8]
+                        ));
+                    }
+                }
+            }
+            fs::metadata(path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| chrono::DateTime::<Utc>::from_timestamp(d.as_secs() as i64, 0))
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+        }
+
+        for item in items {
+            let display_name = item.label.clone().unwrap_or_else(|| item.instance_id.clone());
+            let Some(dir) = self.resolve_instance_dir(&item.group_id, &item.instance_id) else {
+                skipped.push(display_name);
+                continue;
+            };
+            let mut logs = crate::results::find_solution_logs(&dir);
+            if since.is_some() || until.is_some() {
+                logs.retain(|p| {
+                    let Some(d) = log_date_token(p) else {
+                        return true;
+                    };
+                    if let Some(ref s) = since {
+                        if d.as_str() < s.as_str() {
+                            return false;
+                        }
+                    }
+                    if let Some(ref u) = until {
+                        if d.as_str() > u.as_str() {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            if logs.is_empty() {
+                skipped.push(display_name);
+                continue;
+            }
+            let raw_paths: Vec<String> = logs.into_iter().map(|p| options::display_path(&p)).collect();
+            match self.prepare_history_logs(raw_paths, true, Some(display_name.clone())) {
+                Ok(mut prepared) => out_paths.append(&mut prepared),
+                Err(_) => skipped.push(display_name),
+            }
+        }
+        if out_paths.is_empty() {
+            return Err("所选测站在该时间范围内均未找到可分析的历史解算日志".into());
+        }
+        Ok(HubBatchHistoryResult { paths: out_paths, skipped })
     }
 
     pub fn open_storage_root(&self, kind: &str) -> Result<OpenHubPathResult, String> {
@@ -6320,6 +7875,21 @@ pub async fn prepare_live_history_log(
 }
 
 #[tauri::command]
+pub async fn prepare_hub_batch_history_logs(
+    items: Vec<HubBatchHistoryItem>,
+    since_date: Option<String>,
+    until_date: Option<String>,
+    hub: tauri::State<'_, StreamHub>,
+) -> Result<HubBatchHistoryResult, String> {
+    let hub_clone = hub.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        hub_clone.prepare_batch_history_logs(items, since_date, until_date)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn open_hub_storage_root(
     kind: String,
     hub: tauri::State<'_, StreamHub>,
@@ -6609,6 +8179,25 @@ pub async fn start_all_hub_groups(
     tauri::async_runtime::spawn_blocking(move || hub_clone.start_all_groups(&live_clone))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn launch_hub_bulk(
+    request: HubBulkLaunchRequest,
+    hub: tauri::State<'_, StreamHub>,
+    live_hub: tauri::State<'_, LiveHub>,
+) -> HubBulkLaunchStartResult {
+    hub.launch_bulk(request, live_hub.inner().clone())
+}
+
+#[tauri::command]
+pub fn cancel_hub_bulk_launch(hub: tauri::State<'_, StreamHub>) -> bool {
+    hub.cancel_bulk_launch()
+}
+
+#[tauri::command]
+pub fn dismiss_hub_bulk_launch(hub: tauri::State<'_, StreamHub>) {
+    hub.dismiss_bulk_launch();
 }
 
 #[tauri::command]
@@ -6972,6 +8561,7 @@ mod tests {
                     id: "s-obs-run".into(),
                     name: "OBS-RUN".into(),
                     kind: "OBS".into(),
+                    roles: vec!["OBS".into()],
                     caster_host: "127.0.0.1".into(),
                     caster_port: 2101,
                     mountpoint: "OBS1".into(),
@@ -6995,6 +8585,7 @@ mod tests {
                     id: "s-obs-idle".into(),
                     name: "OBS-IDLE".into(),
                     kind: "OBS".into(),
+                    roles: vec!["OBS".into()],
                     caster_host: "127.0.0.1".into(),
                     caster_port: 2101,
                     mountpoint: "OBS2".into(),
@@ -7018,6 +8609,7 @@ mod tests {
                     id: "s-ssr-idle".into(),
                     name: "SSR-IDLE".into(),
                     kind: "SSR".into(),
+                    roles: vec!["SSR".into()],
                     caster_host: "127.0.0.1".into(),
                     caster_port: 2101,
                     mountpoint: "SSR1".into(),
@@ -7160,6 +8752,7 @@ mod tests {
                 id: None,
                 name: "WUH2".into(),
                 kind: "OBS".into(),
+                roles: Vec::new(),
                 caster_host: "caster.test.org".into(),
                 caster_port: 2101,
                 mountpoint: "WUH200CHN0".into(),
@@ -7883,13 +9476,24 @@ mod tests {
                 caster_port: port,
                 mountpoint: "UNI_RAW".into(),
                 anonymous: true,
-                format: Some("UNICORE".into()),
                 ..Default::default()
             })
             .await
             .unwrap();
-        assert!(res.contains("UNICORE 原始流载荷"), "{res}");
+        assert!(res.contains("Unicore/Sino 帧载荷"), "{res}");
         caster.await.unwrap();
+
+        // Standard/legacy streams omit engine `format` (using engine AUTO default),
+        // while HAS/B2b streams forward their product type.
+        let legacy_obs =
+            StoredStream { format: "RTCM3".into(), product_type: "SSR".into(), ..Default::default() };
+        assert_eq!(engine_format_for_stream(&legacy_obs), None);
+        let has_prod =
+            StoredStream { format: "RAW".into(), product_type: "HAS".into(), ..Default::default() };
+        assert_eq!(engine_format_for_stream(&has_prod), Some("HAS"));
+        let b2b_prod =
+            StoredStream { format: "UNICORE".into(), product_type: "B2B".into(), ..Default::default() };
+        assert_eq!(engine_format_for_stream(&b2b_prod), Some("B2B"));
 
         let stm_uni = hub
             .upsert_stream(HubStreamInput {
@@ -7899,7 +9503,6 @@ mod tests {
                 caster_port: port,
                 mountpoint: "UNI_OBS".into(),
                 anonymous: Some(true),
-                format: Some("UNICORE".into()),
                 data_type: "OBS|EPH".into(),
                 ..Default::default()
             })
@@ -7942,9 +9545,28 @@ mod tests {
             })
             .unwrap();
 
-        let (_, _, _, group_dir, _) = hub.prepare_group_instance_opts(&gid, false).unwrap();
-        let opt_text = fs::read_to_string(group_dir.join("instances/inst-u/instance.opt")).unwrap();
+        let (_, _, _, _group_dir, instance_dirs, _) = hub.prepare_group_instance_opts(&gid, false).unwrap();
+        let (inst_dir, opt_path, _) = &instance_dirs["inst-u"];
+        assert!(
+            inst_dir.file_name().unwrap().to_string_lossy().contains("UNI1"),
+            "readable dir expected: {}",
+            inst_dir.display()
+        );
+        let opt_text = fs::read_to_string(opt_path).unwrap();
         assert!(opt_text.contains("GNSS_BaseXYZ = -2267800.0000,5009320.0000,3220990.0000;"), "{opt_text}");
+        assert!(opt_text.contains("GNSS_PMode = 6;"), "{opt_text}");
+        assert!(opt_text.contains("GNSS_Dynamics = STATIC;"), "{opt_text}");
+
+        // Long shared instance ID prefixes (e.g. inst-ppp-chc-lab-*) must produce collision-free dirs.
+        let d1 = readable_instance_dir_name("LAB_ALLOY", "LAB_ALLOY · PPP-AR", "inst-ppp-chc-lab-alloy");
+        let d2 =
+            readable_instance_dir_name("LAB_UBX_X20", "LAB_UBX_X20 · PPP-AR", "inst-ppp-chc-lab-ubx-x20");
+        let d3 = readable_instance_dir_name("LAB_HX10", "LAB_HX10 · PPP-AR", "inst-ppp-chc-lab-hx10");
+        let tags: HashSet<&str> = [d1.as_str(), d2.as_str(), d3.as_str()]
+            .into_iter()
+            .map(|d| d.rsplit("__").next().unwrap())
+            .collect();
+        assert_eq!(tags.len(), 3, "tags collided: {d1}, {d2}, {d3}");
 
         let ppp_opt = StreamHub::build_instance_opt_text(
             &HubSolverProfile {
@@ -8614,10 +10236,9 @@ mod tests {
                 "EPH"
             };
             let (format, prod_type) = match raw_fmt.as_str() {
-                "HAS" => ("RAW", "HAS"),
-                "B2B" => ("RAW", "B2B"),
-                "UNICORE" => ("UNICORE", "SSR"),
-                _ => ("RTCM3", "SSR"),
+                "HAS" => ("AUTO", "HAS"),
+                "B2B" => ("AUTO", "B2B"),
+                _ => ("AUTO", "SSR"),
             };
 
             let station_code = if let Some(rest) = sec.name.strip_prefix("OBS_LAB_") {
@@ -8634,7 +10255,7 @@ mod tests {
 
             let display_name = match sec.name.as_str() {
                 "PROD_CHC_SSR" => "华测全球 SSR (SSRC00CHC1)".to_string(),
-                "PROD_PLANET_ATMO" => "欧洲区域大气 PPP-RTK (4073)".to_string(),
+                "PROD_PLANET_ATMO" => "PLANET 多区域大气 PPP-RTK (4073)".to_string(),
                 "PROD_IGS_WHU_SSR" => "武大实时轨钟 (SSRC00WHU0)".to_string(),
                 "PROD_IGS_WHU_OSB" => "武大实时相位/码偏差 (OSBC00WHU1)".to_string(),
                 "PROD_IGS_CNE_SSR" => "CNES 全球 SSR (SSRC00CNE1)".to_string(),
@@ -8654,6 +10275,7 @@ mod tests {
                     id: Some(hub_sid),
                     name: display_name,
                     kind: kind.into(),
+                    roles: Vec::new(),
                     caster_host: host,
                     caster_port: port,
                     mountpoint: mount,
@@ -8682,14 +10304,18 @@ mod tests {
         let atx_str = atx_path.is_file().then(|| options::engine_path(&atx_path).unwrap());
         let build_profile = |mode: &str| HubSolverProfile {
             mode: mode.into(),
+            ar_mode: Some(if mode == "PPP" { "0".into() } else { "2".into() }),
             motion: "kinematic".into(),
-            systems: "G,E,C".into(),
+            obs_quality: "DEFAULT".into(),
+            dynamics: "DEFAULT".into(),
+            domain: "DEFAULT".into(),
+            environment: "DEFAULT".into(),
+            systems: "G,E,C,J".into(),
             elev_mask_deg: 10.0,
             sample_interval_sec: 1.0,
             ssr_code_osb: false,
             base_opt_path: None,
             atx_file_path: atx_str.clone(),
-            dcb_file_path: None,
         };
 
         struct GroupDef {
@@ -9150,25 +10776,37 @@ mod tests {
         assert_eq!(hub.batch_toggle_stream_record(&[sid.clone()], false).unwrap(), 1);
         assert!(!hub.snapshot().streams.iter().find(|s| s.id == sid).unwrap().record_raw);
 
-        // Seed past-day flat raw file + today's active raw file in `engine/raw`.
+        // Seed past-day flat raw file + multiple past-day dated raw files + today's active raw file in `engine/raw`.
         let raw_dir = hub.daemon.raw_record_dir();
         let today = Utc::now().format("%Y-%m-%d").to_string();
         let today_compact = Utc::now().format("%Y%m%d").to_string();
         fs::create_dir_all(raw_dir.join(&today).join("OBS")).unwrap();
+        fs::create_dir_all(raw_dir.join("2025-01-03").join("OBS")).unwrap();
         let legacy_past = raw_dir.join("139_9_162_148_9902_SSRC00CHC1_20250102.rtcm3");
         let active_today = raw_dir.join(&today).join("OBS").join(format!("WUH2_{today_compact}.rtcm3"));
         fs::write(&legacy_past, vec![0xD3u8; 8192]).unwrap();
         fs::write(&active_today, vec![0xD3u8; 1024]).unwrap();
+        for idx in 0..5 {
+            let p = raw_dir.join("2025-01-03").join("OBS").join(format!("STA{idx}_20250103.rtcm3"));
+            fs::write(&p, vec![0xD3u8.wrapping_add(idx as u8); 4096]).unwrap();
+        }
 
         let maint = hub.maintain_storage(true, false, Some(7), Some(30)).unwrap();
         assert_eq!(maint.moved_legacy_files, 1);
-        assert_eq!(maint.compressed_files, 1);
-        assert!(maint.saved_bytes > 4000);
+        assert_eq!(maint.compressed_files, 6);
+        assert!(maint.saved_bytes > 20_000);
         assert!(raw_dir
             .join("2025-01-02")
             .join("RAW")
             .join("139_9_162_148_9902_SSRC00CHC1_20250102.rtcm3.gz")
             .is_file());
+        for idx in 0..5 {
+            assert!(raw_dir
+                .join("2025-01-03")
+                .join("OBS")
+                .join(format!("STA{idx}_20250103.rtcm3.gz"))
+                .is_file());
+        }
         // Active today file must remain uncompressed.
         assert!(active_today.is_file());
 
@@ -9223,6 +10861,344 @@ mod tests {
         assert!(data_lines[0].starts_with("2438 100 "));
         assert!(data_lines[1].starts_with("2438 101 "));
         assert!(data_lines[2].starts_with("2438 102 "));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_role_streams_and_closed_global_solution_totals() {
+        let dir = std::env::temp_dir().join(format!("findu-hub-roles-totals-{}", uuid::Uuid::new_v4()));
+        let hub = StreamHub::new(dir.clone(), dir.join("no-engine"));
+
+        // 1. PLANET stream tagged as BIAS + ATMO keeps both roles and union mask.
+        let planet_id = hub
+            .upsert_stream(HubStreamInput {
+                name: "PLANET".into(),
+                kind: "ATMO".into(),
+                roles: vec!["BIAS".into(), "ATMO".into()],
+                caster_host: "caster.example.com".into(),
+                caster_port: 2101,
+                mountpoint: "PLANET".into(),
+                anonymous: Some(true),
+                data_type: String::new(),
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 2. UBX hybrid stream tagged as OBS + SSR stays on AUTO format (`None`).
+        let ubx_id = hub
+            .upsert_stream(HubStreamInput {
+                name: "WHU_UBX".into(),
+                kind: "OBS".into(),
+                roles: vec!["OBS".into(), "SSR".into()],
+                caster_host: "8.148.22.229".into(),
+                caster_port: 1002,
+                mountpoint: "WHU_UBX_X20".into(),
+                anonymous: Some(true),
+                product_type: Some("HAS".into()),
+                data_type: String::new(),
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        {
+            let inner = hub.inner.lock().unwrap();
+            let planet = inner.config.streams.iter().find(|s| s.id == planet_id).unwrap();
+            assert_eq!(planet.roles, vec!["BIAS", "ATMO"]);
+            assert!(planet.data_type.contains("CODE_OSB"));
+            assert!(planet.data_type.contains("TROP"));
+            let ubx = inner.config.streams.iter().find(|s| s.id == ubx_id).unwrap();
+            assert_eq!(ubx.roles, vec!["OBS", "SSR"]);
+            assert_eq!(engine_format_for_stream(ubx), None);
+        }
+
+        // 3. Global status totals strictly close: fixed + float + warn + error == running_instances,
+        //    and a disconnected station carrying a stale FLOAT q is counted as error, never float.
+        let now = Utc::now().timestamp();
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.config.groups = vec![StoredGroup {
+                id: "g-status".into(),
+                name: "StatusGroup".into(),
+                color: "#45d6b0".into(),
+                default_product_stream_id: None,
+                default_bias_stream_id: Some(planet_id.clone()),
+                default_atmo_stream_id: Some(planet_id.clone()),
+                default_eph_stream_id: None,
+                default_base_obs_stream_id: None,
+                default_profile: HubSolverProfile::default(),
+                storage_level: 0,
+                retention_days: 3,
+                worker_threads: 1,
+                instances: [
+                    ("i-fix", 7, now, true, false),
+                    ("i-code", 4, now, true, false),
+                    ("i-float", 5, now, true, false),
+                    ("i-none", 0, now, true, false),
+                    ("i-spp", 1, now, true, false),
+                    ("i-start", 0, 0, false, false),
+                    ("i-drop", 5, now - 60, true, true),
+                ]
+                .into_iter()
+                .map(|(id, _, _, _, _)| StoredInstance {
+                    id: id.into(),
+                    station: id.into(),
+                    label: id.into(),
+                    obs_stream_id: ubx_id.clone(),
+                    base_obs_stream_id: None,
+                    product_stream_id: None,
+                    bias_stream_id: None,
+                    atmo_stream_id: None,
+                    profile_override: None,
+                    reference_xyz: None,
+                    base_xyz: None,
+                    latitude: None,
+                    longitude: None,
+                    country: String::new(),
+                    continent: String::new(),
+                    storage_level_override: None,
+                    enabled: true,
+                })
+                .collect(),
+            }];
+            let srt = inner.stream_rt.entry(ubx_id.clone()).or_default();
+            srt.state = "streaming".into();
+            let grt = inner.group_rt.entry("g-status".into()).or_default();
+            grt.state = "running".into();
+            for (id, q, last_solved, has_ep, err) in [
+                ("i-fix", 7, now, true, false),
+                ("i-code", 4, now, true, false),
+                ("i-float", 5, now, true, false),
+                ("i-none", 0, now, true, false),
+                ("i-spp", 1, now, true, false),
+                ("i-start", 0, 0, false, false),
+                ("i-drop", 5, now - 60, true, true),
+            ] {
+                grt.instance_summaries.insert(
+                    id.into(),
+                    InstanceLiveSummary {
+                        active: true,
+                        q,
+                        epochs: if has_ep { 10 } else { 0 },
+                        last_solved_unix: last_solved,
+                        error: err.then(|| "stream dropped".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.totals.running_instances, 7);
+        assert_eq!(snap.totals.fixed_instances, 1);
+        assert_eq!(snap.totals.float_instances, 2); // CODE (4) + FLOAT (5), NOT stale i-drop
+        assert_eq!(snap.totals.warn_instances, 3); // NONE + SPP + starting
+        assert_eq!(snap.totals.none_instances, 1);
+        assert_eq!(snap.totals.spp_instances, 1);
+        assert_eq!(snap.totals.starting_instances, 1);
+        assert_eq!(snap.totals.error_instances, 1); // i-drop
+        assert_eq!(
+            snap.totals.fixed_instances
+                + snap.totals.float_instances
+                + snap.totals.warn_instances
+                + snap.totals.error_instances,
+            snap.totals.running_instances
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_helpers_match_effective_masks_skip_unchanged_apps_and_guard_reentry() {
+        let dir = std::env::temp_dir().join(format!("findu-bulk-test-{}", uuid::Uuid::new_v4()));
+        let hub = StreamHub::new(dir.clone(), dir.join("missing_engine"));
+        let live_hub = LiveHub::new(dir.join("missing_engine"), dir.join("rt"));
+
+        let obs_id = hub
+            .upsert_stream(HubStreamInput {
+                id: None,
+                name: "OBS1".into(),
+                kind: "OBS".into(),
+                roles: vec!["OBS".into()],
+                caster_host: "127.0.0.1".into(),
+                caster_port: 2101,
+                mountpoint: "OBS1".into(),
+                account_id: None,
+                anonymous: Some(true),
+                nmea: Some(false),
+                details: None,
+                format: Some("AUTO".into()),
+                data_type: "OBS".into(),
+                product_type: None,
+                request_mode: None,
+                station_code: Some("OBS1".into()),
+                country: None,
+                continent: None,
+                latitude: None,
+                longitude: None,
+                record_raw: Some(false),
+                enabled: false,
+            })
+            .unwrap();
+        let prod_id = hub
+            .upsert_stream(HubStreamInput {
+                id: None,
+                name: "SSR1".into(),
+                kind: "SSR".into(),
+                roles: vec!["SSR".into()],
+                caster_host: "127.0.0.1".into(),
+                caster_port: 2102,
+                mountpoint: "SSR1".into(),
+                account_id: None,
+                anonymous: Some(true),
+                nmea: Some(false),
+                details: None,
+                format: Some("AUTO".into()),
+                data_type: "SSR".into(),
+                product_type: Some("SSR".into()),
+                request_mode: None,
+                station_code: Some("SSR1".into()),
+                country: None,
+                continent: None,
+                latitude: None,
+                longitude: None,
+                record_raw: Some(false),
+                enabled: false,
+            })
+            .unwrap();
+
+        let _gid = hub
+            .upsert_group_inner(
+                HubGroupInput {
+                    id: Some("g-bulk".into()),
+                    name: "BulkGroup".into(),
+                    color: "#659fff".into(),
+                    default_product_stream_id: Some(prod_id.clone()),
+                    default_bias_stream_id: None,
+                    default_atmo_stream_id: None,
+                    default_eph_stream_id: Some(prod_id.clone()),
+                    default_base_obs_stream_id: None,
+                    default_profile: HubSolverProfile::default(),
+                    storage_level: 2,
+                    retention_days: 3,
+                    worker_threads: 4,
+                    instances: vec![HubInstanceInput {
+                        id: Some("i-1".into()),
+                        station: "OBS1".into(),
+                        label: "OBS1".into(),
+                        obs_stream_id: obs_id.clone(),
+                        base_obs_stream_id: None,
+                        product_stream_id: None,
+                        bias_stream_id: None,
+                        atmo_stream_id: None,
+                        reference_xyz: None,
+                        base_xyz: None,
+                        profile_override: None,
+                        storage_level_override: None,
+                        enabled: true,
+                        country: None,
+                        continent: None,
+                        latitude: None,
+                        longitude: None,
+                    }],
+                },
+                true,
+            )
+            .unwrap();
+
+        // O(G + S) batch mask precomputation must exactly match single-stream mask calculation.
+        {
+            let inner = hub.inner.lock().unwrap();
+            let all_masks = StreamHub::compute_all_effective_stream_masks_locked(&inner);
+            for s in &inner.config.streams {
+                assert_eq!(
+                    all_masks.get(&s.id).map(String::as_str),
+                    Some(StreamHub::effective_stream_mask_locked(&inner, s).as_str())
+                );
+            }
+        }
+
+        // Incremental app matcher skips unchanged RUNNING apps, and re-triggers on opt/endpoint change.
+        let spec = EngineAppUpsert {
+            id: "i-1".into(),
+            station: "OBS1".into(),
+            label: "OBS1".into(),
+            opt_file: Some(dir.join("instance.opt")),
+            output_dir: dir.join("out"),
+            rove: Some("127.0.0.1:2101/OBS1".into()),
+            base: None,
+            product: Some("127.0.0.1:2102/SSR1".into()),
+            bias: None,
+            atmo: None,
+            storage_level: Some(2),
+            focused: Some(false),
+            autostart: true,
+            overrides: Vec::new(),
+        };
+        let mut ex = EngineAppMetrics {
+            id: "i-1".into(),
+            state: "RUNNING".into(),
+            output_dir: options::engine_path(&dir.join("out")).unwrap(),
+            rove_stream: "127.0.0.1:2101/OBS1".into(),
+            product_stream: "127.0.0.1:2102/SSR1".into(),
+            ..Default::default()
+        };
+        assert!(StreamHub::app_already_matches(&ex, &spec, false));
+        assert!(!StreamHub::app_already_matches(&ex, &spec, true));
+        ex.state = "STOPPED".into();
+        assert!(!StreamHub::app_already_matches(&ex, &spec, false));
+
+        // Re-entry guard blocks a second concurrent bulk launch while active.
+        {
+            let mut bl = hub.bulk_launch.lock().unwrap();
+            bl.active = true;
+            bl.job_id = 7;
+            bl.label = "测试批次".into();
+        }
+        let blocked = hub.launch_bulk(
+            HubBulkLaunchRequest {
+                label: "重复点击".into(),
+                mode: "streams_only".into(),
+                group_id: None,
+                instance_ids: vec![],
+                stream_ids: vec![obs_id.clone()],
+            },
+            live_hub.clone(),
+        );
+        assert!(!blocked.accepted);
+        assert!(blocked.already_running);
+        assert_eq!(blocked.job_id, 7);
+
+        // Once inactive, streams_only launch succeeds without engine binary and publishes completion banner.
+        {
+            let mut bl = hub.bulk_launch.lock().unwrap();
+            bl.active = false;
+        }
+        let started = hub.launch_bulk(
+            HubBulkLaunchRequest {
+                label: "开启流".into(),
+                mode: "streams_only".into(),
+                group_id: None,
+                instance_ids: vec![],
+                stream_ids: vec![obs_id, prod_id],
+            },
+            live_hub,
+        );
+        assert!(started.accepted);
+        for _ in 0..50 {
+            if !hub.bulk_launch.lock().unwrap().active {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let view = hub.snapshot().bulk_launch.expect("bulk_launch banner visible after completion");
+        assert!(!view.active);
+        assert_eq!(view.phase, "done");
+        assert_eq!(view.streams_done, 2);
+        hub.dismiss_bulk_launch();
+        assert!(hub.snapshot().bulk_launch.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,21 +1,20 @@
 import { Alert } from 'antd';
-import { problem, without, type Inputs } from '../services/compare-inputs';
+import { orbitClockProblem, problem, without, withoutOrbitClock, type Inputs } from '../services/compare-inputs';
 
 /**
  * Says right above the product boxes what will be compared and what will not: the orbit / clock comparison needs SP3
- * files on both sides, the bias comparison BIA files. A part that cannot run is named with its reason, and the other
- * part runs regardless; a greyed button with no word about it looks like a bug.
+ * (or CLK-only) files on both sides, the bias comparison BIA files.
  */
 export function InputNotice({ inputs }: { inputs: Inputs }) {
-  const orbit = problem(inputs, 'sp3');
+  const orbit = orbitClockProblem(inputs);
   const bias = problem(inputs, 'bia');
   const lines: string[] = [];
   if (orbit && bias) lines.push(`${orbit}；${bias}`);
   else if (orbit) lines.push(`轨道和钟差不比较：${orbit}`);
   else if (bias) lines.push(`偏差不比较：${bias}`);
-  const noOrbit = orbit ? [] : without(inputs, 'sp3');
+  const noOrbit = orbit ? [] : withoutOrbitClock(inputs);
   const noBias = bias ? [] : without(inputs, 'bia');
-  if (noOrbit.length) lines.push(`${noOrbit.join('、')} 没有 SP3 轨道文件，轨道和钟差不比较它`);
+  if (noOrbit.length) lines.push(`${noOrbit.join('、')} 缺少可比的 SP3 轨道或 CLK 钟差文件，轨道和钟差不比较它`);
   if (noBias.length) lines.push(`${noBias.join('、')} 没有 BIA 偏差文件，偏差不比较它`);
   if (!lines.length) return null;
   return (

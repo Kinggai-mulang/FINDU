@@ -1,8 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import type { ProductComparison, ProductSatellite } from '../contracts';
-import { availabilityOption, hourlyOption, satelliteBarOption, seriesOption } from '../src/components/product-charts';
+import {
+  availabilityOption,
+  hourlyOption,
+  satelliteBarOption,
+  seriesOption,
+  systemOverviewBarOption,
+} from '../src/components/product-charts';
 import { assignStreamFiles, convertLevel, validStartTime } from '../src/components/StreamConverter';
-import { cm, comparisonCsv } from '../src/services/product-compare';
+import {
+  buildOverviewRows,
+  cm,
+  comparisonCsv,
+  comparisonReportMarkdown,
+  overviewLatex,
+  overviewMarkdown,
+} from '../src/services/product-compare';
 import { color } from 'echarts/core';
 import { satelliteColor } from '../src/components/chart-theme';
 import { drawProductTrace } from '../src/components/product-series-data';
@@ -331,5 +344,59 @@ describe('long product drawings', () => {
       [120000, 0],
       [120000, null],
     ]);
+  });
+  it('splits BDS into GEO/IGSO/MEO in overview rows, exports Markdown/LaTeX, and supports hourly/daily clock & SISRE', () => {
+    const bdsRes: ProductComparison = {
+      ...result('WHU', [sat('C01', 0.25), sat('C06', 0.08), sat('C19', 0.03), sat('G01', 0.02)]),
+      orbitClasses: { C01: 'GEO', C06: 'IGSO', C19: 'MEO', G01: 'MEO' },
+      systems: [
+        {
+          system: 'G',
+          sats: 1,
+          orbitEpochs: 3,
+          d3Median: 0.02,
+          rMedian: 0.01,
+          aMedian: 0.01,
+          cMedian: 0.01,
+          d3Rms: 0.02,
+          rMean: 0,
+          clockStdMedian: 0.02,
+          sisreMedian: 0.03,
+          coverage: 1,
+        },
+        {
+          system: 'C',
+          sats: 3,
+          orbitEpochs: 9,
+          d3Median: 0.08,
+          rMedian: 0.02,
+          aMedian: 0.04,
+          cMedian: 0.02,
+          d3Rms: 0.15,
+          rMean: 0,
+          clockStdMedian: 0.02,
+          sisreMedian: 0.03,
+          coverage: 1,
+        },
+      ],
+      hourly: [
+        { system: 'G', time: 0, d3Rms: 0.02, clockStd: 0.015, sisre: 0.025 },
+        { system: 'G', time: 3_600_000, d3Rms: 0.04, clockStd: 0.025, sisre: 0.035 },
+      ],
+    };
+    const split = buildOverviewRows([bdsRes], true);
+    expect(split.map((r) => r.system)).toEqual(['G', 'C:GEO', 'C:IGSO', 'C:MEO']);
+    expect(cm(split[1].d3Median, 1)).toBe('25.0');
+    expect(cm(split[3].d3Median, 1)).toBe('3.0');
+    expect(overviewMarkdown([bdsRes], true)).toContain('北斗 GEO');
+    expect(overviewLatex([bdsRes], true)).toContain('\\begin{tabular}');
+    expect(comparisonReportMarkdown([bdsRes], [], true)).toContain('# FINDU 产品对比质检报告');
+
+    const bar = systemOverviewBarOption([bdsRes], 'd3', true) as { xAxis: { data: string[] } };
+    expect(bar.xAxis.data).toEqual(['GPS', '北斗 GEO', '北斗 IGSO', '北斗 MEO']);
+
+    const dailyClock = hourlyOption([bdsRes], 'clock', 'day') as { series: { data: [number, number][] }[] };
+    expect(dailyClock.series[0].data).toHaveLength(1);
+    expect(dailyClock.series[0].data[0][1]).toBeCloseTo(2.062, 2);
   });
 });

@@ -23,9 +23,10 @@ from products_io import product_info, frame_name, covers
 WHU_WEB = 'http://www.igs.gnsswhu.cn/index.php/igs'
 WHU_WEB_DOWNLOAD = f'{WHU_WEB}/download?'
 WHU_PORTAL_PREFIXES = (
-    'WUM0MGXFIN', 'WUM0MGXRAP', 'WUM0MGXNRT', 'WUM0MGXRTS',
+    'WUM0MGXFIN', 'WUM0MGXRAP', 'WUM0MGXNRT',
     'COD0MGXFIN', 'IGS0OPSFIN', 'IGS0OPSRAP', 'IGS0OPSULT',
 )
+WHU_BRDC_PREFIXES = ('BRDC00IGS', 'BRDM00DLR')
 
 
 def strip_archive_suffix(name: str) -> str:
@@ -102,6 +103,7 @@ class Transfer:
         self.index = {}
         self.lock = threading.Lock()
         self.results = {}
+        self._whu_catalog_cache = {}
         # Search names only; never parse unrelated files or scan the whole repository by default.
         for root in dict.fromkeys([self.cache, *map(Path, roots)]):
             if not root.is_dir():
@@ -210,11 +212,15 @@ class Transfer:
             temporary.unlink(missing_ok=True)
             crx_stage.unlink(missing_ok=True)
 
+    def close(self):
+        self.router.close()
+
     def get(self, task):
         key = task['id']
-        with self.lock:
-            if key in self.results:
-                return self.results[key]
+        if not task.get('_retry'):
+            with self.lock:
+                if key in self.results:
+                    return self.results[key]
         result = self._get(task)
         with self.lock:
             self.results[key] = result
@@ -236,52 +242,102 @@ class Transfer:
             if not any(covers(meta['antenna_validity'].get(sv, []), start, end) for sv in satellites):
                 raise ValueError('卫星天线标定有效期未覆盖所选观测；需更新 ANTEX，不能用接收机标定代替。')
 
+    def _query_whu_catalog(self, endpoint: str, data_type: str, filename: str, sunday_str: str, end_str: str, gate, timeout: float):
+        cache_key = (endpoint, data_type, filename, sunday_str, end_str)
+        with self.lock:
+            if cache_key in self._whu_catalog_cache:
+                return self._whu_catalog_cache[cache_key]
+        data = dict(type=data_type, filename=filename, start_time=sunday_str, end_time=end_str)
+        args = [
+            self.curl, '--silent', '--show-error', '--fail',
+            '--noproxy', '*',
+            '--connect-timeout', '4', '--max-time', str(timeout), '--max-filesize', '524288',
+            '--header', 'Content-Type: application/json',
+            '--data-raw', json.dumps(dict(data=data, start=0, limit=100)),
+            endpoint,
+        ]
+        gate.acquire()
+        try:
+            result = subprocess.run(
+                args,
+                capture_output=True,
+                timeout=timeout + 2,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            catalog = json.loads(result.stdout) if result.returncode == 0 else None
+            gate.record_outcome(result.returncode == 0, timed_out=(result.returncode == 28))
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            gate.record_outcome(False, timed_out=True)
+            catalog = None
+        finally:
+            gate.release()
+        rows = catalog.get('rows') if isinstance(catalog, dict) and catalog.get('result_code') == 0 else None
+        if isinstance(rows, list):
+            with self.lock:
+                self._whu_catalog_cache[cache_key] = rows
+            return rows
+        return None
+
     def whu_web_downloads(self, task, errors):
+        if not self.curl:
+            return []
+        is_brdc = task.get('kind') == 'nav' or task.get('dtype') == 'GCRE_brdc'
         prefix = task.get('prefix')
-        if prefix not in WHU_PORTAL_PREFIXES or not self.curl:
+        if not is_brdc and prefix not in WHU_PORTAL_PREFIXES:
             return []
         gate = self.router.limiter.guard('www.igs.gnsswhu.cn')
         if gate.degraded:
             return []
         names = dict.fromkeys(Path(urlsplit(url).path).name for url in task['urls'])
-        searches = {}
-        for name in names:
-            match = re.match(rf'^({prefix}_([0-9]{{7}})[0-9]{{4}})_', name)
-            if match:
-                searches[match[1]] = match[2]
         urls = {}
-        endpoint = f'{WHU_WEB}/jmxlList'
         timeout = min(self.timeout, 8)
-        for filename, day in searches.items():
+        if is_brdc:
+            endpoint = f'{WHU_WEB}/gbxlList'
+            day_str = task.get('day')
+            if not day_str:
+                for name in names:
+                    m = re.match(r'^BRD[CM0-9A-Z]+_[RS]_([0-9]{7})[0-9]{4}_', name)
+                    if m:
+                        day_str = str(datetime.strptime(m[1], '%Y%j').date())
+                        break
+            if not day_str:
+                return []
+            date = datetime.fromisoformat(day_str).date()
+            sunday = date - timedelta(days=date.isoweekday() % 7)
+            sunday_str, end_str = str(sunday), str(sunday + timedelta(days=7))
+            for brdc_prefix in WHU_BRDC_PREFIXES:
+                rows = self._query_whu_catalog(endpoint, 'gbxl', brdc_prefix, sunday_str, end_str, gate, timeout)
+                if rows is None:
+                    errors.append(dict(source=endpoint, status='network', message=f'武大官网广播星历目录查询失败：{brdc_prefix}'))
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    name, year, record_id = row.get('filename'), str(row.get('year')), str(row.get('id'))
+                    if (
+                        isinstance(name, str)
+                        and name in names
+                        and name.startswith(f'{brdc_prefix}_')
+                        and re.fullmatch(r'[0-9]{4}', year)
+                        and re.fullmatch(r'[0-9]+', record_id)
+                    ):
+                        urls[name] = f'{WHU_WEB_DOWNLOAD}year={year}&id={record_id}'
+            if not urls:
+                errors.append(dict(source=endpoint, status='missing', message=f'武大官网目录未收录广播星历：{day_str}'))
+            return [(urls[name], name) for name in names if name in urls]
+
+        searches = set()
+        for name in names:
+            match = re.match(rf'^{prefix}_([0-9]{{7}})[0-9]{{4}}_', name)
+            if match:
+                searches.add(match[1])
+        endpoint = f'{WHU_WEB}/jmxlList'
+        for day in sorted(searches):
             date = datetime.strptime(day, '%Y%j').date()
             sunday = date - timedelta(days=date.isoweekday() % 7)
-            data = dict(type='jmxl', filename=filename, start_time=str(sunday), end_time=str(sunday + timedelta(days=7)))
-            args = [
-                self.curl, '--silent', '--show-error', '--fail',
-                '--noproxy', '*',
-                '--connect-timeout', '4', '--max-time', str(timeout), '--max-filesize', '262144',
-                '--header', 'Content-Type: application/json',
-                '--data-raw', json.dumps(dict(data=data, start=0, limit=30)),
-                endpoint,
-            ]
-            gate.acquire()
-            try:
-                result = subprocess.run(
-                    args,
-                    capture_output=True,
-                    timeout=timeout + 2,
-                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-                )
-                catalog = json.loads(result.stdout) if result.returncode == 0 else None
-                gate.record_outcome(result.returncode == 0, timed_out=(result.returncode == 28))
-            except (OSError, subprocess.TimeoutExpired, ValueError):
-                gate.record_outcome(False, timed_out=True)
-                catalog = None
-            finally:
-                gate.release()
-            rows = catalog.get('rows') if isinstance(catalog, dict) and catalog.get('result_code') == 0 else None
-            if not isinstance(rows, list):
-                errors.append(dict(source=endpoint, status='network', message=f'武大官网目录查询失败：{filename}'))
+            rows = self._query_whu_catalog(endpoint, 'jmxl', prefix, str(sunday), str(sunday + timedelta(days=7)), gate, timeout)
+            if rows is None:
+                errors.append(dict(source=endpoint, status='network', message=f'武大官网目录查询失败：{prefix}'))
                 continue
             for row in rows:
                 if not isinstance(row, dict):
@@ -290,13 +346,13 @@ class Transfer:
                 if (
                     isinstance(name, str)
                     and name in names
-                    and name.startswith(f'{filename}_')
+                    and name.startswith(f'{prefix}_')
                     and re.fullmatch(r'[0-9]{4}', year)
                     and re.fullmatch(r'[0-9]+', record_id)
                 ):
                     urls[name] = f'{WHU_WEB_DOWNLOAD}year={year}&id={record_id}'
-            if not any(name.startswith(f'{filename}_') for name in urls):
-                errors.append(dict(source=endpoint, status='missing', message=f'武大官网目录未收录：{filename}'))
+            if not any(name.startswith(f'{prefix}_{day}') for name in urls):
+                errors.append(dict(source=endpoint, status='missing', message=f'武大官网目录未收录：{prefix}_{day}'))
         return [(urls[name], name) for name in names if name in urls]
 
     def _get_file(self, task):
@@ -370,30 +426,63 @@ class Transfer:
             host_dead = bool(host_route and not host_route.get('ok', True))
             if host_dead and ('missing' in statuses or any(e.get('status') == 'missing' for e in errors)):
                 continue
-            max_attempts = 1 if (host_dead or gate.degraded) else self.attempts
+
+            # Pre-check cached FTP/FTPS directory listing: skip absent files in 0ms without sending RETR!
+            use_ftp_pool = parsed.scheme == 'ftp' or (host == 'bdspride.com' and parsed.scheme == 'ftps')
+            if use_ftp_pool:
+                present = self.router.ftp_dir_contains(url, timeout=min(15.0, float(self.timeout)))
+                if present is False:
+                    statuses.append('missing')
+                    errors.append(dict(
+                        source=url,
+                        status='missing',
+                        http_or_ftp='550',
+                        attempt=1,
+                        message='该镜像目录未收录此文件（目录预检确认）',
+                        detail='',
+                    ))
+                    continue
+
+            single_pass = bool(task.get('_single_pass'))
+            max_attempts = 1 if (single_pass or host_dead or gate.is_degraded()) else self.attempts
             for attempt in range(max_attempts):
                 if attempt > 0:
                     time.sleep(min(4.0, 0.7 * attempt))
                 headers = folder / 'response.headers'
                 previous = task.get('_previous', {})
 
-                # Path A: Native OpenSSL implicit FTPS with pinned cert for bdspride.com
-                if host == 'bdspride.com' and parsed.scheme == 'ftps':
+                # Path A: Persistent FTP/FTPS session pool (reuses 1-2 warm connections per host, avoids IP login bans)
+                if use_ftp_pool:
+                    if single_pass and gate.is_degraded():
+                        statuses.append('rate_limited')
+                        errors.append(dict(
+                            source=url,
+                            status='rate_limited',
+                            http_or_ftp='421',
+                            attempt=attempt + 1,
+                            message=f'{host} 正在冷却退避，已延后至补漏轮次',
+                            detail='',
+                        ))
+                        break
+                    eff_ftp_to = min(30.0, float(self.timeout)) if (host_dead or gate.is_degraded()) else float(self.timeout)
                     gate.acquire()
                     try:
-                        ok, code, err_detail = pride_download(url, partial, timeout=self.timeout)
+                        ok, code, err_detail = self.router.ftp_download(url, partial, timeout=eff_ftp_to)
                         gate.record_outcome(ok, code=code, timed_out=(code == '000'))
                     finally:
                         gate.release()
                     r_ok = ok
-                    r_rc = 0 if ok else (78 if code == '550' else 28)
+                    r_rc = 0 if ok else (78 if code == '550' else 67 if code == '530' else 28)
                 else:
                     # Path B: curl with smart direct/proxy routing & anti-ban rate limiting
+                    # Dead/degraded hosts already get a short --connect-timeout so unreachable hosts fail fast;
+                    # once connected, allow enough time for multi-MB BRDC/SP3 files instead of killing them at 6s.
                     conn_to = self.router.host_Connect_timeout(host, self.timeout)
-                    eff_max_time = min(6, self.timeout) if host_dead else (min(12, self.timeout) if gate.degraded else self.timeout)
+                    eff_max_time = min(25, self.timeout) if (host_dead or gate.degraded) else self.timeout
                     args = [
                         self.curl, '--silent', '--show-error', '--location', '--fail',
                         '--connect-timeout', f'{conn_to:.1f}', '--max-time', str(eff_max_time),
+                        '--speed-limit', '1024', '--speed-time', '10',
                         '--continue-at', '-', '--output', str(partial), '--write-out', '%{http_code}',
                         *self.router.route_args(url, attempt),
                     ]
@@ -444,6 +533,8 @@ class Transfer:
                     r_rc = r.returncode if r is not None else 28
 
                 if r_ok:
+                    if host_dead:
+                        self.router.mark_host_alive(host)
                     try:
                         response = {}
                         if task['kind'] == 'atx' and headers.is_file():
@@ -533,7 +624,9 @@ class Transfer:
             else 'missing'
             if statuses and set(statuses) <= {'missing', 'authentication'}
             else 'invalid'
-            if 'invalid' in statuses and 'network' not in statuses
+            if 'invalid' in statuses and 'network' not in statuses and 'rate_limited' not in statuses
+            else 'rate_limited'
+            if statuses and set(statuses) <= {'rate_limited', 'missing'}
             else 'network'
         )
         return dict(id=key, status=status, errors=errors)

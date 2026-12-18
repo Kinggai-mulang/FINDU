@@ -1,9 +1,11 @@
 //! Orbit and clock product comparison: one reference set of SP3 / RINEX clock files against any number of test sets.
 //! Pure file analysis, no engine involved. Reference and test epochs are matched exactly; nothing is interpolated in
 //! time, only the reference velocity (for the radial / along / cross frame) is derived from the reference orbit.
+use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 const C: f64 = 299_792_458.0;
@@ -80,6 +82,9 @@ pub struct CompareRequest {
     /// Satellites left out of every statistic, including the per-epoch clock datum taken from the others.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Evaluate every test product on the exact intersection of satellites and epochs present in all valid tests.
+    #[serde(default)]
+    pub common_samples: bool,
 }
 
 /// Orbit and clock samples of one satellite. Times are milliseconds since the GPS epoch, in GPST.
@@ -215,19 +220,29 @@ pub(crate) fn parse_clk(text: &str, into: &mut Products) {
 pub(crate) fn read(path: &str) -> Result<String, String> {
     let p = Path::new(path);
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".gz") || lower.ends_with(".z") {
-        return Err(format!("{path}：请先解压 .gz / .Z 文件"));
+    if lower.ends_with(".z") {
+        return Err(format!("{path}：请先解压 .Z 文件"));
     }
     let meta = fs::metadata(p).map_err(|_| format!("找不到文件：{path}"))?;
     if meta.len() > MAX_FILE {
         return Err(format!("{path}：文件超过 600 MiB"));
     }
+    if lower.ends_with(".gz") {
+        let file = File::open(p).map_err(|e| format!("{path}：{e}"))?;
+        let mut decoder = GzDecoder::new(file).take(MAX_FILE + 1);
+        let mut bytes = Vec::new();
+        decoder.read_to_end(&mut bytes).map_err(|e| format!("{path}：gzip 解压失败（{e}）"))?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(format!("{path}：解压后超过 600 MiB"));
+        }
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
     fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{path}：{e}"))
 }
 
 fn load(set: &ProductSet) -> Result<Products, String> {
-    if set.sp3.is_empty() {
-        return Err("每组产品至少需要一个 SP3 轨道文件".into());
+    if set.sp3.is_empty() && set.clk.is_empty() {
+        return Err("每组产品至少需要一个 SP3 轨道或 CLK 钟差文件".into());
     }
     let mut products = Products::default();
     for path in &set.sp3 {
@@ -235,6 +250,9 @@ fn load(set: &ProductSet) -> Result<Products, String> {
     }
     for path in &set.clk {
         parse_clk(&read(path)?, &mut products);
+    }
+    if set.sp3.is_empty() && products.clocks.is_empty() {
+        return Err("钟差文件里没有卫星钟差记录（AS 行）".into());
     }
     for satellite in products.orbits.values_mut() {
         let mut order: Vec<usize> = (0..satellite.t.len()).collect();
@@ -319,6 +337,67 @@ pub(crate) fn orbit_classes(paths: &[String]) -> Result<BTreeMap<String, String>
         .collect())
 }
 
+/// Per-satellite radial orbit difference `(test - ref) · unit(ref)` in metres on whole GPS seconds,
+/// plus reference orbit classes (`GEO` / `IGSO` / `MEO`). Used by bias comparison to cancel radial orbit
+/// differences absorbed into satellite clocks when forming physical narrow-lane phase residuals.
+pub(crate) fn read_radial_offsets(
+    ref_sp3: &[String],
+    test_sp3: &[String],
+) -> Result<(BTreeMap<String, HashMap<i64, f64>>, BTreeMap<String, String>), String> {
+    if ref_sp3.is_empty() || test_sp3.is_empty() {
+        return Ok((BTreeMap::new(), BTreeMap::new()));
+    }
+    let load_orbits = |paths: &[String]| -> Result<Products, String> {
+        let mut p = Products::default();
+        for path in paths {
+            parse_sp3(&read(path)?, &mut p).map_err(|e| format!("{path}：{e}"))?;
+        }
+        for sat in p.orbits.values_mut() {
+            let mut order: Vec<usize> = (0..sat.t.len()).collect();
+            order.sort_by_key(|&i| sat.t[i]);
+            order.dedup_by_key(|i| sat.t[*i]);
+            sat.pos = order.iter().map(|&i| sat.pos[i]).collect();
+            sat.t = order.iter().map(|&i| sat.t[i]).collect();
+        }
+        Ok(p)
+    };
+    let (reference, test) = (load_orbits(ref_sp3)?, load_orbits(test_sp3)?);
+    let classes: BTreeMap<String, String> = reference
+        .orbits
+        .iter()
+        .filter_map(|(sat, track)| Some((sat.clone(), classify_orbit(track)?.to_string())))
+        .collect();
+    let mut radial: BTreeMap<String, HashMap<i64, f64>> = BTreeMap::new();
+    for (sat, t_sat) in &test.orbits {
+        let Some(r_sat) = reference.orbits.get(sat) else { continue };
+        let r_idx: HashMap<i64, [f64; 3]> = r_sat
+            .t
+            .iter()
+            .zip(&r_sat.pos)
+            .filter(|(ms, _)| *ms % 1000 == 0)
+            .map(|(ms, p)| (*ms / 1000, *p))
+            .collect();
+        let mut by_sec = HashMap::new();
+        for (ms, tp) in t_sat.t.iter().zip(&t_sat.pos) {
+            if *ms % 1000 != 0 {
+                continue;
+            }
+            let sec = *ms / 1000;
+            let Some(&rp) = r_idx.get(&sec) else { continue };
+            let rn = dot(rp, rp).sqrt();
+            if rn <= 0.0 {
+                continue;
+            }
+            let d = [tp[0] - rp[0], tp[1] - rp[1], tp[2] - rp[2]];
+            by_sec.insert(sec, dot(d, rp) / rn);
+        }
+        if !by_sec.is_empty() {
+            radial.insert(sat.clone(), by_sec);
+        }
+    }
+    Ok((radial, classes))
+}
+
 /// Clock samples of one satellite: the clock files when given, otherwise the SP3 clock column.
 fn clock_series(products: &Products, sat: &str) -> Vec<(i64, f64)> {
     if !products.clocks.is_empty() {
@@ -391,17 +470,26 @@ fn rac_axes(position: [f64; 3], ecef_velocity: [f64; 3]) -> Option<[[f64; 3]; 3]
     Some([radial, cross(cross_track, radial), cross_track])
 }
 
-/// SISRE weights (radial, along/cross squared) for the satellite's constellation and orbit type.
-fn sisre_weights(sat: &str) -> (f64, f64) {
-    let prn: u32 = sat[1..].parse().unwrap_or(0);
+/// SISRE weights (radial, along/cross squared) for the satellite's constellation and physical orbit class.
+/// Uses SP3-derived `GEO`/`IGSO`/`MEO` classification rather than hardcoded PRN ranges so modernized constellations
+/// stay accurate without stale PRN assumptions.
+pub(crate) fn sisre_weights(sat: &str, orbit_class: Option<&str>) -> (f64, f64) {
     match sat.as_bytes()[0] {
         b'G' | b'J' => (0.98, 1.0 / 49.0),
         b'R' => (0.98, 1.0 / 45.0),
         b'E' => (0.98, 1.0 / 61.0),
-        b'C' if prn <= 5 || prn >= 59 || matches!(prn, 6..=10 | 13 | 16 | 31 | 38..=40 | 56) => {
-            (0.99, 1.0 / 126.0)
-        }
-        b'C' => (0.98, 1.0 / 54.0),
+        b'C' => match orbit_class {
+            Some("GEO" | "IGSO") => (0.99, 1.0 / 126.0),
+            Some("MEO") => (0.98, 1.0 / 54.0),
+            _ => {
+                let prn: u32 = sat[1..].parse().unwrap_or(0);
+                if prn <= 10 || prn >= 59 {
+                    (0.99, 1.0 / 126.0)
+                } else {
+                    (0.98, 1.0 / 54.0)
+                }
+            }
+        },
         _ => (0.98, 1.0 / 54.0),
     }
 }
@@ -498,6 +586,10 @@ pub struct Comparison {
     pub test_only: Vec<String>,
     pub reference_only: Vec<String>,
     pub availability: Vec<Availability>,
+    /// True when the comparison ran on clock files alone (no SP3 orbits on at least one side).
+    pub clock_only: bool,
+    /// True when all compared tests were restricted to their common satellite-epoch intersection.
+    pub common_samples: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -619,6 +711,10 @@ pub struct HourResult {
     pub system: String,
     pub time: i64,
     pub d3_rms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_std: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sisre: Option<f64>,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -646,7 +742,293 @@ fn compare_without(
     name: &str,
     exclude: &BTreeSet<String>,
 ) -> Result<Comparison, String> {
-    compare_with(reference, test, name, exclude, false)
+    compare_with(reference, test, name, exclude, false, None)
+}
+
+struct CommonMask {
+    orbits: HashMap<String, HashSet<i64>>,
+    clocks: HashMap<String, HashSet<i64>>,
+}
+
+#[derive(Default)]
+struct HourBucket {
+    d3_sq: f64,
+    d3_n: usize,
+    clock_vals: Vec<f64>,
+    sisre_sq: f64,
+    sisre_n: usize,
+}
+
+fn compare_clock_only(
+    reference: &Products,
+    test: &Products,
+    name: &str,
+    exclude: &BTreeSet<String>,
+    mask: Option<&CommonMask>,
+) -> Result<Comparison, String> {
+    let candidates: Vec<String> =
+        test.clocks.keys().filter(|s| reference.clocks.contains_key(*s)).cloned().collect();
+    if candidates.is_empty() {
+        return Err("参考与对比产品没有共同的钟差卫星，无法比较".into());
+    }
+    let mut epochs_map: HashMap<(u8, i64), Vec<(String, f64)>> = HashMap::new();
+    let mut matched_sats: BTreeSet<String> = BTreeSet::new();
+    let mut step = 0i64;
+    for sat in &candidates {
+        if exclude.contains(sat) {
+            continue;
+        }
+        let allowed = mask.and_then(|m| m.clocks.get(sat));
+        if mask.is_some() && allowed.is_none() {
+            continue;
+        }
+        let (rc, tc) = (&reference.clocks[sat], &test.clocks[sat]);
+        if step == 0 && rc.len() > 1 {
+            step = rc[1].0 - rc[0].0;
+        }
+        let ref_idx: HashMap<i64, f64> = rc.iter().copied().collect();
+        for &(key, value) in tc {
+            if allowed.is_some_and(|set| !set.contains(&key)) {
+                continue;
+            }
+            if let Some(&r) = ref_idx.get(&key) {
+                epochs_map.entry((sat.as_bytes()[0], key)).or_default().push((sat.clone(), (value - r) * C));
+                matched_sats.insert(sat.clone());
+            }
+        }
+    }
+    if matched_sats.is_empty() && candidates.iter().all(|s| exclude.contains(s)) {
+        return Err("剔除后没有剩余的卫星，请恢复一部分卫星".into());
+    }
+    let mut per_sat: BTreeMap<String, Vec<(i64, f64)>> = BTreeMap::new();
+    for ((_, key), values) in &epochs_map {
+        if values.len() < 4 {
+            continue;
+        }
+        let m = median(values.iter().map(|v| v.1).collect());
+        for (sat, value) in values {
+            per_sat.entry(sat.clone()).or_default().push((*key, value - m));
+        }
+    }
+    if per_sat.is_empty() {
+        return Err(
+            "参考与对比钟差在共同历元上不足 4 颗同系统卫星，无法扣除公共钟差基准；请确认两者覆盖同一时段并使用相同采样间隔"
+                .into(),
+        );
+    }
+    let grid: Vec<i64> =
+        per_sat.values().flat_map(|v| v.iter().map(|x| x.0)).collect::<BTreeSet<_>>().into_iter().collect();
+    let slot: HashMap<i64, usize> = grid.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+
+    let mut satellites = Vec::new();
+    let mut hourly: BTreeMap<(String, i64), HourBucket> = BTreeMap::new();
+    for (sat, mut series_vals) in per_sat {
+        series_vals.sort_by_key(|x| x.0);
+        let clock_values: Vec<f64> = series_vals.iter().map(|x| x.1).collect();
+        let clock = moments(&clock_values);
+        let jumps = series_vals
+            .windows(2)
+            .filter(|p| p[1].0 - p[0].0 <= 31_000 && (p[1].1 - p[0].1).abs() > JUMP_METRES)
+            .count();
+        let mut clock_series = vec![None; grid.len()];
+        for &(key, val) in &series_vals {
+            clock_series[slot[&key]] = r4(val);
+            let hour = key.div_euclid(3_600_000) * 3_600_000;
+            hourly.entry((sat[..1].to_string(), hour)).or_default().clock_vals.push(val - clock.mean);
+        }
+        let compared = series_vals.len();
+        let in_test = test.clocks.get(&sat).map_or(1, |v| v.len().max(1));
+        satellites.push(SatelliteResult {
+            sat: sat.clone(),
+            system: sat[..1].to_string(),
+            r: Moments::default(),
+            a: Moments::default(),
+            c: Moments::default(),
+            d3: Moments::default(),
+            clock,
+            clock_jumps: jumps,
+            sisre: None,
+            coverage: compared as f64 / in_test as f64,
+            outlier: false,
+            r_series: vec![None; grid.len()],
+            a_series: vec![None; grid.len()],
+            c_series: vec![None; grid.len()],
+            clock_series,
+        });
+    }
+
+    let mut systems = Vec::new();
+    let mut hints = vec!["纯钟差对比模式（未提供 SP3 轨道，不计算轨道 RAC 和 SISRE）".into()];
+    if mask.is_some() {
+        hints.push("已启用多组共同样本交集对比：所有产品仅在共同有效卫星和历元上评估。".into());
+    }
+    for system in ["G", "R", "E", "C", "J"] {
+        let list: Vec<usize> = (0..satellites.len()).filter(|&i| satellites[i].system == system).collect();
+        if list.is_empty() {
+            continue;
+        }
+        let clock_stds: Vec<f64> =
+            list.iter().filter(|&&i| satellites[i].clock.n > 1).map(|&i| satellites[i].clock.std).collect();
+        let clock_std_median = (!clock_stds.is_empty()).then(|| median(clock_stds));
+        let coverage = list.iter().map(|&i| satellites[i].coverage).sum::<f64>() / list.len() as f64;
+        if let Some(med) = clock_std_median {
+            for &i in &list {
+                if satellites[i].clock.std > (3.0 * med).max(0.05) {
+                    satellites[i].outlier = true;
+                    hints.push(format!(
+                        "{} 钟差标准差 {:.2} cm，是 {system} 系统中位数 {:.2} cm 的 {:.1} 倍",
+                        satellites[i].sat,
+                        satellites[i].clock.std * 100.0,
+                        med * 100.0,
+                        if med > 0.0 { satellites[i].clock.std / med } else { 0.0 }
+                    ));
+                }
+                if satellites[i].clock_jumps > 0 {
+                    hints.push(format!(
+                        "{} 钟差有 {} 处阶跃（>{:.1} m），常见于广播星历切换或钟差基准变化，整段标准差会因此偏大",
+                        satellites[i].sat, satellites[i].clock_jumps, JUMP_METRES
+                    ));
+                }
+            }
+        }
+        systems.push(SystemResult {
+            system: system.to_string(),
+            sats: list.len(),
+            orbit_epochs: 0,
+            d3_median: 0.0,
+            r_median: 0.0,
+            a_median: 0.0,
+            c_median: 0.0,
+            d3_rms: 0.0,
+            r_mean: 0.0,
+            clock_std_median,
+            sisre_median: None,
+            coverage,
+        });
+    }
+    let matched_names: HashSet<&str> = satellites.iter().map(|s| s.sat.as_str()).collect();
+    let test_only = test
+        .clocks
+        .keys()
+        .filter(|s| !matched_names.contains(s.as_str()) && !exclude.contains(*s))
+        .cloned()
+        .collect();
+    let reference_only = reference
+        .clocks
+        .keys()
+        .filter(|s| {
+            !matched_names.contains(s.as_str())
+                && !exclude.contains(*s)
+                && systems.iter().any(|x| x.system.as_bytes()[0] == s.as_bytes()[0])
+        })
+        .cloned()
+        .collect();
+    let hourly_out = hourly
+        .into_iter()
+        .map(|((system, time), b)| HourResult {
+            system,
+            time: utc_unix_ms(time),
+            d3_rms: 0.0,
+            clock_std: (b.clock_vals.len() > 1).then(|| moments(&b.clock_vals).std),
+            sisre: None,
+        })
+        .collect();
+
+    Ok(Comparison {
+        name: name.to_string(),
+        time_system: test.time_system.clone(),
+        availability: availability_clock_only(reference, test, exclude),
+        epochs: grid.iter().map(|k| utc_unix_ms(*k)).collect(),
+        step_seconds: step as f64 / 1000.0,
+        systems,
+        satellites,
+        excluded: candidates.iter().filter(|s| exclude.contains(*s)).cloned().collect(),
+        apc: false,
+        orbit_decision: None,
+        orbit_classes: BTreeMap::new(),
+        candidates,
+        hourly: hourly_out,
+        hints,
+        test_only,
+        reference_only,
+        clock_only: true,
+        common_samples: mask.is_some(),
+    })
+}
+
+fn availability_clock_only(
+    reference: &Products,
+    test: &Products,
+    exclude: &BTreeSet<String>,
+) -> Vec<Availability> {
+    let ref_times: BTreeSet<i64> = reference.clocks.values().flat_map(|s| s.iter().map(|x| x.0)).collect();
+    let (Some(&start), Some(&last)) = (ref_times.first(), ref_times.last()) else {
+        return vec![];
+    };
+    let systems: BTreeSet<u8> = test.clocks.keys().map(|s| s.as_bytes()[0]).collect();
+    let sats: BTreeSet<String> = reference
+        .clocks
+        .keys()
+        .chain(test.clocks.keys())
+        .filter(|s| systems.contains(&s.as_bytes()[0]) && !exclude.contains(*s))
+        .cloned()
+        .collect();
+    let times: BTreeMap<String, Vec<i64>> = sats
+        .iter()
+        .map(|sat| {
+            (sat.clone(), test.clocks.get(sat).map(|v| v.iter().map(|x| x.0).collect()).unwrap_or_default())
+        })
+        .collect();
+    let grid: Vec<i64> = times.values().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let cadence = |t: &[i64]| {
+        let mut counts = BTreeMap::new();
+        for w in t.windows(2) {
+            *counts.entry(w[1] - w[0]).or_insert(0usize) += 1;
+        }
+        counts.into_iter().max_by_key(|(step, count)| (*count, std::cmp::Reverse(*step))).map(|v| v.0)
+    };
+    let Some(step) = cadence(&grid).or_else(|| cadence(&ref_times.iter().copied().collect::<Vec<_>>()))
+    else {
+        return vec![];
+    };
+    let anchor = grid.first().copied().unwrap_or(start);
+    let first = start + (anchor - start).rem_euclid(step);
+    if first > last {
+        return vec![];
+    }
+    let expected = ((last - first) / step + 1) as usize;
+    let end = first + expected as i64 * step;
+    let satellites = times
+        .into_iter()
+        .map(|(sat, t)| {
+            let slots: BTreeSet<i64> =
+                t.into_iter().filter(|t| *t >= first && *t < end && (*t - first) % step == 0).collect();
+            let available = slots.len();
+            let mut spans: Vec<[i64; 2]> = Vec::new();
+            for t in slots {
+                if let Some(span) = spans.last_mut().filter(|span| span[1] == t) {
+                    span[1] = t + step;
+                } else {
+                    spans.push([t, t + step]);
+                }
+            }
+            AvailabilitySatellite {
+                sat,
+                available,
+                spans: spans.into_iter().map(|s| [utc_unix_ms(s[0]), utc_unix_ms(s[1])]).collect(),
+            }
+        })
+        .collect();
+    vec![Availability {
+        kind: "clock",
+        start: utc_unix_ms(first),
+        end: utc_unix_ms(end),
+        step_seconds: step as f64 / 1000.0,
+        expected,
+        file_start: utc_unix_ms(test.clock_window.map_or(first, |w| w[0])),
+        file_end: utc_unix_ms(test.clock_window.map_or(end, |w| w[1] + step)),
+        satellites,
+    }]
 }
 
 fn compare_with(
@@ -655,7 +1037,11 @@ fn compare_with(
     name: &str,
     exclude: &BTreeSet<String>,
     apc: bool,
+    mask: Option<&CommonMask>,
 ) -> Result<Comparison, String> {
+    if reference.orbits.is_empty() || test.orbits.is_empty() {
+        return compare_clock_only(reference, test, name, exclude, mask);
+    }
     #[derive(Default)]
     struct Work {
         keys: Vec<i64>,
@@ -674,12 +1060,19 @@ fn compare_with(
         if exclude.contains(sat) {
             continue;
         }
+        let allowed_orbit = mask.and_then(|m| m.orbits.get(sat));
+        if mask.is_some() && allowed_orbit.is_none() {
+            continue;
+        }
         let index: HashMap<i64, usize> = r.t.iter().enumerate().map(|(i, t)| (*t, i)).collect();
         if step == 0 && r.t.len() > 1 {
             step = r.t[1] - r.t[0];
         }
         let entry = work.entry(sat.clone()).or_default();
         for (k, key) in t.t.iter().enumerate() {
+            if allowed_orbit.is_some_and(|set| !set.contains(key)) {
+                continue;
+            }
             let Some(&i) = index.get(key) else { continue };
             let Some(v) = velocity(r, i) else { continue };
             let Some([radial, along, cross_track]) = rac_axes(r.pos[i], v) else { continue };
@@ -719,9 +1112,13 @@ fn compare_with(
     // Clocks: test minus reference in metres, then the per-epoch median of each constellation is removed.
     let mut epochs: HashMap<(u8, i64), Vec<(String, f64)>> = HashMap::new();
     for sat in work.keys() {
+        let allowed_clk = mask.and_then(|m| m.clocks.get(sat));
         let (rc, tc) = (clock_series(reference, sat), clock_series(test, sat));
         let reference_index: HashMap<i64, f64> = rc.into_iter().collect();
         for (key, value) in tc {
+            if allowed_clk.is_some_and(|set| !set.contains(&key)) {
+                continue;
+            }
             if let Some(r) = reference_index.get(&key) {
                 epochs.entry((sat.as_bytes()[0], key)).or_default().push((sat.clone(), (value - r) * C));
             }
@@ -737,8 +1134,13 @@ fn compare_with(
         }
     }
 
+    let orbit_classes_map: BTreeMap<String, String> = candidates
+        .iter()
+        .filter_map(|s| Some((s.clone(), classify_orbit(reference.orbits.get(s)?)?.to_string())))
+        .collect();
+
     let mut satellites = Vec::new();
-    let mut hourly: BTreeMap<(String, i64), (f64, usize)> = BTreeMap::new();
+    let mut hourly: BTreeMap<(String, i64), HourBucket> = BTreeMap::new();
     for (sat, w) in work.iter_mut() {
         w.clock.sort_by_key(|x| x.0);
         let clock_values: Vec<f64> = w.clock.iter().map(|x| x.1).collect();
@@ -749,7 +1151,19 @@ fn compare_with(
             .filter(|p| p[1].0 - p[0].0 <= 31_000 && (p[1].1 - p[0].1).abs() > JUMP_METRES)
             .count();
         let by_key: HashMap<i64, f64> = w.clock.iter().copied().collect();
-        let (wr, wac) = sisre_weights(sat);
+        let (wr, wac) = sisre_weights(sat, orbit_classes_map.get(sat).map(String::as_str));
+        // Compute the combined radial-minus-clock per-satellite mean so that satellite-specific constant
+        // PCO-Z / signal-definition offsets cancel physically in `(w_R * dR - dClk)` rather than being
+        // broken apart by subtracting `clock.mean` without the coupled radial mean.
+        let mut rc_sum = 0.0;
+        let mut rc_n = 0usize;
+        for (i, key) in w.keys.iter().enumerate() {
+            if let Some(&c) = by_key.get(key) {
+                rc_sum += wr * w.r[i] - c;
+                rc_n += 1;
+            }
+        }
+        let rc_mean = if rc_n > 0 { rc_sum / rc_n as f64 } else { 0.0 };
         let mut sisre_sq = Vec::new();
         let mut series =
             (vec![None; grid.len()], vec![None; grid.len()], vec![None; grid.len()], vec![None; grid.len()]);
@@ -758,16 +1172,23 @@ fn compare_with(
             series.0[s] = r4(w.r[i]);
             series.1[s] = r4(w.a[i]);
             series.2[s] = r4(w.c[i]);
-            if let Some(c) = by_key.get(key) {
-                series.3[s] = r4(*c);
-                // The per-satellite mean is a signal-definition offset, not an error of the product.
-                let dc = c - clock.mean;
-                sisre_sq.push((wr * w.r[i] - dc).powi(2) + wac * (w.a[i].powi(2) + w.c[i].powi(2)));
-            }
             let hour = key.div_euclid(3_600_000) * 3_600_000;
             let h = hourly.entry((sat[..1].to_string(), hour)).or_default();
-            h.0 += w.d3[i].powi(2);
-            h.1 += 1;
+            if let Some(&c) = by_key.get(key) {
+                series.3[s] = r4(c);
+                let rc = (wr * w.r[i] - c) - rc_mean;
+                let s_sq = rc.powi(2) + wac * (w.a[i].powi(2) + w.c[i].powi(2));
+                sisre_sq.push(s_sq);
+                h.sisre_sq += s_sq;
+                h.sisre_n += 1;
+            }
+            h.d3_sq += w.d3[i].powi(2);
+            h.d3_n += 1;
+        }
+        // Populate hourly clock scatter from ALL matched clock epochs (including 30 s clocks denser than SP3).
+        for &(key, c) in &w.clock {
+            let hour = key.div_euclid(3_600_000) * 3_600_000;
+            hourly.entry((sat[..1].to_string(), hour)).or_default().clock_vals.push(c - clock.mean);
         }
         let compared = w.keys.len();
         let in_test = test.orbits[sat].t.len().max(1);
@@ -793,6 +1214,9 @@ fn compare_with(
 
     let mut systems = Vec::new();
     let mut hints = Vec::new();
+    if mask.is_some() {
+        hints.push("已启用多组共同样本交集对比：所有产品仅在共同有效卫星和历元上评估。".into());
+    }
     for (system, values) in &offsets {
         hints.push(format!(
             "已逐星去径向常量（非完整 ANTEX 改正）：{} 各卫星的径向常数已去掉（中位数 {:+.2} m）",
@@ -837,6 +1261,22 @@ fn compare_with(
                     satellites[i].d3.rms * 100.0,
                     d3_median * 100.0,
                     satellites[i].d3.rms / d3_median
+                ));
+            }
+            if !apc
+                && satellites[i].r.n >= 12
+                && satellites[i].r.mean.abs() >= 0.08
+                && satellites[i].r.mean.abs() >= 3.0 * satellites[i].r.std.max(0.005)
+            {
+                let sisre_note = satellites[i]
+                    .sisre
+                    .map(|v| format!("（已与钟差抵消，联合 SISRE {:.1} cm）", v * 100.0))
+                    .unwrap_or_default();
+                hints.push(format!(
+                    "{} 径向存在稳定常量偏移 {:+.1} cm（波动仅 {:.1} cm），常见于两份产品使用的 ANTEX 卫星天线 PCO 版本不同{sisre_note}",
+                    satellites[i].sat,
+                    satellites[i].r.mean * 100.0,
+                    satellites[i].r.std * 100.0
                 ));
             }
             if satellites[i].clock_jumps > 0 {
@@ -893,22 +1333,24 @@ fn compare_with(
         excluded: candidates.iter().filter(|s| exclude.contains(*s)).cloned().collect(),
         apc,
         orbit_decision: None,
-        orbit_classes: candidates
-            .iter()
-            .filter_map(|s| Some((s.clone(), classify_orbit(reference.orbits.get(s)?)?.to_string())))
-            .collect(),
+        orbit_classes: orbit_classes_map,
         candidates,
         hourly: hourly
             .into_iter()
-            .map(|((system, time), (sq, n))| HourResult {
+            .filter(|(_, b)| b.d3_n > 0 || b.clock_vals.len() > 1)
+            .map(|((system, time), b)| HourResult {
                 system,
                 time: utc_unix_ms(time),
-                d3_rms: (sq / n as f64).sqrt(),
+                d3_rms: if b.d3_n > 0 { (b.d3_sq / b.d3_n as f64).sqrt() } else { 0.0 },
+                clock_std: (b.clock_vals.len() > 1).then(|| moments(&b.clock_vals).std),
+                sisre: (b.sisre_n > 0).then(|| (b.sisre_sq / b.sisre_n as f64).sqrt()),
             })
             .collect(),
         hints,
         test_only,
         reference_only,
+        clock_only: false,
+        common_samples: mask.is_some(),
     })
 }
 
@@ -1001,9 +1443,13 @@ fn compare_selected(
     name: &str,
     exclude: &BTreeSet<String>,
     set: &ProductSet,
+    mask: Option<&CommonMask>,
 ) -> Result<Comparison, String> {
+    if reference.orbits.is_empty() || test.orbits.is_empty() {
+        return compare_clock_only(reference, test, name, exclude, mask);
+    }
     let mode = set.orbit_mode.unwrap_or(if set.apc { OrbitMode::Remove } else { OrbitMode::Keep });
-    let plain = compare_with(reference, test, name, exclude, false)?;
+    let plain = compare_with(reference, test, name, exclude, false, mask)?;
     let (applied, reason) = match mode {
         OrbitMode::Auto => auto_orbit_decision(&plain, apc_source(set)),
         OrbitMode::Keep => (false, "按手动设置保持原始轨道差异，不去除径向常量。".into()),
@@ -1016,9 +1462,52 @@ fn compare_selected(
     } else {
         BTreeMap::new()
     };
-    let mut result = if applied { compare_with(reference, test, name, exclude, true)? } else { plain };
+    let mut result = if applied { compare_with(reference, test, name, exclude, true, mask)? } else { plain };
     result.orbit_decision = Some(OrbitDecision { mode, applied, reason, radial_offsets });
     Ok(result)
+}
+
+fn build_common_mask(reference: &Products, tests: &[&Products], exclude: &BTreeSet<String>) -> CommonMask {
+    let mut orbits: HashMap<String, HashSet<i64>> = HashMap::new();
+    for (sat, r) in &reference.orbits {
+        if exclude.contains(sat) || !tests.iter().all(|t| t.orbits.contains_key(sat)) {
+            continue;
+        }
+        let mut common: HashSet<i64> = r.t.iter().copied().collect();
+        for t in tests {
+            let t_set: HashSet<i64> = t.orbits[sat].t.iter().copied().collect();
+            common.retain(|k| t_set.contains(k));
+        }
+        if !common.is_empty() {
+            orbits.insert(sat.clone(), common);
+        }
+    }
+    let mut clocks: HashMap<String, HashSet<i64>> = HashMap::new();
+    let ref_clk_sats: BTreeSet<String> =
+        reference.clocks.keys().chain(reference.orbits.keys()).cloned().collect();
+    for sat in ref_clk_sats {
+        if exclude.contains(&sat) {
+            continue;
+        }
+        let rc = clock_series(reference, &sat);
+        if rc.is_empty() {
+            continue;
+        }
+        let mut common: HashSet<i64> = rc.into_iter().map(|x| x.0).collect();
+        for t in tests {
+            let tc = clock_series(t, &sat);
+            if tc.is_empty() {
+                common.clear();
+                break;
+            }
+            let t_set: HashSet<i64> = tc.into_iter().map(|x| x.0).collect();
+            common.retain(|k| t_set.contains(k));
+        }
+        if !common.is_empty() {
+            clocks.insert(sat, common);
+        }
+    }
+    CommonMask { orbits, clocks }
 }
 
 pub fn run(request: CompareRequest) -> Result<Outcome<Comparison>, String> {
@@ -1028,12 +1517,67 @@ pub fn run(request: CompareRequest) -> Result<Outcome<Comparison>, String> {
     if request.tests.len() > 8 {
         return Err("一次最多对比 8 组产品".into());
     }
-    let reference = load(&request.reference).map_err(|e| format!("参考产品：{e}"))?;
     let exclude: BTreeSet<String> = request.exclude.iter().map(|s| s.trim().to_ascii_uppercase()).collect();
+
+    let (reference_res, loaded_tests): (
+        Result<Products, String>,
+        Vec<(String, &ProductSet, Result<Products, String>)>,
+    ) = std::thread::scope(|scope| {
+        let ref_handle = scope.spawn(|| load(&request.reference).map_err(|e| format!("参考产品：{e}")));
+        let test_handles: Vec<_> = request
+            .tests
+            .iter()
+            .enumerate()
+            .map(|(i, set)| {
+                let label =
+                    if set.name.is_empty() { format!("对比产品 {}", i + 1) } else { set.name.clone() };
+                let handle = scope.spawn(move || load(set));
+                (label, set, handle)
+            })
+            .collect();
+        let reference_res = ref_handle.join().unwrap_or_else(|_| Err("参考产品加载线程异常".into()));
+        let loaded_tests = test_handles
+            .into_iter()
+            .map(|(label, set, h)| {
+                let res = h.join().unwrap_or_else(|_| Err("对比产品加载线程异常".into()));
+                (label, set, res)
+            })
+            .collect();
+        (reference_res, loaded_tests)
+    });
+    let reference = reference_res?;
+
+    let mask = if request.common_samples && request.tests.len() > 1 {
+        let refs: Vec<&Products> = loaded_tests.iter().filter_map(|(_, _, r)| r.as_ref().ok()).collect();
+        (refs.len() > 1).then(|| build_common_mask(&reference, &refs, &exclude))
+    } else {
+        None
+    };
+
+    let compared: Vec<(String, Result<Comparison, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = loaded_tests
+            .into_iter()
+            .map(|(label, set, loaded)| {
+                let label_for_thread = label.clone();
+                let reference = &reference;
+                let exclude = &exclude;
+                let mask_ref = mask.as_ref();
+                let handle = scope.spawn(move || {
+                    loaded.and_then(|test| {
+                        compare_selected(reference, &test, &label_for_thread, exclude, set, mask_ref)
+                    })
+                });
+                (label, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(label, h)| (label, h.join().unwrap_or_else(|_| Err("产品对比计算线程异常".into()))))
+            .collect()
+    });
+
     let mut outcome = Outcome::new();
-    for (i, set) in request.tests.iter().enumerate() {
-        let label = if set.name.is_empty() { format!("对比产品 {}", i + 1) } else { set.name.clone() };
-        let one = load(set).and_then(|test| compare_selected(&reference, &test, &label, &exclude, set));
+    for (label, one) in compared {
         outcome.add(label, one);
     }
     Ok(outcome)
@@ -1229,7 +1773,7 @@ mod tests {
         let plain = compare(&reference, &test, "t").unwrap();
         assert!(plain.systems[0].d3_median > 1.2 && !plain.apc, "{:?}", plain.systems[0]);
         assert!(plain.hints.iter().any(|h| h.contains("去径向常量")), "{:?}", plain.hints);
-        let corrected = compare_with(&reference, &test, "t", &BTreeSet::new(), true).unwrap();
+        let corrected = compare_with(&reference, &test, "t", &BTreeSet::new(), true, None).unwrap();
         assert!(corrected.apc);
         assert!(corrected.systems[0].d3_median < 0.05, "{:?}", corrected.systems[0]);
         assert!(
@@ -1265,7 +1809,7 @@ mod tests {
             ..Default::default()
         };
         let run = |test: &Products, set: &ProductSet| {
-            compare_selected(&reference, test, "test", &BTreeSet::new(), set).unwrap()
+            compare_selected(&reference, test, "test", &BTreeSet::new(), set, None).unwrap()
         };
         let corrected = run(&shifted, &set);
         assert!(corrected.apc);
@@ -1473,11 +2017,12 @@ mod tests {
 
     #[test]
     fn sisre_combines_radial_clock_and_the_along_cross_part() {
-        let (wr, wac) = sisre_weights("G05");
+        let (wr, wac) = sisre_weights("G05", None);
         assert_eq!((wr, wac), (0.98, 1.0 / 49.0));
-        assert_eq!(sisre_weights("C03").0, 0.99);
-        assert_eq!(sisre_weights("C20").1, 1.0 / 54.0);
-        assert_eq!(sisre_weights("E11").1, 1.0 / 61.0);
+        assert_eq!(sisre_weights("C03", Some("GEO")).0, 0.99);
+        assert_eq!(sisre_weights("C08", Some("IGSO")).0, 0.99);
+        assert_eq!(sisre_weights("C20", Some("MEO")).1, 1.0 / 54.0);
+        assert_eq!(sisre_weights("E11", None).1, 1.0 / 61.0);
         let value = ((wr * 0.1 - 0.05f64).powi(2) + wac * (0.2f64.powi(2) + 0.1f64.powi(2))).sqrt();
         assert!((value - 0.0573).abs() < 1e-3);
     }
@@ -1499,6 +2044,8 @@ mod tests {
                 "apc",
                 "availability",
                 "candidates",
+                "clockOnly",
+                "commonSamples",
                 "epochs",
                 "excluded",
                 "hints",
@@ -1551,7 +2098,7 @@ mod tests {
                 "system"
             ]
         );
-        assert_eq!(keys(&value["hourly"][0]), ["d3Rms", "system", "time"]);
+        assert_eq!(keys(&value["hourly"][0]), ["clockStd", "d3Rms", "sisre", "system", "time"]);
         assert_eq!(
             value["satellites"][0]["rSeries"].as_array().unwrap().len(),
             value["epochs"].as_array().unwrap().len()
@@ -1559,10 +2106,56 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unreadable_or_compressed_input() {
-        assert!(read("x.sp3.gz").unwrap_err().contains("解压"));
+    fn reads_gzip_and_rejects_unreadable_or_lzw_input() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        assert!(read("x.sp3.Z").unwrap_err().contains("解压"));
         assert!(read("definitely-missing.sp3").unwrap_err().contains("找不到"));
         assert!(load(&ProductSet::default()).is_err());
+
+        let gz_path = std::env::temp_dir().join(format!("findu-gz-test-{}.sp3.gz", uuid::Uuid::new_v4()));
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"*  2026  1  1  0  0  0.00000000\n").unwrap();
+        fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+        let text = read(&gz_path.to_string_lossy()).unwrap();
+        assert!(text.contains("*  2026  1  1"));
+        let _ = fs::remove_file(&gz_path);
+    }
+
+    #[test]
+    fn clock_only_comparison_and_common_samples_work() {
+        let mut ref_p = Products::default();
+        let mut t1 = Products::default();
+        let mut t2 = Products::default();
+        for k in 0..20 {
+            let ms = gps_ms(2026, 1, 1, 0, k * 5, 0.0);
+            for s in 1..=5 {
+                let sat = format!("G0{s}");
+                ref_p.clocks.entry(sat.clone()).or_default().push((ms, 1e-6 * s as f64));
+                // t1 covers all 20 epochs, with big noise on last 5 epochs
+                let err1 = if k >= 15 { 5e-9 } else { 0.05e-9 * ((k + s) % 3) as f64 };
+                t1.clocks.entry(sat.clone()).or_default().push((ms, 1e-6 * s as f64 + err1));
+                // t2 only covers first 15 epochs
+                if k < 15 {
+                    let err2 = 0.08e-9 * ((k + s) % 3) as f64;
+                    t2.clocks.entry(sat).or_default().push((ms, 1e-6 * s as f64 + err2));
+                }
+            }
+        }
+        let solo = compare_clock_only(&ref_p, &t1, "t1", &BTreeSet::new(), None).unwrap();
+        assert!(solo.clock_only);
+        assert_eq!(solo.satellites.len(), 5);
+        assert_eq!(solo.epochs.len(), 20);
+        assert!(solo.hourly.iter().all(|h| h.clock_std.is_some()));
+
+        let mask = build_common_mask(&ref_p, &[&t1, &t2], &BTreeSet::new());
+        let fair1 = compare_clock_only(&ref_p, &t1, "t1", &BTreeSet::new(), Some(&mask)).unwrap();
+        let fair2 = compare_clock_only(&ref_p, &t2, "t2", &BTreeSet::new(), Some(&mask)).unwrap();
+        assert!(fair1.common_samples);
+        assert_eq!(fair1.epochs.len(), 15);
+        assert_eq!(fair2.epochs.len(), 15);
+        // On common 15 epochs, t1 has smaller error than t2 (without the noisy tail epochs 15..20)
+        assert!(fair1.systems[0].clock_std_median.unwrap() < fair2.systems[0].clock_std_median.unwrap());
     }
 
     #[test]
@@ -1580,6 +2173,7 @@ mod tests {
             reference: set("ref", &path),
             tests: vec![set("", &dir.join("missing.sp3")), set("good", &path)],
             exclude: vec![],
+            common_samples: false,
         })
         .unwrap();
         assert_eq!(outcome.results.len(), 1);
@@ -1590,9 +2184,36 @@ mod tests {
             reference: set("ref", &dir.join("missing.sp3")),
             tests: vec![set("good", &path)],
             exclude: vec![],
+            common_samples: false,
         });
         assert!(missing.unwrap_err().starts_with("参考产品："));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pco_radial_constant_cancels_in_sisre_and_emits_antex_hint() {
+        // C39 has a +17 cm constant radial PCO-Z offset paired with a matching clock offset (0.98 * 0.17 / c).
+        // Combined SISRE must remove the joint mean(w_R * dR - dClk) so SISRE stays ~0, and a clear PCO hint is emitted.
+        let sats = ["C19", "C20", "C21", "C22", "C39"];
+        let ref_p = products(&sp3(&sats, 24, &|_, _| (0.0, 0.0, 0.0)), None);
+        let pco_clk_us = (0.98 * 0.17 / C) * 1e6;
+        let test_p = products(
+            &sp3(&sats, 24, &|i, _| if i == 4 { (0.17, 0.0, pco_clk_us) } else { (0.0, 0.0, 0.0) }),
+            None,
+        );
+        let res = compare(&ref_p, &test_p, "pco").unwrap();
+        let c39 = res.satellites.iter().find(|s| s.sat == "C39").unwrap();
+        assert!((c39.r.mean - 0.17).abs() < 1e-3, "radial offset preserved: {c39:?}");
+        assert!(
+            c39.sisre.unwrap() < 0.005,
+            "joint radial-clock PCO-Z offset must cancel in SISRE instead of inflating to 17 cm: {:?}",
+            c39.sisre
+        );
+        assert!(
+            res.hints.iter().any(|h| h.contains("C39") && h.contains("PCO")),
+            "expected ANTEX PCO hint for C39: {:?}",
+            res.hints
+        );
     }
 
     /// Manual check on real files: FINDU_CMP_REF_SP3 / _REF_CLK / _SP3 / _CLK are ';'-separated path lists.
@@ -1623,6 +2244,7 @@ mod tests {
                 ..Default::default()
             }],
             exclude: list("FINDU_CMP_EXCLUDE"),
+            common_samples: false,
         };
         let started = std::time::Instant::now();
         let result = run(request).unwrap().results;

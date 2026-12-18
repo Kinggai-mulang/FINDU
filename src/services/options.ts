@@ -1,5 +1,6 @@
 import type { SolverConfig } from '../../contracts';
 import { defaultConfig } from '../domain';
+import { parseSatSys } from './satellites';
 export const aliases: Record<string, string> = {
   GNSS_SSRFile: 'GNSS_ProductFile',
   GNSS_AllPreEphFile: 'GNSS_SP3File',
@@ -46,26 +47,26 @@ export function configFromOpt(text: string, name: string): SolverConfig {
     mode: Number(v.GNSS_PMode) >= 5 ? 'RTK' : Number(v.GNSS_PMode) >= 2 ? 'PPP' : 'SPP',
     elevationDeg: number('GNSS_ElevMask', 10),
     intervalSec: number('GNSS_RoveSampleTime', 1),
-    systems: (['GPS', 'BDS', 'GAL', 'GLO'] as const).filter((s) => !v.GNSS_SatSYS || v.GNSS_SatSYS.includes('SYS' + s)),
+    systems: parseSatSys(v.GNSS_SatSYS),
     productPath: v.GNSS_FilePath || '',
   };
 }
 
 export const BATCH_SYNC_SWITCH_KEYS = [
   'GNSS_PMode',
+  'GNSS_SatSYS',
   'GNSS_ARMode',
-  'GNSS_bUsePPPRTKIono',
-  'GNSS_bUsePPPRTKTrop',
+  'GNSS_ObsQuality',
+  'GNSS_Dynamics',
+  'GNSS_Domain',
+  'GNSS_Environment',
   'GNSS_bOutputNMEA',
   'GNSS_bOutputLOG',
   'GNSS_bOutputULog',
-  'GNSS_bOutputAccuracy',
-  'GNSS_ULogLevel',
-  'GNSS_ULogFileFilter',
 ] as const;
 
 /**
- * Copy solver mode, AR mode, regional atmosphere switches, and output flags from `sourceText`
+ * Copy solver mode, satellite systems, AR mode, 4-dimension tiers, and output flags from `sourceText`
  * into `targetText` while leaving station-specific file paths, sampling interval, and reference XYZ untouched.
  */
 export function syncBatchOptSwitches(targetText: string, sourceText: string): string {
@@ -73,10 +74,6 @@ export function syncBatchOptSwitches(targetText: string, sourceText: string): st
   const patch: Record<string, string> = {};
   for (const key of BATCH_SYNC_SWITCH_KEYS) {
     if (src[key] !== undefined) patch[key] = src[key];
-  }
-  if (/^(ON|TRUE|1)$/i.test(src.GNSS_bUsePPPRTKIono || '')) {
-    patch.GNSS_PPPRTKIonoWeight = src.GNSS_PPPRTKIonoWeight || '4';
-    patch.GNSS_bUsePPPOSB = 'ON';
   }
   return Object.keys(patch).length ? patchOpt(targetText, patch) : targetText;
 }

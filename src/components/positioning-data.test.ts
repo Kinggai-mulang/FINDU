@@ -66,10 +66,9 @@ describe('display origin and positioning labels', () => {
     expect(events.length).toBeLessThanOrEqual(40);
     expect(events.length).toBeGreaterThanOrEqual(20);
 
-    // Late critical events (hour 15 reset, hour 20 unfix + fix) must never be starved by early slips
+    // Late critical reset (hour 15) must never be starved by early slips, and fix/unfix transitions are omitted.
     expect(events.some((e) => e.kind === 'reset')).toBe(true);
-    expect(events.some((e) => e.kind === 'unfix')).toBe(true);
-    expect(events.some((e) => e.kind === 'fix')).toBe(true);
+    expect(events.every((e) => e.kind === 'reset' || e.kind === 'slip')).toBe(true);
 
     // Markers must span first, middle, and final thirds of the 24h timeline (never bunched at front)
     const span = 2880 * 30_000;
@@ -80,14 +79,9 @@ describe('display origin and positioning labels', () => {
     expect(mid).toBeGreaterThan(3);
     expect(late).toBeGreaterThan(3);
 
-    // Filtering out 'slip' keeps only state transitions
-    const onlyTransitions = extractPositionEvents(
-      [{ diagnostics: rows }],
-      ['A'],
-      undefined,
-      new Set(['reset', 'fix', 'unfix']),
-    );
-    expect(onlyTransitions.every((e) => e.kind !== 'slip')).toBe(true);
-    expect(onlyTransitions).toHaveLength(3);
+    // Filtering out 'slip' keeps only filter resets
+    const onlyResets = extractPositionEvents([{ diagnostics: rows }], ['A'], undefined, new Set(['reset']));
+    expect(onlyResets.every((e) => e.kind === 'reset')).toBe(true);
+    expect(onlyResets).toHaveLength(1);
   });
 });

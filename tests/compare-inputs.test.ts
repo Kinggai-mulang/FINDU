@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   addInputPaths,
+  autoGroupProductFiles,
   classifyInputPath,
   emptySet,
+  inputsComputeKey,
+  orbitClockProblem,
   orbitMode,
   problem,
   removeInputPath,
@@ -23,7 +26,10 @@ describe('input files', () => {
     expect(classifyInputPath('/data/igs22000.sp3')).toBe('sp3');
     for (const name of ['a.clk', 'WUM0MGXFIN_20262620000_01D_30S_CLK.CLK', 'x.clk_30s', 'y.CLK_05S', 'z.clock'])
       expect(classifyInputPath(`D:\\p\\${name}`)).toBe('clk');
-    for (const name of ['a.BIA.gz', 'orbit.sp3.gz', 'a.clk.Z']) expect(classifyInputPath(name)).toBe('compressed');
+    expect(classifyInputPath('a.BIA.gz')).toBe('bia');
+    expect(classifyInputPath('orbit.sp3.gz')).toBe('sp3');
+    expect(classifyInputPath('clock.clk.gz')).toBe('clk');
+    expect(classifyInputPath('a.clk.Z')).toBe('compressed');
     expect(classifyInputPath('notes.txt')).toBeNull();
   });
   it('sorts a mixed drop into the three lists, each path once, and reports what it cannot use', () => {
@@ -35,15 +41,38 @@ describe('input files', () => {
       'c.sp3',
       'b.bia',
       'bad.txt',
-      'z.sp3.gz',
+      'z.sp3.Z',
+      'd.sp3.gz',
     ]);
     expect(next.bia).toEqual(['a.bia', 'b.bia']);
     expect(next.clk).toEqual(['a.clk', 'b.clk']);
-    expect(next.sp3).toEqual(['c.sp3']);
-    expect(rejected).toEqual(['bad.txt', 'z.sp3.gz']);
+    expect(next.sp3).toEqual(['c.sp3', 'd.sp3.gz']);
+    expect(rejected).toEqual(['bad.txt', 'z.sp3.Z']);
     expect(removeInputPath(next, 'a.clk').clk).toEqual(['b.clk']);
-    expect(removeInputPath(next, 'c.sp3').sp3).toEqual([]);
+    expect(removeInputPath(next, 'c.sp3').sp3).toEqual(['d.sp3.gz']);
     expect(removeInputPath(next, 'a.bia').bia).toEqual(['b.bia']);
+  });
+  it('auto-groups mixed multi-center files and keeps compute key stable across renames', () => {
+    const { groups } = autoGroupProductFiles([
+      'D:\\p\\WUM0MGXFIN_2026100_ORB.SP3.gz',
+      'D:\\p\\WUM0MGXFIN_2026100_CLK.CLK.gz',
+      'D:\\p\\COD0MGXRAP_2026100_ORB.SP3',
+      'D:\\p\\IGS0OPSFIN_2026100_ORB.SP3.gz',
+    ]);
+    expect(groups.map((g) => g.name)).toEqual(['IGS-FIN', 'WHU-FIN', 'COD-RAP']);
+    expect(groups[1].sp3).toHaveLength(1);
+    expect(groups[1].clk).toHaveLength(1);
+
+    const k1 = inputsComputeKey({
+      reference: set({ name: 'Ref', clk: ['r.clk'] }),
+      tests: [set({ name: 'A', clk: ['t.clk'] })],
+    });
+    const k2 = inputsComputeKey({
+      reference: set({ name: 'Ref2', clk: ['r.clk'] }),
+      tests: [set({ name: 'WHU-RTS', clk: ['t.clk'] })],
+    });
+    expect(k1).toBe(k2);
+    expect(orbitClockProblem({ reference: set({ clk: ['r.clk'] }), tests: [set({ clk: ['t.clk'] })] })).toBe('');
   });
 });
 

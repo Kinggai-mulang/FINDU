@@ -11,9 +11,26 @@ import {
   DiffOutlined,
   DashboardOutlined,
   CompassOutlined,
+  ExperimentOutlined,
+  ApiOutlined,
 } from '@ant-design/icons';
-import type { OptDocument, EngineInfo } from '../contracts';
-import { workbenchEngine as engine } from './services/native-engine';
+import type {
+  OptDocument,
+  EngineInfo,
+  LabLaunchIntent,
+  McpConfigPatch,
+  McpStatus,
+  TruthSourceConfig,
+} from '../contracts';
+import { useEngine, workbenchEngine as engine } from './services/native-engine';
+import {
+  clearMcpLogs,
+  getMcpStatus,
+  regenerateMcpToken,
+  subscribeMcpActivity,
+  subscribeMcpBusy,
+  updateMcpConfig,
+} from './services/mcp';
 import { readStored, writeStored } from './services/storage';
 import { isDesktop } from './services/files';
 import StreamHub from './pages/StreamHub';
@@ -22,8 +39,10 @@ import DataDownloads from './pages/DataDownloads';
 import Analysis from './pages/Analysis';
 import Compare from './pages/Compare';
 import NativePostProcess from './pages/NativePostProcess';
+import SurgicalLab from './pages/SurgicalLab';
 import IntroGuide, { type WorkPageId } from './pages/IntroGuide';
 import Console from './components/Console';
+import McpModal from './components/McpModal';
 import StatusBar from './components/StatusBar';
 import { antdThemeConfig } from './theme';
 import mark from '../resources/mark.png';
@@ -38,6 +57,7 @@ const navigation = [
   { id: 'hub' as const, label: '流与站点', english: 'Stream Hub', icon: <GlobalOutlined /> },
   { id: 'monitor' as const, label: '实时监控', english: 'Monitor', icon: <RadarChartOutlined /> },
   { id: 'post' as const, label: '后处理', english: 'Processing', icon: <ApartmentOutlined /> },
+  { id: 'lab' as const, label: '实验台', english: 'Diagnostic Lab', icon: <ExperimentOutlined /> },
   { id: 'config' as const, label: '数据与下载', english: 'Data & Products', icon: <SettingOutlined /> },
   { id: 'analysis' as const, label: '分析对比', english: 'Analysis', icon: <LineChartOutlined /> },
   { id: 'compare' as const, label: '产品对比', english: 'Products', icon: <DiffOutlined /> },
@@ -62,11 +82,42 @@ function Workbench() {
     storedWorkPage !== 'intro' && navigation.some((n) => n.id === storedWorkPage) ? (storedWorkPage as Page) : 'hub';
   const [page, setPage] = useState<Page>(skipIntro ? initialWorkPage : 'intro');
   useEffect(() => {
+    engine.setHubVisible(page === 'hub');
     engine.setAnalysisVisible(page === 'analysis');
     engine.setRealtimeVisible(page === 'monitor');
   }, [page]);
   const [nativeDocuments, setNativeDocuments] = useState<OptDocument[]>([]);
+  const [labIntent, setLabIntent] = useState<LabLaunchIntent | null>(null);
+  const [analysisTruthIntent, setAnalysisTruthIntent] = useState<TruthSourceConfig | null>(null);
+  const [compareIntent, setCompareIntent] = useState<{ paths: string[]; label: string } | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
+  const tasks = useEngine((s) => s.tasks);
+  const streamHub = useEngine((s) => s.streamHub);
+  const realtimeSessions = useEngine((s) => s.realtimeSessions);
+  const navBadges = useMemo(() => {
+    const runningPost = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length;
+    const hubTotals = streamHub?.totals;
+    const runningHub = hubTotals?.runningInstances ?? 0;
+    const hubAlerts = (hubTotals?.errorInstances ?? 0) + (hubTotals?.warnInstances ?? 0);
+    const liveList = realtimeSessions ?? [];
+    const liveRunning = liveList.filter((s) => ['starting', 'running', 'paused'].includes(s.state)).length;
+    const liveAlerts = liveList.filter((s) => s.state === 'failed').length;
+    return {
+      hub:
+        hubAlerts > 0
+          ? { text: `${hubAlerts}`, tone: 'warn' as const }
+          : runningHub > 0
+            ? { text: `${runningHub}`, tone: 'good' as const }
+            : null,
+      monitor:
+        liveAlerts > 0
+          ? { text: '!', tone: 'bad' as const }
+          : liveRunning > 0
+            ? { text: `${liveRunning}`, tone: 'good' as const }
+            : null,
+      post: runningPost > 0 ? { text: `${runningPost}`, tone: 'info' as const } : null,
+    };
+  }, [tasks, streamHub, realtimeSessions]);
   const [resultBrowse, setResultBrowse] = useState<{ order: string[]; current: string }>();
   const browsedId = resultBrowse?.current;
   const analysisSelection = useMemo(() => (browsedId ? [browsedId] : selected), [browsedId, selected]);
@@ -78,6 +129,11 @@ function Workbench() {
     engine.setVisibleAnalysisResults(analysisSelection);
   }, [analysisSelection]);
   const [collapsed, setCollapsed] = useState(Boolean(readStored('consoleCollapsed', true)));
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState<McpStatus | null>(null);
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [zoneMode, setZoneMode] = useState(false);
+  const inZone = zoneMode && page === 'lab';
   const savedConsole = readStored<number>('consoleHeight', 170);
   const initialConsole = Number.isFinite(savedConsole) ? Math.min(300, Math.max(110, savedConsole)) : 170;
   const { message, modal } = AntApp.useApp();
@@ -103,6 +159,7 @@ function Workbench() {
   const navigate = useCallback(
     (p: Page) => {
       setPage(p);
+      if (p !== 'lab') setZoneMode(false);
       if (p !== 'intro') {
         persist('page', p);
       }
@@ -165,22 +222,39 @@ function Workbench() {
     };
   }, [modal]);
   const openResult = useCallback(
-    (id: string, order?: string[]) => {
+    (id: string, order?: string[], truth?: TruthSourceConfig | null) => {
       if (order?.includes(id)) {
         setResultBrowse({ order: [...new Set(order)], current: id });
       } else {
         setResultBrowse(undefined);
         setSelected([id]);
       }
+      if (truth) setAnalysisTruthIntent(truth);
       navigate('analysis');
     },
     [navigate],
   );
   const showResults = useCallback(
-    (ids: string[]) => {
+    (ids: string[], truth?: TruthSourceConfig | null) => {
       setResultBrowse(undefined);
       setSelected(ids);
+      if (truth) setAnalysisTruthIntent(truth);
       navigate('analysis');
+    },
+    [navigate],
+  );
+  const sendToCompare = useCallback(
+    (paths: string[], label: string) => {
+      setCompareIntent({ paths, label });
+      navigate('compare');
+    },
+    [navigate],
+  );
+  const openMonitor = useCallback(() => navigate('monitor'), [navigate]);
+  const openLab = useCallback(
+    (intent: LabLaunchIntent) => {
+      setLabIntent(intent);
+      navigate('lab');
     },
     [navigate],
   );
@@ -192,8 +266,109 @@ function Workbench() {
     [persist],
   );
 
+  const refreshMcpStatus = useCallback(async () => {
+    try {
+      setMcpStatus(await getMcpStatus());
+    } catch {
+      // Ignore in mocked/headless environments without MCP commands.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMcpStatus();
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let unlistenBusy: (() => void) | undefined;
+    void subscribeMcpBusy(({ activeCalls }) => {
+      if (disposed) return;
+      setMcpStatus((prev) => (prev ? { ...prev, activeCalls } : prev));
+    }).then((off) => {
+      if (disposed) off();
+      else unlistenBusy = off;
+    });
+    void subscribeMcpActivity((entry) => {
+      if (disposed) return;
+      void refreshMcpStatus();
+      const isMutation =
+        entry.ok &&
+        entry.tool !== null &&
+        [
+          'hub_upsert_account',
+          'hub_batch_configure_group',
+          'hub_control_group',
+          'products_download_plan',
+          'products_cancel_job',
+          'products_build_batch_opts',
+          'products_convert_ssr',
+        ].includes(entry.tool);
+      if (isMutation) {
+        message.info(`MCP：${entry.summary}`, 4);
+      }
+    }).then((off) => {
+      if (disposed) off();
+      else unlisten = off;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      unlistenBusy?.();
+    };
+  }, [message, refreshMcpStatus]);
+
+  const handleOpenMcp = useCallback(() => {
+    setMcpOpen((prev) => {
+      const next = !prev;
+      if (next) void refreshMcpStatus();
+      return next;
+    });
+  }, [refreshMcpStatus]);
+
+  const handleUpdateMcpConfig = useCallback(
+    async (patch: McpConfigPatch) => {
+      setMcpBusy(true);
+      try {
+        const next = await updateMcpConfig(patch);
+        setMcpStatus(next);
+        if (patch.enabled !== undefined) {
+          message.success(
+            patch.enabled ? `MCP 服务已启动（端口 ${next.activePort ?? next.config.port}）` : 'MCP 服务已关闭',
+          );
+        } else if (patch.port !== undefined) {
+          message.success(`MCP 端口已更新为 ${next.config.port}`);
+        }
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : String(err));
+        void refreshMcpStatus();
+      } finally {
+        setMcpBusy(false);
+      }
+    },
+    [message, refreshMcpStatus],
+  );
+
+  const handleRegenerateMcpToken = useCallback(async () => {
+    setMcpBusy(true);
+    try {
+      setMcpStatus(await regenerateMcpToken());
+      message.success('已生成新的 MCP Bearer Token，请同步更新客户端配置');
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpBusy(false);
+    }
+  }, [message]);
+
+  const handleClearMcpLogs = useCallback(async () => {
+    setMcpBusy(true);
+    try {
+      setMcpStatus(await clearMcpLogs());
+    } finally {
+      setMcpBusy(false);
+    }
+  }, []);
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${inZone ? 'zone-mode' : ''}`}>
       <aside className="sidebar">
         <a
           className="brand"
@@ -213,19 +388,29 @@ function Workbench() {
           工作空间 <span>WORKSPACE</span>
         </div>
         <nav aria-label="主导航">
-          {navigation.map((n) => (
-            <button key={n.id} className={`nav-item ${page === n.id ? 'active' : ''}`} onClick={() => navigate(n.id)}>
-              {n.icon}
-              <span>
-                {n.label}
-                <small>{n.english}</small>
-              </span>
-              {page === n.id && <i />}
-            </button>
-          ))}
+          {navigation.map((n) => {
+            const badge =
+              n.id === 'hub'
+                ? navBadges.hub
+                : n.id === 'monitor'
+                  ? navBadges.monitor
+                  : n.id === 'post'
+                    ? navBadges.post
+                    : null;
+            return (
+              <button key={n.id} className={`nav-item ${page === n.id ? 'active' : ''}`} onClick={() => navigate(n.id)}>
+                {n.icon}
+                <span>
+                  {n.label}
+                  <small>{n.english}</small>
+                </span>
+                {badge ? <em className={`nav-badge tone-${badge.tone}`}>{badge.text}</em> : page === n.id && <i />}
+              </button>
+            );
+          })}
         </nav>
         <div className="sidebar-bottom">
-          <div className="engine-card">
+          <div className="engine-card engine-card-compact">
             <div>
               <span className="engine-orb" />
               IPSPOS 引擎{' '}
@@ -233,8 +418,6 @@ function Workbench() {
                 <Tag bordered={false}>{engineInfo?.version || (isDesktop() ? '未连接' : '界面预览')}</Tag>
               </Tooltip>
             </div>
-            <p>{isDesktop() ? '实时 / 后处理 / 文件回放' : '浏览器界面预览'}</p>
-            <small>实时流集群 · 后处理解算</small>
           </div>
           <div className="sidebar-version">
             <span>FINDU {version}</span>
@@ -262,6 +445,19 @@ function Workbench() {
             ) : (
               <Tag>界面预览 · 无引擎</Tag>
             )}
+            <Tooltip title="打开可拖动 MCP 浮窗：让 Claude Code / Cursor / Antigravity / Codex 直接调用 FINDU">
+              <button
+                type="button"
+                className={`mcp-top-pill ${mcpStatus?.running ? 'is-running' : ''} ${
+                  (mcpStatus?.activeCalls ?? 0) > 0 ? 'is-busy' : ''
+                }`}
+                onClick={handleOpenMcp}
+              >
+                <span className="mcp-top-dot" />
+                <ApiOutlined />
+                <span>{mcpStatus?.running ? `MCP :${mcpStatus.activePort ?? mcpStatus.config.port}` : 'MCP 接入'}</span>
+              </button>
+            </Tooltip>
             <Tooltip title="桌面支持真实实时会话与后处理；浏览器仅预览界面">
               <span className="top-info">LOCAL WORKSPACE</span>
             </Tooltip>
@@ -275,9 +471,9 @@ function Workbench() {
           }}
         >
           <Splitter.Panel min={350}>
-            <main className={`workspace-content ${page === 'hub' ? 'workspace-content-locked' : ''}`}>
+            <main className={`workspace-content ${page === 'hub' || page === 'lab' ? 'workspace-content-locked' : ''}`}>
               <div className="hub-keepalive" style={{ display: page === 'hub' ? 'block' : 'none', height: '100%' }}>
-                <StreamHub active={page === 'hub'} onOpenMonitor={() => navigate('monitor')} onResults={showResults} />
+                <StreamHub active={page === 'hub'} onOpenMonitor={openMonitor} onResults={showResults} />
               </div>
               {page === 'monitor' ? (
                 <RealtimeWorkspace
@@ -289,8 +485,16 @@ function Workbench() {
                 <NativePostProcess
                   onResult={openResult}
                   onResults={showResults}
+                  onOpenLab={openLab}
                   documents={nativeDocuments}
                   setDocuments={setNativeDocuments}
+                />
+              ) : page === 'lab' ? (
+                <SurgicalLab
+                  launchIntent={labIntent}
+                  onConsumeIntent={() => setLabIntent(null)}
+                  zoneMode={inZone}
+                  onToggleZoneMode={() => setZoneMode((z) => !z)}
                 />
               ) : page === 'config' ? (
                 <DataDownloads
@@ -301,13 +505,17 @@ function Workbench() {
                     ]);
                     navigate('post');
                   }}
+                  onSendToCompare={sendToCompare}
                 />
               ) : page === 'compare' ? (
-                <Compare />
+                <Compare incomingCompare={compareIntent} onConsumeIncomingCompare={() => setCompareIntent(null)} />
               ) : page === 'analysis' ? (
                 <Analysis
                   selected={analysisSelection}
                   onSelected={selectAnalysis}
+                  onOpenLab={openLab}
+                  incomingTruth={analysisTruthIntent}
+                  onConsumeIncomingTruth={() => setAnalysisTruthIntent(null)}
                   browseOrder={resultBrowse?.order}
                   onBrowse={(id) => setResultBrowse((browse) => (browse ? { ...browse, current: id } : browse))}
                   onExitBrowse={selected.length ? () => setResultBrowse(undefined) : undefined}
@@ -319,22 +527,37 @@ function Workbench() {
                   skipOnLaunch={skipIntro}
                   onToggleSkipOnLaunch={toggleSkipIntro}
                   onNavigate={(target) => navigate(target)}
+                  mcpRunning={Boolean(mcpStatus?.running)}
+                  onOpenMcp={() => {
+                    void refreshMcpStatus();
+                    setMcpOpen(true);
+                  }}
                 />
               ) : null}
             </main>
           </Splitter.Panel>
           <Splitter.Panel
             defaultSize={initialConsole}
-            min={collapsed ? 38 : 110}
-            max={collapsed ? 38 : 360}
-            size={collapsed ? 38 : undefined}
-            resizable={!collapsed}
+            min={inZone ? 0 : collapsed ? 38 : 110}
+            max={inZone ? 0 : collapsed ? 38 : 360}
+            size={inZone ? 0 : collapsed ? 38 : undefined}
+            resizable={!collapsed && !inZone}
           >
             <Console collapsed={collapsed} onCollapse={collapse} onOpenResult={openResult} />
           </Splitter.Panel>
         </Splitter>
         <StatusBar />
       </div>
+      <McpModal
+        open={mcpOpen}
+        status={mcpStatus}
+        busy={mcpBusy}
+        onClose={() => setMcpOpen(false)}
+        onUpdateConfig={handleUpdateMcpConfig}
+        onRegenerateToken={handleRegenerateMcpToken}
+        onClearLogs={handleClearMcpLogs}
+        onNavigate={(target) => navigate(target)}
+      />
     </div>
   );
 }

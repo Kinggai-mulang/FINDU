@@ -20,8 +20,8 @@ impl Header {
         if let Some((key, mode)) = line.split_once(':') {
             if key.trim() == "# Mode" {
                 self.mode = match mode.split_whitespace().next().unwrap_or("") {
-                    "PPP" | "PPP-AR" => "PPP",
-                    "RTK" => "RTK",
+                    "PPP" | "PPP-AR" | "PPP-RTK" => "PPP",
+                    "RTK" | "RTD" => "RTK",
                     "SPP" => "SPP",
                     _ => return Err("GNSS 日志解算模式未识别".into()),
                 }
